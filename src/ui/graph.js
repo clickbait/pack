@@ -7,9 +7,9 @@
   const MONO = "ui-monospace, Cascadia Code, Fira Code, Consolas, Menlo, monospace";
   // Presentation-attribute fallbacks; styles.css overrides them through the same class names.
   const C = {
-    sent: "#58a6ff", wait: "#e2a94b", blocked: "#f87171", done: "#34d399", mention: "#9fb4d6", all: "#64748b",
-    text: "#f4f4f5", soft: "#d2d5dc", muted: "#8e8e96", faint: "#52525b",
-    card: "#11141b", alphaCard: "#13161e", sub: "#0c0e13", line: "rgba(255,255,255,0.14)", gold: "#d9a452",
+    sent: "#60a5fa", wait: "#eab308", blocked: "#ef4444", done: "#34d399", mention: "#a1a1aa", all: "#52525c",
+    text: "#f4f4f6", soft: "#c9c9d1", muted: "#7e7e8a", faint: "#52525c",
+    card: "#101014", alphaCard: "#131318", sub: "#0a0a0d", line: "rgba(255,255,255,0.10)", gold: "#d4a052",
   };
   const STATE_COLOR = { working: C.wait, waiting: C.muted, done: C.done, blocked: C.blocked, dismissed: C.faint };
   const ZOOM_MIN = 0.4;
@@ -200,16 +200,15 @@
     const label = (n) => `@${H.displayName(n, members.get(n)?.role)}`;
     const kind = String(post.kind || "message");
     const b = h("div", "replay-banner", null, { role: "status", "aria-live": "polite" });
-    const meta = h("span", "replay-banner-meta");
-    meta.append(
-      h("span", "replay-seq", `#${post.seq}`),
-      h("span", `replay-kind-pill is-${kind}`, kind),
-      h("span", "replay-channel", `#${post.channel || "main"}`),
-      h("span", "replay-time", H.formatClock(post.time)),
-    );
+    const metaTip = [`#${post.channel || "main"}`, H.formatClock(post.time)].filter(Boolean).join(" · ");
+    const meta = h("span", "replay-banner-meta", null, { title: metaTip || null });
+    meta.appendChild(h("span", "replay-seq", `#${post.seq}`));
+    if (kind === "blocker" || kind === "stall") meta.appendChild(h("span", `replay-kind-pill is-${kind}`, kind));
     const targets = post.broadcast ? ["@all"] : (Array.isArray(post.mentions) ? post.mentions : []).map(label);
-    const route = h("span", "replay-banner-route", `${label(post.agent)}${targets.length ? ` → ${clip(targets.join(" "), 60)}` : ""}`);
-    const text = h("span", "replay-banner-text", clip(oneLine(post.text), 220), { title: clip(oneLine(post.text), 600) });
+    const route = h("span", "replay-banner-route", `${label(post.agent)}${targets.length ? ` -> ${clip(targets.join(" "), 48)}` : ""}`);
+    const rawLine = oneLine(post.text);
+    const cleanLine = rawLine.replace(/^(?:@[a-zA-Z0-9_-]+\s+|\[(?:done|blocked|stall|decision|review|approved|changes-requested)\]\s*)+/i, "") || rawLine;
+    const text = h("span", "replay-banner-text", clip(cleanLine, 180), { title: clip(rawLine, 600) });
     const jump = h("button", "replay-banner-jump", "Jump to Board", { type: "button", title: `Open #${post.seq} on the Board` });
     jump.addEventListener("click", () => ctx.actions.jumpToPost(post.seq));
     b.append(meta, route, text, jump);
@@ -335,10 +334,9 @@
     defs.appendChild(m);
   }
 
-  function legendSwatch(color, dash, glow) {
-    const sv = s("svg", { class: "legend-swatch", width: 26, height: 10, viewBox: "0 0 26 10", "aria-hidden": "true" });
-    if (glow) sv.appendChild(s("line", { x1: 1, y1: 5, x2: 25, y2: 5, stroke: color, "stroke-opacity": 0.2, "stroke-width": 6, "stroke-linecap": "round" }));
-    sv.appendChild(s("line", { x1: 1, y1: 5, x2: 25, y2: 5, stroke: color, "stroke-width": 2, "stroke-dasharray": dash || null, "stroke-linecap": "round" }));
+  function legendSwatch(color, dash) {
+    const sv = s("svg", { class: "legend-swatch", width: 24, height: 10, viewBox: "0 0 24 10", "aria-hidden": "true" });
+    sv.appendChild(s("line", { x1: 1, y1: 5, x2: 23, y2: 5, stroke: color, "stroke-width": 2, "stroke-dasharray": dash || null, "stroke-linecap": "round" }));
     return sv;
   }
 
@@ -382,15 +380,15 @@
   // Pack topology
   const CARD_W = 264;
   const SUB_W = 116;
-  const SUB_H = 78;
+  const SUB_H = 74;
   const SUB_GAP = 10;
-  const HEAD_H = 70;
+  const HEAD_H = 56;
   const MAX_SHOWN = 6;
   const ALPHA_W = 344;
-  const ALPHA_H = 150;
+  const ALPHA_H = 142;
   const GAP_X = 44;
-  const BAND = 78;
-  const PAD = 36;
+  const BAND = 74;
+  const PAD = 32;
 
   const cardHeight = (n) => {
     if (n === 0) return HEAD_H + 30;
@@ -482,15 +480,6 @@
     return `M ${f1(x0)} ${f1(y0)} C ${f1(x0)} ${f1(mA)} ${f1(gx)} ${f1(mA)} ${f1(gx)} ${f1(yA)} L ${f1(gx)} ${f1(yB)} C ${f1(gx)} ${f1(mB)} ${f1(x3)} ${f1(mB)} ${f1(x3)} ${f1(y3)}`;
   }
 
-  function statusBadge(parent, x, y, label, color, cls) {
-    const w = label.length * 6.3 + 16;
-    parent.append(
-      s("rect", { class: `territory-badge-bg status-badge-bg ${cls}`, x: f1(x), y: f1(y - 8), width: f1(w), height: 16, rx: 8, fill: `${color}1f`, stroke: color, "stroke-opacity": 0.55 }),
-      s("text", { class: `territory-badge-text status-badge-text ${cls}`, x: f1(x + w / 2), y: f1(y + 3.4), "text-anchor": "middle", fill: color, "font-family": MONO, "font-size": 9.5, "font-weight": 600 }, label),
-    );
-    return w;
-  }
-
   function renderPack(ctx, tl, stageHost, zoomUi) {
     const H = ctx.helpers;
     const st = ctx.state;
@@ -541,7 +530,6 @@
       const g = s("g", { class: `pg-edge is-${e.type}`, "data-from": e.from, "data-to": e.to });
       const els = [];
       if (e.type === "sent") {
-        g.appendChild(s("path", { class: "edge-sent-glow", d, fill: "none", stroke: C.sent, "stroke-width": 7, "stroke-opacity": 0.16, "stroke-linecap": "round" }));
         const p = s("path", { class: "edge-sent", d, fill: "none", stroke: C.sent, "stroke-width": 2, "stroke-dasharray": "7 5", "marker-end": "url(#pg-arr-sent)" });
         p.appendChild(s("animate", { attributeName: "stroke-dashoffset", from: 24, to: 0, dur: "0.9s", repeatCount: "indefinite" }));
         els.push(p);
@@ -564,7 +552,6 @@
 
     const nodes = new Map();
     const nodesG = s("g", { class: "pg-nodes" });
-    const memberCards = [];
     let applyFocus = () => {};
     const baseFocus = () => {
       const m = st.selectedMember || st.hoveredMember;
@@ -580,31 +567,29 @@
       const g = s("g", { class: "territory is-alpha", "data-node": "__alpha__", role: "button", tabindex: 0, cursor: "pointer", "aria-label": "Alpha command card" });
       g.appendChild(s("rect", {
         class: `territory-card is-alpha${anyBlocked ? " is-blocked" : allDone ? " is-done" : alphaSt === "working" ? " is-working" : ""}`,
-        x: b.x, y: b.y, width: b.w, height: b.h, rx: 16, fill: C.alphaCard, stroke: C.gold, "stroke-opacity": 0.55, "stroke-width": 1.4,
+        x: b.x, y: b.y, width: b.w, height: b.h, rx: 10, fill: C.alphaCard, stroke: anyBlocked ? C.blocked : allDone ? C.done : C.gold, "stroke-opacity": 0.5, "stroke-width": 1.2,
       }));
-      g.appendChild(s("rect", { x: b.x + 1, y: b.y + 1, width: b.w - 2, height: 3, rx: 1.5, fill: C.gold, "fill-opacity": 0.45 }));
-      const sprite = wolf(alphaMember.name, "alpha", alphaSt, 64, 48);
+      const sprite = wolf(alphaMember.name, "alpha", alphaSt, 60, 45);
       sprite.setAttribute("x", String(b.x + 18));
-      sprite.setAttribute("y", String(b.y + 20));
+      sprite.setAttribute("y", String(b.y + 18));
       g.appendChild(sprite);
-      const tx = b.x + 96;
+      const tx = b.x + 90;
       const am = shortModel(alphaMember.model);
       g.append(
-        s("text", { class: "alpha-kicker", x: tx, y: b.y + 34, fill: C.gold, "font-family": MONO, "font-size": 9.5, "letter-spacing": 1.2 }, "ALPHA · COMMAND"),
-        s("text", { class: "alpha-name", x: tx, y: b.y + 55, fill: C.text, "font-size": 15, "font-weight": 700 }, `@${clip(H.displayName(alphaMember.name, "alpha"), 16)}`),
-        s("text", { class: "alpha-sub", x: tx, y: b.y + 73, fill: C.muted, "font-family": MONO, "font-size": 10 }, [am, alphaSt].filter(Boolean).join(" · ")),
+        s("text", { class: "alpha-name", x: tx, y: b.y + 40, fill: C.text, "font-size": 15, "font-weight": 700 }, `@${clip(H.displayName(alphaMember.name, "alpha"), 16)}`),
+        s("text", { class: "alpha-sub", x: tx, y: b.y + 57, fill: C.muted, "font-family": MONO, "font-size": 10 }, [am, alphaSt].filter(Boolean).join(" · ")),
       );
       // Progress ring
-      const rcx = b.x + b.w - 52;
-      const rcy = b.y + 54;
-      const r = 24;
+      const rcx = b.x + b.w - 48;
+      const rcy = b.y + 44;
+      const r = 22;
       const len = 2 * Math.PI * r;
       const pct = model.totalTasks > 0 ? model.doneTasks / model.totalTasks : 0;
       g.append(
-        s("circle", { class: "alpha-ring-track", cx: rcx, cy: rcy, r, fill: "none", stroke: "rgba(255,255,255,0.08)", "stroke-width": 6 }),
-        s("circle", { class: "alpha-ring", cx: rcx, cy: rcy, r, fill: "none", stroke: allDone ? C.done : C.gold, "stroke-width": 6, "stroke-linecap": "round", "stroke-dasharray": `${f1(len * pct)} ${f1(len)}`, transform: `rotate(-90 ${rcx} ${rcy})` }),
-        s("text", { class: "alpha-ring-pct", x: rcx, y: rcy + 2, "text-anchor": "middle", fill: C.text, "font-size": 12.5, "font-weight": 700 }, `${Math.round(pct * 100)}%`),
-        s("text", { class: "alpha-ring-sub", x: rcx, y: rcy + 13, "text-anchor": "middle", fill: C.muted, "font-family": MONO, "font-size": 8.5 }, `${model.doneTasks}/${model.totalTasks}`),
+        s("circle", { class: "alpha-ring-track", cx: rcx, cy: rcy, r, fill: "none", stroke: "rgba(255,255,255,0.08)", "stroke-width": 5 }),
+        s("circle", { class: "alpha-ring", cx: rcx, cy: rcy, r, fill: "none", stroke: allDone ? C.done : C.gold, "stroke-width": 5, "stroke-linecap": "round", "stroke-dasharray": `${f1(len * pct)} ${f1(len)}`, transform: `rotate(-90 ${rcx} ${rcy})` }),
+        s("text", { class: "alpha-ring-pct", x: rcx, y: rcy + 2, "text-anchor": "middle", fill: C.text, "font-size": 12, "font-weight": 700 }, `${Math.round(pct * 100)}%`),
+        s("text", { class: "alpha-ring-sub", x: rcx, y: rcy + 12.5, "text-anchor": "middle", fill: C.muted, "font-family": MONO, "font-size": 8.5 }, `${model.doneTasks}/${model.totalTasks}`),
       );
       // Live counters
       const count = { working: 0, waiting: 0, done: 0, blocked: 0 };
@@ -617,12 +602,12 @@
       const chipW = (b.w - 32 - 18) / 4;
       ["working", "waiting", "done", "blocked"].forEach((k, i) => {
         const x = b.x + 16 + i * (chipW + 6);
-        const y = b.y + 102;
+        const y = b.y + 92;
         const chip = s("g", { class: `alpha-counter is-${k}` });
         chip.append(
-          s("rect", { x: f1(x), y, width: f1(chipW), height: 34, rx: 8, fill: C.sub, stroke: "rgba(255,255,255,0.06)" }),
-          s("circle", { cx: f1(x + 12), cy: y + 13, r: 3.5, fill: STATE_COLOR[k] }),
-          s("text", { x: f1(x + 21), y: y + 17, fill: count[k] > 0 && k === "blocked" ? C.blocked : C.text, "font-size": 13, "font-weight": 700 }, String(count[k])),
+          s("rect", { x: f1(x), y, width: f1(chipW), height: 34, rx: 6, fill: C.sub, stroke: "rgba(255,255,255,0.06)" }),
+          s("circle", { cx: f1(x + 11), cy: y + 13, r: 3, fill: STATE_COLOR[k] }),
+          s("text", { x: f1(x + 20), y: y + 17, fill: count[k] > 0 && k === "blocked" ? C.blocked : C.text, "font-size": 12.5, "font-weight": 700 }, String(count[k])),
           s("text", { x: f1(x + 10), y: y + 29, fill: C.muted, "font-family": MONO, "font-size": 8.5 }, k),
         );
         g.appendChild(chip);
@@ -645,32 +630,24 @@
       const g = s("g", { class: `territory is-${t.status}`, "data-node": t.id });
       g.appendChild(s("rect", {
         class: `territory-card${t.status === "done" ? " is-done" : t.status === "blocked" ? " is-blocked" : t.status === "active" ? " is-working" : ""}`,
-        x: b.x, y: b.y, width: b.w, height: b.h, rx: 14, fill: C.card, stroke: t.status === "idle" ? C.line : color, "stroke-opacity": t.status === "idle" ? 1 : 0.7, "stroke-width": 1.4,
+        x: b.x, y: b.y, width: b.w, height: b.h, rx: 10, fill: C.card, stroke: t.status === "idle" ? C.line : color, "stroke-opacity": t.status === "idle" ? 1 : 0.55, "stroke-width": 1.2,
       }));
-      const title = s("text", { class: "territory-title", x: b.cx, y: b.y + 25, "text-anchor": "middle", fill: C.text, "font-size": 12.5, "font-weight": 650 }, clip(t.title, 34));
-      title.appendChild(s("title", null, t.goal ? `${t.title}: ${t.goal}` : t.title));
-      g.appendChild(title);
-
-      // Status pill + progress bar + counter, centered as one row.
-      const label = { active: "ACTIVE", done: "DONE", blocked: "BLOCKED", idle: "IDLE" }[t.status];
-      const badgeW = label.length * 6.3 + 16;
       const counter = `${t.doneCount}/${t.total}`;
-      const counterW = counter.length * 6.6;
-      const barW = 84;
-      let x = b.cx - (badgeW + 10 + barW + 10 + counterW) / 2;
-      const rowY = b.y + 47;
-      statusBadge(g, x, rowY, label, color, `is-${t.status}`);
-      x += badgeW + 10;
+      const title = s("text", { class: "territory-title", x: b.x + 26, y: b.y + 25, "text-anchor": "start", fill: C.text, "font-size": 12, "font-weight": 600 }, clip(t.title, 26));
+      title.appendChild(s("title", null, t.goal ? `${t.title}: ${t.goal}` : t.title));
+      const barW = b.w - 28;
       const pct = t.total > 0 ? t.doneCount / t.total : 0;
       g.append(
-        s("rect", { class: "territory-progress-track", x: f1(x), y: rowY - 2.5, width: barW, height: 5, rx: 2.5, fill: "rgba(255,255,255,0.08)" }),
-        s("rect", { class: "territory-progress", x: f1(x), y: rowY - 2.5, width: f1(Math.max(pct > 0 ? 5 : 0, barW * pct)), height: 5, rx: 2.5, fill: t.allDone ? C.done : color }),
-        s("text", { class: "territory-sub", x: f1(x + barW + 10 + counterW / 2), y: rowY + 3.8, "text-anchor": "middle", fill: C.muted, "font-family": MONO, "font-size": 11 }, counter),
-        s("line", { x1: b.x + 14, y1: b.y + HEAD_H - 8, x2: b.x + b.w - 14, y2: b.y + HEAD_H - 8, stroke: "rgba(255,255,255,0.05)" }),
+        s("circle", { class: `status-dot is-${t.status}`, cx: b.x + 16, cy: b.y + 21, r: 3.5, fill: color }),
+        title,
+        s("text", { class: "territory-sub", x: b.x + b.w - 14, y: b.y + 25, "text-anchor": "end", fill: C.muted, "font-family": MONO, "font-size": 10.5 }, counter),
+        s("rect", { class: "territory-progress-track", x: b.x + 14, y: b.y + 37, width: barW, height: 3, rx: 1.5, fill: "rgba(255,255,255,0.07)" }),
+        s("rect", { class: "territory-progress", x: b.x + 14, y: b.y + 37, width: f1(Math.max(pct > 0 ? 4 : 0, barW * pct)), height: 3, rx: 1.5, fill: t.allDone ? C.done : color }),
+        s("line", { x1: b.x + 14, y1: b.y + HEAD_H - 6, x2: b.x + b.w - 14, y2: b.y + HEAD_H - 6, stroke: "rgba(255,255,255,0.05)" }),
       );
 
       const shown = t.items.slice(0, MAX_SHOWN);
-      if (!shown.length) g.appendChild(s("text", { class: "territory-sub", x: b.cx, y: b.y + HEAD_H + 12, "text-anchor": "middle", fill: C.faint, "font-size": 11 }, "No members yet"));
+      if (!shown.length) g.appendChild(s("text", { class: "territory-sub", x: b.cx, y: b.y + HEAD_H + 14, "text-anchor": "middle", fill: C.faint, "font-size": 11 }, "No members yet"));
       shown.forEach((it, idx) => {
         const rowI = Math.floor(idx / 2);
         const inRow = Math.min(2, shown.length - rowI * 2);
@@ -683,25 +660,25 @@
         const sel = st.selectedMember === it.name;
         const card = s("rect", {
           class: `territory-wolf-card${sel ? " is-selected" : ""}${it.pose === "blocked" ? " is-blocked" : it.pose === "working" ? " is-active" : ""}`,
-          x: f1(sx), y: f1(sy), width: SUB_W, height: SUB_H, rx: 10,
-          fill: sel ? "rgba(88,166,255,0.08)" : C.sub, stroke: sel ? C.sent : it.pose === "blocked" ? C.blocked : "rgba(255,255,255,0.06)",
+          x: f1(sx), y: f1(sy), width: SUB_W, height: SUB_H, rx: 8,
+          fill: sel ? "rgba(96,165,250,0.08)" : C.sub, stroke: sel ? C.sent : it.pose === "blocked" ? C.blocked : "rgba(255,255,255,0.06)",
         });
         mg.appendChild(card);
-        const sprite = wolf(it.name, it.member.role, it.pose, 48, 36);
-        sprite.setAttribute("x", String(f1(sx + (SUB_W - 48) / 2)));
+        const sprite = wolf(it.name, it.member.role, it.pose, 44, 33);
+        sprite.setAttribute("x", String(f1(sx + (SUB_W - 44) / 2)));
         sprite.setAttribute("y", String(f1(sy + 7)));
+        const sm = shortModel(it.member.model);
         mg.append(
           sprite,
-          s("circle", { class: `status-dot is-${it.pose}`, cx: f1(sx + 11), cy: f1(sy + 11), r: 3.5, fill: STATE_COLOR[it.pose] || C.muted }),
-          s("text", { class: `territory-wolf-label${it.pose === "working" ? " is-active" : ""}`, x: f1(sx + SUB_W / 2), y: f1(sy + 57), "text-anchor": "middle", fill: C.soft, "font-size": 10.5, "font-weight": 600 }, clip(full, 18)),
-          s("text", { class: "territory-wolf-model", x: f1(sx + SUB_W / 2), y: f1(sy + 70), "text-anchor": "middle", fill: C.faint, "font-family": MONO, "font-size": 8.5 }, clip([shortModel(it.member.model), it.pose].filter(Boolean).join(" · "), 22)),
+          s("circle", { class: `status-dot is-${it.pose}`, cx: f1(sx + 10), cy: f1(sy + 10), r: 3, fill: STATE_COLOR[it.pose] || C.muted }),
+          s("text", { class: `territory-wolf-label${it.pose === "working" ? " is-active" : ""}`, x: f1(sx + SUB_W / 2), y: f1(sy + (sm ? 53 : 58)), "text-anchor": "middle", fill: C.soft, "font-size": 10.5, "font-weight": 600 }, clip(full, 17)),
         );
+        if (sm) mg.appendChild(s("text", { class: "territory-wolf-model", x: f1(sx + SUB_W / 2), y: f1(sy + 66), "text-anchor": "middle", fill: C.faint, "font-family": MONO, "font-size": 8.5 }, clip(sm, 18)));
         const pick = () => ctx.actions.selectMember(st.selectedMember === it.name ? null : it.name);
         mg.addEventListener("click", pick);
         mg.addEventListener("keydown", (e) => { if (e.key === "Enter") pick(); });
         mg.addEventListener("mouseenter", () => { st.hoveredMember = it.name; applyFocus(t.id); card.classList.add("is-focused"); });
         mg.addEventListener("mouseleave", () => { card.classList.remove("is-focused"); });
-        memberCards.push(mg);
         g.appendChild(mg);
       });
       if (t.items.length > MAX_SHOWN) {
@@ -719,7 +696,7 @@
     stageHost.appendChild(canvas.frame);
 
     stageHost.appendChild(buildLegend([
-      [legendSwatch(C.sent, null, true), "Message just sent"],
+      [legendSwatch(C.sent, "6 4"), "Message just sent"],
       [legendSwatch(C.wait, "5 4"), "Waiting on"],
       [legendSwatch(C.blocked, "3 3"), "Blocked"],
       [legendSwatch(C.done), "Done / handed off"],
@@ -853,7 +830,7 @@
         const w = 10 + txt.length * 6.2;
         const bg = s("g", { class: "m-edge-badge" });
         bg.append(
-          s("rect", { class: "m-edge-bg", x: f1(lx - w / 2), y: f1(ly - 7.5), width: f1(w), height: 15, rx: 7.5, fill: "#09090b", stroke: TYPE_COLOR[e.type], "stroke-opacity": 0.5 }),
+          s("rect", { class: "m-edge-bg", x: f1(lx - w / 2), y: f1(ly - 7.5), width: f1(w), height: 15, rx: 6, fill: C.sub, stroke: TYPE_COLOR[e.type], "stroke-opacity": 0.45 }),
           s("text", { class: "m-edge-count", x: f1(lx), y: f1(ly + 3.5), "text-anchor": "middle", fill: C.soft, "font-family": MONO, "font-size": 10 }, txt),
         );
         badgesG.appendChild(bg);
@@ -896,30 +873,31 @@
       const stateCls = pose === "working" ? " is-working" : pose === "done" ? " is-done" : pose === "blocked" ? " is-blocked" : "";
       g.appendChild(s("rect", {
         class: `m-pill${n.alpha ? " is-alpha" : ""}${inactive ? " is-inactive" : ""}${stateCls}${st.selectedMember === name ? " is-focused" : ""}`,
-        x: f1(x0), y: f1(y0), width: n.w, height: n.h, rx: n.h / 2,
-        fill: n.alpha ? C.alphaCard : "#0f1117", stroke: n.alpha ? C.gold : pose === "blocked" ? C.blocked : "rgba(255,255,255,0.18)", "stroke-opacity": n.alpha ? 0.6 : 1, "stroke-width": n.alpha ? 1.3 : 1,
+        x: f1(x0), y: f1(y0), width: n.w, height: n.h, rx: 8,
+        fill: n.alpha ? C.alphaCard : C.card, stroke: n.alpha ? C.gold : pose === "blocked" ? C.blocked : C.line, "stroke-opacity": n.alpha ? 0.55 : 1, "stroke-width": n.alpha ? 1.2 : 1,
         opacity: inactive ? 0.5 : null,
       }));
-      const ww = n.alpha ? 34 : 28;
-      const wh = n.alpha ? 25.5 : 21;
+      const ww = n.alpha ? 32 : 26;
+      const wh = n.alpha ? 24 : 19.5;
       const sprite = wolf(m.name, m.role, pose, ww, wh);
-      sprite.setAttribute("x", String(f1(x0 + 12)));
-      sprite.setAttribute("y", String(f1(n.y - wh / 2 - 1)));
-      const tx = x0 + 12 + ww + 8;
+      sprite.setAttribute("x", String(f1(x0 + 10)));
+      sprite.setAttribute("y", String(f1(n.y - wh / 2 - 0.5)));
+      const tx = x0 + 10 + ww + 8;
+      const sub = shortModel(m.model) || (n.alpha ? "" : m.role || "");
       g.append(
         sprite,
-        s("text", { class: `m-pill-text${inactive ? " is-inactive" : ""}`, x: f1(tx), y: f1(n.y - 1.5), fill: inactive ? C.muted : C.text, "font-size": n.alpha ? 12 : 11, "font-weight": 600 }, clip(full, 16)),
-        s("text", { class: "m-pill-sub", x: f1(tx), y: f1(n.y + 10.5), fill: C.faint, "font-family": MONO, "font-size": 9 }, clip([shortModel(m.model) || m.role, pose].filter(Boolean).join(" · "), 20)),
-        s("circle", { class: `status-dot is-${pose}`, cx: f1(x0 + n.w - 14), cy: f1(n.y), r: 3.5, fill: STATE_COLOR[pose] || C.muted }),
+        s("text", { class: `m-pill-text${inactive ? " is-inactive" : ""}`, x: f1(tx), y: f1(sub ? n.y - 1.5 : n.y + 3.5), fill: inactive ? C.muted : C.text, "font-size": n.alpha ? 12 : 11, "font-weight": 600 }, `@${clip(full, 15)}`),
+        s("circle", { class: `status-dot is-${pose}`, cx: f1(x0 + n.w - 13), cy: f1(n.y), r: 3.2, fill: STATE_COLOR[pose] || C.muted }),
       );
+      if (sub) g.appendChild(s("text", { class: "m-pill-sub", x: f1(tx), y: f1(n.y + 10.5), fill: C.faint, "font-family": MONO, "font-size": 9 }, clip(sub, 18)));
       const bCount = broadcastsBy.get(name) || 0;
       if (bCount > 0) {
         const label = `@all ${bCount}`;
         const bw = label.length * 6 + 12;
-        const bx = x0 + n.w - bw / 2 - 18;
+        const bx = x0 + n.w - bw / 2 - 16;
         const by = y0 - 4;
         g.append(
-          s("rect", { class: "m-badge-bg", x: f1(bx - bw / 2), y: f1(by - 8), width: f1(bw), height: 16, rx: 8, fill: "#17181d", stroke: "rgba(255,255,255,0.22)" }),
+          s("rect", { class: "m-badge-bg", x: f1(bx - bw / 2), y: f1(by - 8), width: f1(bw), height: 16, rx: 6, fill: "#18181d", stroke: "rgba(255,255,255,0.16)" }),
           s("text", { class: "m-badge-text", x: f1(bx), y: f1(by + 3.4), "text-anchor": "middle", fill: C.soft, "font-family": MONO, "font-size": 9.5 }, label),
         );
       }

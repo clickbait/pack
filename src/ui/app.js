@@ -138,7 +138,7 @@
     if (envId.includes("..") || threadId.includes("..") || UNSAFE_PCT_RE.test(threadId)) return null;
     return `t3code://threads/${envId}/${threadId}`;
   }
-  const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
+  const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/(?!\/)|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
   const normState = (raw) => (/^(working|waiting|done|dismissed)$/.test(String(raw || "").toLowerCase()) ? String(raw).toLowerCase() : "waiting");
   const isRetired = (st) => st === "done" || st === "dismissed";
   const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}...` : s);
@@ -239,15 +239,15 @@
     if (st === "blocked") {
       const s = svgEl("svg", { class: "status-icon is-blocked", viewBox: "0 0 16 16", width: 16, height: 16, "aria-hidden": "true" });
       s.append(
-        svgEl("circle", { cx: 8, cy: 8, r: 6.5, fill: "rgba(248,113,113,0.14)", stroke: "#f87171", "stroke-width": 1.2 }),
-        svgEl("path", { d: "M8 4.6V8.8M8 11.1V11.2", fill: "none", stroke: "#f87171", "stroke-width": 1.6, "stroke-linecap": "round" }),
+        svgEl("circle", { cx: 8, cy: 8, r: 6.5, fill: "rgba(239,68,68,0.14)", stroke: "#ef4444", "stroke-width": 1.2 }),
+        svgEl("path", { d: "M8 4.6V8.8M8 11.1V11.2", fill: "none", stroke: "#ef4444", "stroke-width": 1.6, "stroke-linecap": "round" }),
       );
       slot.appendChild(s);
     } else if (!useDotOnly && (st === "done" || st === "dismissed")) {
       const s = svgEl("svg", { class: "status-icon", viewBox: "0 0 16 16", width: 16, height: 16, "aria-hidden": "true" });
       s.append(
-        svgEl("circle", { cx: 8, cy: 8, r: 6.5, fill: "rgba(110,168,110,0.16)", stroke: "#6ea86e", "stroke-width": 1.2 }),
-        svgEl("path", { d: "M5.2 8.2L7.1 10.1L11 6", fill: "none", stroke: "#6ea86e", "stroke-width": 1.4, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+        svgEl("circle", { cx: 8, cy: 8, r: 6.5, fill: "rgba(52,211,153,0.14)", stroke: "#34d399", "stroke-width": 1.2 }),
+        svgEl("path", { d: "M5.2 8.2L7.1 10.1L11 6", fill: "none", stroke: "#34d399", "stroke-width": 1.4, "stroke-linecap": "round", "stroke-linejoin": "round" }),
       );
       slot.appendChild(s);
     } else {
@@ -270,7 +270,7 @@
     const s = svgEl("svg", { class: "progress-svg", viewBox: "0 0 44 4", width: 44, height: 4, "aria-hidden": "true" });
     s.append(
       svgEl("rect", { x: 0, y: 0, width: 44, height: 4, rx: 2, fill: "rgba(255,255,255,0.08)" }),
-      svgEl("rect", { x: 0, y: 0, width: pct, height: 4, rx: 2, fill: done === total && total > 0 ? "#6ea86e" : "#d9a452" }),
+      svgEl("rect", { x: 0, y: 0, width: pct, height: 4, rx: 2, fill: done === total && total > 0 ? "#34d399" : "#d4a052" }),
     );
     return s;
   }
@@ -392,10 +392,12 @@
     try { return api.summarizeTasks(tasks); } catch { return null; }
   }
 
-  function taskPill(summary, cls) {
-    const b = el("button", cls, `Tasks ${summary.counts.done}/${summary.total}`, { type: "button", title: "Open Kanban" });
-    b.addEventListener("click", () => setTab("kanban"));
-    return b;
+  // Stat cell: muted label over a tabular value. Clickable when onClick is given.
+  function statCell(label, value, cls, onClick) {
+    const n = el(onClick ? "button" : "div", `stat-cell${cls ? ` ${cls}` : ""}`, null, onClick ? { type: "button", title: "Open Kanban" } : null);
+    n.append(el("span", "stat-label", label), el("span", "stat-value", value));
+    if (onClick) n.addEventListener("click", onClick);
+    return n;
   }
 
   function getStateAtSeq(member, postsUpTo, isAtHead) {
@@ -553,17 +555,6 @@
     return body;
   }
 
-  function countUnread(member, posts) {
-    const lastRead = Number(member.lastReadSeq) || 0;
-    const chans = new Set(Array.isArray(member.channels) && member.channels.length ? member.channels : ["main"]);
-    let n = 0;
-    for (const p of posts) {
-      if (p.seq <= lastRead || p.agent === member.name) continue;
-      if (p.broadcast || (Array.isArray(p.mentions) && p.mentions.includes(member.name)) || chans.has(p.channel || "main")) n += 1;
-    }
-    return n;
-  }
-
   function memberStateLabel(member, blockedSet) {
     const st = normState(member.state);
     return blockedSet.has(member.name) && !isRetired(st) ? "blocked" : st;
@@ -573,9 +564,11 @@
     return el("span", `state-badge is-${st}`, st);
   }
 
-  function modelChip(member) {
+  // One quiet line: role / model, full provider in the tooltip.
+  function memberSubline(member, role) {
     const model = [member.provider, member.model].filter(Boolean).join(" / ");
-    return model ? el("span", "model-chip", member.model || member.provider, { title: model }) : null;
+    const text = [role, member.model || member.provider].filter(Boolean).join(" / ");
+    return text ? el("span", "member-subline", text, { title: model || null }) : null;
   }
 
   function buildMemberInspector(member) {
@@ -594,16 +587,13 @@
     const info = el("div", "inspector-info");
     const line = el("div", "inspector-line");
     line.append(el("strong", "inspector-handle", `@${label}`), stateBadge(st));
-    if (member.role) line.appendChild(el("span", "role-pill", member.role));
-    const chip = modelChip(member);
-    if (chip) line.appendChild(chip);
+    const sub = memberSubline(member, member.role);
+    if (sub) line.appendChild(sub);
     info.appendChild(line);
 
     const meta = el("div", "inspector-sub");
     const chans = Array.isArray(member.channels) && member.channels.length ? member.channels : ["main"];
     for (const c of chans) meta.appendChild(el("span", "member-chan", `#${c}`));
-    const unread = countUnread(member, posts);
-    if (unread > 0) meta.appendChild(el("span", "unread-badge", `${unread} unread`));
     if (member.lastPostSeq > 0) meta.appendChild(el("span", "meta-mono", `last #${member.lastPostSeq}`));
     info.appendChild(meta);
     ident.appendChild(info);
@@ -631,7 +621,7 @@
     const actions = el("div", "inspector-actions");
     const deepLink = toT3CodeDeepLink(member.threadLink);
     if (deepLink) {
-      actions.appendChild(el("a", "btn-chip is-open-chat", "Open chat ↗", { href: deepLink, title: `Open ${label} chat in T3 Code` }));
+      actions.appendChild(el("a", "btn-chip is-open-chat", "Open chat", { href: deepLink, title: `Open ${label} chat in T3 Code` }));
     }
     const copyVal = deepLink || (typeof member.threadId === "string" && member.threadId.trim() ? member.threadId.trim() : null);
     if (copyVal) {
@@ -722,10 +712,6 @@
     return (Number.isFinite(end) ? end : Date.now()) - start;
   }
 
-  function kpiPill(text, cls) {
-    return el("span", `kpi-pill${cls ? ` ${cls}` : ""}`, text);
-  }
-
   // Tab 1: Overview
   function renderOverview(container) {
     const session = state.session;
@@ -741,9 +727,6 @@
 
     // Goal & telemetry card
     const goalCard = el("section", "card goal-card");
-    const kicker = el("div", "goal-head");
-    kicker.append(el("span", "goal-kicker", "GOAL"), el("span", `session-status-pill is-${session.status === "closed" ? "closed" : "active"}`, session.status === "closed" ? "Closed" : "Active"));
-    goalCard.appendChild(kicker);
     const title = session.plan?.goalTitle || session.title || session.id;
     goalCard.appendChild(el("h2", "goal-title", title));
     const sub = session.plan?.goalLine || (session.title && session.title !== title ? session.title : "");
@@ -761,13 +744,13 @@
       else if (st === "waiting") counts.waiting += 1;
       else counts.done += 1;
     }
-    const kpis = el("div", "kpi-row");
-    kpis.append(kpiPill(`${counts.working} working`, "is-working"), kpiPill(`${counts.waiting} waiting`, "is-waiting"), kpiPill(`${counts.done} done`, "is-done"));
-    if (blockers.length > 0) kpis.appendChild(kpiPill(`${blockers.length} blocked`, "is-blocked"));
-    kpis.append(kpiPill(`${posts.length} ${posts.length === 1 ? "post" : "posts"}`), kpiPill(formatDuration(sessionElapsedMs(session)), "is-time"));
+    const stats = el("div", "stat-strip");
+    stats.append(statCell("Working", counts.working, "is-working"), statCell("Waiting", counts.waiting, "is-waiting"), statCell("Done", counts.done, "is-done"));
+    if (blockers.length > 0) stats.appendChild(statCell("Blocked", blockers.length, "is-blocked"));
+    stats.append(statCell("Posts", posts.length), statCell("Elapsed", formatDuration(sessionElapsedMs(session))));
     const taskSummary = getTaskSummary(session);
-    if (taskSummary) kpis.appendChild(taskPill(taskSummary, `kpi-pill is-tasks${taskSummary.blockedIds.length > 0 ? " is-blocked" : ""}`));
-    goalCard.appendChild(kpis);
+    if (taskSummary) stats.appendChild(statCell("Tasks", `${taskSummary.counts.done}/${taskSummary.total}`, `is-tasks${taskSummary.blockedIds.length > 0 ? " is-blocked" : ""}`, () => setTab("kanban")));
+    goalCard.appendChild(stats);
     container.appendChild(goalCard);
 
     // Active blockers callout
@@ -816,12 +799,11 @@
           if (item.preview) tText.appendChild(el("div", "task-preview", item.preview));
           const lastFiles = Array.isArray(item.last?.files) ? item.last.files.length : 0;
           const lastChecks = Array.isArray(item.last?.checks) ? item.last.checks.length : 0;
-          if (lastFiles || lastChecks) {
-            const chips = el("div", "chip-row");
-            if (lastFiles) chips.appendChild(el("span", "meta-chip is-file", `${lastFiles} ${lastFiles === 1 ? "file" : "files"}`));
-            if (lastChecks) chips.appendChild(el("span", "meta-chip is-check", `${lastChecks} ${lastChecks === 1 ? "check" : "checks"}`));
-            tText.appendChild(chips);
-          }
+          const handoff = [
+            lastFiles ? `${lastFiles} ${lastFiles === 1 ? "file" : "files"}` : "",
+            lastChecks ? `${lastChecks} ${lastChecks === 1 ? "check" : "checks"}` : "",
+          ].filter(Boolean).join(", ");
+          if (handoff) tText.appendChild(el("div", "meta-mono", handoff));
           tLeft.append(createStatusSlot(item.blocked && !item.done ? "blocked" : item.state), tText);
           row.append(tLeft, makeWolfPill(item.member, item.blocked && !item.done ? "blocked" : item.state));
           list.appendChild(row);
@@ -847,7 +829,7 @@
         const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(isOpen) });
         const left = el("div", "collapse-left");
         const tLabel = el("span", "collapse-label-group");
-        tLabel.append(el("span", "collapse-title", th.title), el("span", `thread-status is-${status}`, status === "done" ? "Done" : status === "blocked" ? "Blocked" : "Active"));
+        tLabel.appendChild(el("span", "collapse-title", th.title));
         left.append(createStatusSlot(th.allDone ? "done" : th.anyBlocked ? "blocked" : th.anyWorking ? "working" : "waiting", true), tLabel);
         const right = el("div", "collapse-right");
         right.append(createProgressSvg(th.doneCount, th.total), el("span", "", `${th.doneCount}/${th.total}`), el("span", "chevron", isOpen ? "⌃" : "⌄"));
@@ -979,9 +961,9 @@
         const sender = el("button", "msg-sender", `@${displayName(p.agent, m?.role)}`, { type: "button", title: `Inspect @${p.agent}` });
         sender.addEventListener("click", () => toggleMember(p.agent));
         who.appendChild(sender);
-        if (m?.model) who.appendChild(el("span", "model-chip", m.model, { title: [m.provider, m.model].filter(Boolean).join(" / ") }));
+        if (m?.model) who.appendChild(el("span", "msg-model", m.model, { title: [m.provider, m.model].filter(Boolean).join(" / ") }));
         const targets = p.broadcast ? ["@all"] : (p.mentions || []).map((t) => `@${displayName(t, membersMap.get(t)?.role)}`);
-        if (targets.length > 0) who.appendChild(el("span", "msg-route", `→ ${targets.join(" ")}`));
+        if (targets.length > 0) who.appendChild(el("span", "msg-route", `-> ${targets.join(" ")}`));
         if (KIND_LABELS[p.kind]) who.appendChild(el("span", `kind-badge is-${p.kind}`, KIND_LABELS[p.kind]));
         if (p.priority === "high" || p.priority === "urgent") who.appendChild(el("span", `kind-badge is-${p.priority}`, p.priority.toUpperCase()));
         if (typeof p.taskId === "string" && p.taskId) {
@@ -990,7 +972,7 @@
           who.appendChild(taskChip);
         }
         if (typeof p.replyTo === "number" && p.replyTo > 0) {
-          const reply = el("button", "reply-pill", `↩ Reply to #${p.replyTo}`, { type: "button", title: `Jump to #${p.replyTo}` });
+          const reply = el("button", "reply-pill", `Re #${p.replyTo}`,{ type: "button", title: `Jump to #${p.replyTo}` });
           reply.addEventListener("click", () => jumpToPost(p.replyTo));
           who.appendChild(reply);
         }
@@ -1053,7 +1035,6 @@
 
       const tile = el("button", `avatar-tile is-${st}${alpha ? " is-alpha" : ""}${retired ? " is-retired" : ""}`, null, { type: "button", title: `Inspect ${label}` });
       tile.appendChild(createWolfSvg(m.name, m.role, st, alpha ? 40 : 34, alpha ? 30 : 25));
-      if (st === "waiting") tile.appendChild(el("span", "zz-badge", "zZ"));
       tile.addEventListener("click", () => toggleMember(m.name));
 
       const body = el("div", "member-body");
@@ -1061,18 +1042,13 @@
       const ident = el("div", "member-ident");
       const handle = el("button", "member-handle", `@${label}`, { type: "button", title: `Inspect ${label}` });
       handle.addEventListener("click", () => toggleMember(m.name));
-      ident.append(handle, stateBadge(st));
-      ident.appendChild(el("span", "role-pill", alpha ? "Alpha" : m.role || "worker"));
-      const chip = modelChip(m);
-      if (chip) ident.appendChild(chip);
+      ident.append(handle, stateBadge(st), memberSubline(m, alpha ? "Alpha" : m.role || "worker")); // role is always set, so never null
       top.appendChild(ident);
 
       const metaRow = el("div", "member-meta-row");
       const chans = Array.isArray(m.channels) && m.channels.length ? m.channels : ["main"];
       for (const ch of chans.slice(0, 4)) metaRow.appendChild(el("span", "member-chan", `#${ch}`));
       if (Array.isArray(m.owns) && m.owns.length) metaRow.appendChild(el("span", "meta-chip is-file", `${m.owns.length} ${m.owns.length === 1 ? "file" : "files"}`, { title: m.owns.join("\n") }));
-      const unread = countUnread(m, posts);
-      if (unread > 0) metaRow.appendChild(el("span", "unread-badge", `${unread} unread`));
       if (m.lastPostSeq > 0) {
         const seqBtn = el("button", "seq-btn", `#${m.lastPostSeq}`, { type: "button", title: "Jump to latest post" });
         seqBtn.addEventListener("click", () => jumpToPost(m.lastPostSeq));
@@ -1086,7 +1062,7 @@
       if (last) body.appendChild(el("div", "member-preview", oneLine(last.text, 240)));
 
       const actions = el("div", "member-actions");
-      if (deepLink) actions.appendChild(el("a", "btn-chip is-open-chat", "Open chat ↗", { href: deepLink, title: `Open ${label} chat in T3 Code` }));
+      if (deepLink) actions.appendChild(el("a", "btn-chip is-open-chat", "Open chat", { href: deepLink, title: `Open ${label} chat in T3 Code` }));
       const inspectBtn = el("button", `btn-chip${selected ? " is-active" : ""}`, "Inspect", { type: "button", "aria-pressed": String(selected) });
       inspectBtn.addEventListener("click", () => toggleMember(m.name));
       actions.appendChild(inspectBtn);
@@ -1686,16 +1662,20 @@
     const postCount = getPosts(s).length;
     const item = (value, label, cls) => {
       const n = el("span", `telemetry-item${cls ? ` ${cls}` : ""}`);
-      n.append(el("strong", "", value), document.createTextNode(` ${label}`));
+      n.append(el("strong", "", value), document.createTextNode(label ? ` ${label}` : ""));
       return n;
     };
     dom.telemetry.append(
-      item(String(working), working === 1 ? "wolf active" : "wolves active", working > 0 ? "is-working" : ""),
+      item(String(working), "working", working > 0 ? "is-working" : ""),
       item(String(postCount), postCount === 1 ? "post" : "posts"),
-      item(formatDuration(sessionElapsedMs(s)), "elapsed"),
+      item(formatDuration(sessionElapsedMs(s)), ""),
     );
     const taskSummary = getTaskSummary(s);
-    if (taskSummary) dom.telemetry.appendChild(taskPill(taskSummary, "telemetry-item is-tasks"));
+    if (taskSummary) {
+      const b = el("button", "telemetry-item is-tasks", `Tasks ${taskSummary.counts.done}/${taskSummary.total}`, { type: "button", title: "Open Kanban" });
+      b.addEventListener("click", () => setTab("kanban"));
+      dom.telemetry.appendChild(b);
+    }
   }
 
   function renderView() {

@@ -66,17 +66,14 @@
     const deps = list(task.blockedBy);
     const unresolved = summary.unresolved.get(task.id) || [];
     const isFlash = ctx.state.flashTaskId && String(ctx.state.flashTaskId).toLowerCase() === String(task.id).toLowerCase();
-    const card = el("article", `kb-card is-${task.status}${isFlash ? " is-flash" : ""}`, null, { id: `task-${task.id}`, "aria-label": `${task.id} ${task.title || ""}` });
+    const card = el("article", `kb-card is-${task.status}${task.priority === "urgent" ? " is-urgent" : ""}${isFlash ? " is-flash" : ""}`, null, { id: `task-${task.id}`, "aria-label": `${task.id} ${task.title || ""}` });
 
     const head = el("div", "kb-card-head");
     head.appendChild(el("span", "kb-id", task.id));
     if (task.priority === "high" || task.priority === "urgent") head.appendChild(el("span", `kb-priority is-${task.priority}`, task.priority));
     if (task.workstream) head.appendChild(el("span", "kb-workstream", task.workstream, { title: `Workstream ${task.workstream}` }));
-    if (task.status === "todo") {
-      head.appendChild(unresolved.length === 0
-        ? el("span", "kb-ready is-ready", "Ready")
-        : el("span", "kb-ready is-waiting", "Waiting on deps", { title: `Waiting on ${unresolved.join(", ")}` }));
-    }
+    // Waiting cards need no pill: the dependency row already says "Blocked by <id>".
+    if (task.status === "todo" && unresolved.length === 0) head.appendChild(el("span", "kb-ready is-ready", "Ready"));
     card.appendChild(head);
 
     card.appendChild(el("h4", "kb-title", task.title || task.id));
@@ -91,7 +88,7 @@
     const reviewers = list(task.reviewers);
     if (reviewers.length > 0) {
       const row = el("div", "kb-row");
-      row.appendChild(el("span", "kb-row-label", "Reviewers"));
+      row.appendChild(el("span", "kb-row-label", "Rev", { title: "Reviewers" }));
       const chips = el("div", "chip-row");
       for (const name of reviewers) chips.appendChild(memberChip(ctx, name, "kb-reviewer", false));
       row.appendChild(chips);
@@ -108,7 +105,6 @@
           type: "button",
           title: dep ? `${dep.id}: ${dep.title || ""} (${STATUS_LABELS[dep.status] || dep.status})` : `${id} not found`,
         });
-        if (!open) pill.appendChild(el("span", "kb-dep-check", "✓", { "aria-hidden": "true" }));
         pill.appendChild(document.createTextNode(label));
         pill.addEventListener("click", () => ctx.jumpToTask(dep ? dep.id : id));
         chips.appendChild(pill);
@@ -119,7 +115,8 @@
     const owns = list(task.owns);
     if (owns.length > 0) {
       const chips = el("div", "chip-row");
-      for (const f of owns) chips.appendChild(el("code", "meta-chip is-file", f, { title: f }));
+      for (const f of owns.slice(0, 3)) chips.appendChild(el("code", "meta-chip is-file", f, { title: f }));
+      if (owns.length > 3) chips.appendChild(el("span", "meta-chip is-more", `+${owns.length - 3} more`, { title: owns.slice(3).join("\n") }));
       card.appendChild(chips);
     }
 
@@ -208,13 +205,14 @@
 
     const chips = el("div", "kb-summary");
     const blockedN = summary.blockedIds.length;
-    for (const [text, cls] of [
-      [`${summary.readyIds.length} Ready`, "is-ready"],
-      [`${summary.counts.in_progress} In Progress`, "is-working"],
-      [`${summary.counts.in_review} In Review`, "is-review"],
-      [`${blockedN} Blocked`, blockedN > 0 ? "is-blocked" : ""],
-      [`${summary.counts.done}/${summary.total} Done`, "is-done"],
-    ]) chips.appendChild(el("span", `kpi-pill${cls ? ` ${cls}` : ""}`, text));
+    // Zero counts are noise; Done always shows as the progress anchor.
+    for (const [n, text, cls] of [
+      [summary.readyIds.length, `${summary.readyIds.length} ready`, "is-ready"],
+      [summary.counts.in_progress, `${summary.counts.in_progress} in progress`, "is-working"],
+      [summary.counts.in_review, `${summary.counts.in_review} in review`, "is-review"],
+      [blockedN, `${blockedN} blocked`, "is-blocked"],
+      [summary.total, `${summary.counts.done}/${summary.total} done`, "is-done"],
+    ]) if (n > 0) chips.appendChild(el("span", `kb-stat ${cls}`, text));
     controls.appendChild(chips);
     toolbar.appendChild(controls);
     container.appendChild(toolbar);
