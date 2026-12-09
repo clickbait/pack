@@ -62,10 +62,34 @@ export function sanitizeTaskId(raw: string): string {
   return id;
 }
 
+function hasUnsafeThreadSegment(seg: string): boolean {
+  let cur = seg;
+  for (let i = 0; i < 4; i += 1) {
+    if (cur.includes("..") || cur.includes("\0") || cur.includes("/") || cur.includes("\\") || UNSAFE_PCT_RE.test(cur)) {
+      return true;
+    }
+    let next: string;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (next === cur) return false;
+    cur = next;
+  }
+  return true;
+}
+
 export function sanitizeThreadLink(raw: string): string {
   const trimmed = raw.trim();
   const url = trimmed.match(MD_THREAD_LINK_RE)?.[1] ?? trimmed;
-  if (!THREAD_LINK_RE.test(url) || url.includes("..") || url.includes("\0") || UNSAFE_PCT_RE.test(url)) {
+  if (!THREAD_LINK_RE.test(url)) {
+    throw new PackStoreError("Invalid threadLink: expected t3-thread://v2/<env>/<thread> or t3code://threads/<env>/<thread>", 400);
+  }
+  const parts = url.split("/");
+  const envId = parts[3] ?? "";
+  const threadId = parts[4] ?? "";
+  if (envId.includes("..") || envId.includes("\0") || hasUnsafeThreadSegment(threadId)) {
     throw new PackStoreError("Invalid threadLink: expected t3-thread://v2/<env>/<thread> or t3code://threads/<env>/<thread>", 400);
   }
   return url;

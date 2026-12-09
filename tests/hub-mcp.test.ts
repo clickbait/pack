@@ -625,7 +625,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).toContain("toT3CodeDeepLink");
     expect(jsText).toContain("t3-thread:\\/\\/v2\\/");
     expect(jsText).toContain("t3code:\\/\\/threads\\/");
-    expect(jsText).toContain("`t3code://threads/${envId}/${threadId}`");
+    expect(jsText).toContain("`t3code://threads/${envId}/${encodedThreadId}`");
     // Execute actual toT3CodeDeepLink from app.js against real %3A links & dangerous encodings
     const helperMatch = jsText.match(
       /const T3_THREAD_RE[\s\S]*?const UNSAFE_PCT_RE[^\n]+\n/,
@@ -635,21 +635,38 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const toT3CodeDeepLink = vm.runInNewContext(
       `${helperMatch![0]}\n${fnMatch![0]}\ntoT3CodeDeepLink;`,
     ) as (raw: unknown) => string | null;
-    expect(
-      toT3CodeDeepLink(
-        "t3-thread://v2/env-local/thread:delegated-task:command%3Amcp%3A5970d649",
-      ),
-    ).toBe("t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649");
+    const delegatedDeepLink = toT3CodeDeepLink(
+      "t3-thread://v2/env-local/thread:delegated-task:command%3Amcp%3A5970d649",
+    );
+    expect(delegatedDeepLink).toBe(
+      "t3code://threads/env-local/thread%3Adelegated-task%3Acommand%253Amcp%253A5970d649",
+    );
+    // One decodeURIComponent by T3 Code's URL/route parser recovers the exact literal threadId
+    expect(decodeURIComponent(delegatedDeepLink!.split("/")[4]!)).toBe(
+      "thread:delegated-task:command%3Amcp%3A5970d649",
+    );
+    // Idempotent when already encoded, and also encodes raw delegated IDs passed with t3code://
+    expect(toT3CodeDeepLink(delegatedDeepLink)).toBe(delegatedDeepLink);
     expect(
       toT3CodeDeepLink(
         "t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649",
       ),
-    ).toBe("t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649");
+    ).toBe(delegatedDeepLink);
+    expect(
+      toT3CodeDeepLink("t3-thread://v2/env-local/97a5c903-c832-4ade-8f28-eca608a4be88"),
+    ).toBe("t3code://threads/env-local/97a5c903-c832-4ade-8f28-eca608a4be88");
+    expect(
+      toT3CodeDeepLink("t3-thread://v2/env-local/thread:subagent:e7e58af1e05d3eab"),
+    ).toBe("t3code://threads/env-local/thread%3Asubagent%3Ae7e58af1e05d3eab");
     for (const bad of [
       "javascript:alert(1)",
       "t3-thread://v2/env/bad%00null",
       "t3-thread://v2/env/%2e%2e",
       "t3code://threads/env/%2E%2E",
+      "t3code://threads/env/%252e%252e",
+      "t3code://threads/env/a%252fb",
+      "t3code://threads/env/a%255cb",
+      "t3code://threads/env/bad%2500null",
       "t3-thread://v2/env/a%2fb",
       "t3code://threads/env/a%2Fb",
       "t3-thread://v2/env/a%5cb",

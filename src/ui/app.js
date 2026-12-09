@@ -139,11 +139,23 @@
   function toT3CodeDeepLink(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
-    const m = T3_THREAD_RE.exec(trimmed) || T3_CODE_RE.exec(trimmed);
+    const fromThread = T3_THREAD_RE.exec(trimmed);
+    const m = fromThread || T3_CODE_RE.exec(trimmed);
     if (!m) return null;
     const [, envId, threadId] = m;
-    if (envId.includes("..") || threadId.includes("..") || UNSAFE_PCT_RE.test(threadId)) return null;
-    return `t3code://threads/${envId}/${threadId}`;
+    if (envId.includes("..") || envId.includes("\0")) return null;
+    let cur = threadId;
+    let safe = false;
+    for (let i = 0; i < 4; i += 1) {
+      if (cur.includes("..") || cur.includes("\0") || cur.includes("/") || cur.includes("\\") || UNSAFE_PCT_RE.test(cur)) return null;
+      let next;
+      try { next = decodeURIComponent(cur); } catch { return null; }
+      if (next === cur) { safe = true; break; }
+      cur = next;
+    }
+    if (!safe) return null;
+    const encodedThreadId = fromThread || threadId.includes(":") ? encodeURIComponent(threadId) : threadId;
+    return `t3code://threads/${envId}/${encodedThreadId}`;
   }
   // CSP img-src is 'self' data: and the hub serves no screenshot files, so only data:image URLs can render.
   const safeImageSrc = (raw) => (typeof raw === "string" && /^data:image\//.test(raw.trim()) ? raw.trim() : null);
