@@ -3,10 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
-  Channel, CreatePostInput, CreatePostResult, CreateSessionInput, JoinMemberInput, JoinMemberResult,
-  ListSessionsResponse, ManageChannelInput, ManageChannelResult, Member, MemberState, PackIndex,
-  PlanThread, Post, PostKind, PostScreenshot, ReadPostsOptions, ReadPostsResult, Session,
-  SessionPlan, SessionStatus, SessionSummary, UpdateMemberInput, UpdateSessionInput, WakeTarget,
+  ActiveBlocker, Channel, CreatePostInput, CreatePostResult, CreateSessionInput, DecisionSummary,
+  JoinMemberInput, JoinMemberResult, ListSessionsResponse, ManageChannelInput, ManageChannelResult,
+  Member, MemberState, OwnershipConflict, PackIndex, PlanThread, Post, PostKind, PostPriority,
+  PostScreenshot, ReadPostsOptions, ReadPostsResult, Session, SessionPlan, SessionStatus,
+  SessionSummary, UpdateMemberInput, UpdateSessionInput, WakeTarget,
 } from "./types.js";
 
 export const DEFAULT_CHANNEL = "main";
@@ -18,7 +19,8 @@ const MD_THREAD_LINK_RE = /^\[[^\]]*\]\(((?:t3-thread:\/\/v2|t3code:\/\/threads)
 const UNSAFE_PCT_RE = /%(?:00|2e|2f|5c)/i;
 const MEMBER_STATES = new Set<MemberState>(["working", "waiting", "done", "dismissed"]);
 const SESSION_STATUSES = new Set<SessionStatus>(["active", "closed"]);
-const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user"]);
+const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]);
+const POST_PRIORITIES = new Set<PostPriority>(["normal", "high", "urgent"]);
 const MEMBER_STRING_KEYS = ["role", "provider", "model", "threadId", "workspace", "brief"] as const;
 
 export class PackStoreError extends Error {
@@ -54,6 +56,97 @@ export function sanitizeThreadLink(raw: string): string {
   return url;
 }
 
+export function normalizeOwnPath(raw: string): string {
+  if (raw.includes("\0")) throw new PackStoreError("Invalid ownership path", 400);
+  return raw.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+}
+
+function normalizeOwns(owns: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of owns) {
+    const p = normalizeOwnPath(raw);
+    if (!p) continue;
+    const key = p.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(p); }
+  }
+  return out;
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  return al === "." || bl === "." || al === bl || al.startsWith(`${bl}/`) || bl.startsWith(`${al}/`);
+}
+
+export function findOwnershipConflicts(session: Session, memberName: string, owns?: string[]): OwnershipConflict[] {
+  if (!owns?.length) return [];
+  const selfLower = memberName.toLowerCase();
+  const conflicts: OwnershipConflict[] = [];
+  for (const other of Object.values(session.members)) {
+    if (other.name.toLowerCase() === selfLower) continue;
+    if (other.state === "dismissed" || other.state === "done") continue;
+    if (!other.owns?.length) continue;
+    for (const p of owns) {
+      for (const otherPath of other.owns) {
+        if (pathsOverlap(p, otherPath)) {
+          conflicts.push({ member: other.name, path: p, conflictingPath: otherPath });
+        }
+      }
+    }
+  }
+  return conflicts;
+}
+
+export function getActiveBlockers(session: Session): ActiveBlocker[] {
+  const out: ActiveBlocker[] = [];
+  for (const p of session.posts) {
+    if (p.kind !== "blocker" && p.kind !== "stall") continue;
+    const pLower = p.agent.toLowerCase();
+    const resolved = session.posts.some(
+      (q) => q.seq > p.seq && (q.replyTo === p.seq || (q.kind === "done" && q.agent.toLowerCase() === pLower)),
+    );
+    if (!resolved) {
+      out.push({
+        seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
+        ...(p.priority ? { priority: p.priority } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function getRecentDecisions(session: Session, limit = 20): DecisionSummary[] {
+  const decisions = session.posts
+    .filter((p) => p.kind === "decision")
+    .map((p): DecisionSummary => ({
+      seq: p.seq, agent: p.agent, channel: p.channel, text: p.text, time: p.time,
+      ...(p.contracts?.length ? { contracts: p.contracts } : {}),
+    }));
+  return limit > 0 ? decisions.slice(-limit) : decisions;
+}
+
+export function getOwnershipMap(session: Session): Record<string, string[]> {
+  const map: Record<string, string[]> = {};
+  for (const m of Object.values(session.members)) {
+    if (m.state !== "dismissed" && m.state !== "done" && m.owns?.length) {
+      map[m.name] = [...m.owns];
+    }
+  }
+  return map;
+}
+
+export function postMentionsMember(session: Session, post: Post, memberName: string, member?: Member): boolean {
+  const lower = memberName.toLowerCase();
+  if (post.mentions.some((m) => m.toLowerCase() === lower)) return true;
+  if (post.agent.toLowerCase() === lower) return false;
+  if (post.broadcast) return true;
+  return post.channelMentions.some((ch) =>
+    Boolean(member?.channels.includes(ch)) ||
+    Boolean(session.channels[ch]?.subscribers.some((s) => s.toLowerCase() === lower)),
+  );
+}
+
 export interface ParsedPostMetadata {
   mentions: string[];
   channelMentions: string[];
@@ -64,16 +157,20 @@ export interface ParsedPostMetadata {
 
 export function parsePostText(text: string, agent: string, knownMembers: Iterable<string> = []): ParsedPostMetadata {
   const byLower = new Map(Array.from(knownMembers, (n) => [n.toLowerCase(), n]));
-  const channelMentions = [...new Set(Array.from(text.matchAll(/(?<![a-zA-Z0-9_.-])@#([a-zA-Z0-9][a-zA-Z0-9_-]*)/g), (m) => m[1].toLowerCase()))];
-  const broadcast = /(?<![a-zA-Z0-9_.-])@all(?![a-zA-Z0-9_-])/i.test(text);
+  // Ignore @mentions / @all / @#channel inside fenced or inline code blocks to avoid accidental wake storms.
+  const prose = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]+`/g, " ");
+  const channelMentions = [...new Set(Array.from(prose.matchAll(/(?<![a-zA-Z0-9_.-])@#([a-zA-Z0-9][a-zA-Z0-9_-]*)/g), (m) => m[1].toLowerCase()))];
+  const broadcast = /(?<![a-zA-Z0-9_.-])@all(?![a-zA-Z0-9_-])/i.test(prose);
   const mentions = [...new Set(
-    Array.from(text.matchAll(/(?<![a-zA-Z0-9_.-])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g), (m) => m[1])
+    Array.from(prose.matchAll(/(?<![a-zA-Z0-9_.-])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g), (m) => m[1])
       .filter((n) => n.toLowerCase() !== "all")
       .map((n) => byLower.get(n.toLowerCase()) ?? n),
   )];
   const inferredKind: PostKind = /\[done\]/i.test(text) ? "done"
     : /\[blocked\]|\[blocker\]/i.test(text) ? "blocker"
     : /\[stall\]/i.test(text) ? "stall"
+    : /\[decision\]/i.test(text) ? "decision"
+    : /\[review\]|\[approved\]|\[changes-requested\]/i.test(text) ? "review"
     : agent.trim().toLowerCase() === "user" ? "user" : "message";
   const shot = text.match(/^\s*Screenshot:\s*([^|\r\n]+?)(?:\s*\|\s*([^\r\n]*))?\s*$/im);
   const screenshot = shot?.[1].trim() ? { path: shot[1].trim(), caption: (shot[2] ?? "").trim() } : undefined;
@@ -152,7 +249,14 @@ function applyMemberPatch(member: Member, patch: UpdateMemberInput): void {
   }
   if (patch.threadLink !== undefined) member.threadLink = sanitizeThreadLink(patch.threadLink);
   for (const key of MEMBER_STRING_KEYS) if (patch[key] !== undefined) member[key] = patch[key];
+  if (patch.owns !== undefined) member.owns = normalizeOwns(patch.owns);
   if (patch.lastReadSeq !== undefined) member.lastReadSeq = Math.max(0, patch.lastReadSeq);
+}
+
+function cleanStringList(items?: string[]): string[] | undefined {
+  if (!items) return undefined;
+  const cleaned = [...new Set(items.map((s) => s.trim()).filter(Boolean))];
+  return cleaned.length ? cleaned : undefined;
 }
 
 function computeWakeTargets(session: Session, sender: string, parsed: ParsedPostMetadata): WakeTarget[] {
@@ -165,10 +269,13 @@ function computeWakeTargets(session: Session, sender: string, parsed: ParsedPost
     const reason = mentionLowers.has(m.name.toLowerCase()) ? `mentioned directly (@${m.name})`
       : matchedCh ? `channel mention (@#${matchedCh})` : parsed.broadcast ? "broadcast (@all)" : undefined;
     if (reason) {
+      const lower = m.name.toLowerCase();
+      const unreadCount = session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== lower).length;
       targets.push({
         name: m.name, reason, ...(m.threadId ? { threadId: m.threadId } : {}),
         ...(m.threadLink ? { threadLink: m.threadLink } : {}), ...(m.provider ? { provider: m.provider } : {}),
         ...(m.model ? { model: m.model } : {}),
+        lastReadSeq: m.lastReadSeq, state: m.state, unreadCount,
       });
     }
   }
@@ -229,16 +336,28 @@ export class PackStore {
 
   private appendPost(
     session: Session, agent: string, channel: string, text: string, ts: string,
-    opts?: { kind?: PostKind; extraMentions?: string[]; screenshot?: PostScreenshot },
+    opts?: {
+      kind?: PostKind; extraMentions?: string[]; screenshot?: PostScreenshot;
+      replyTo?: number; files?: string[]; checks?: string[]; contracts?: string[]; priority?: PostPriority;
+    },
   ): { post: Post; parsed: ParsedPostMetadata } {
     const parsed = parsePostText(text, agent, Object.keys(session.members));
     const screenshot = opts?.screenshot?.path.trim()
       ? { path: opts.screenshot.path.trim(), caption: (opts.screenshot.caption ?? "").trim() } : parsed.screenshot;
+    const files = cleanStringList(opts?.files);
+    const checks = cleanStringList(opts?.checks);
+    const contracts = cleanStringList(opts?.contracts);
     const seq = ++session.head;
     const post: Post = {
       seq, agent, channel, text, time: ts, kind: opts?.kind ?? parsed.inferredKind,
       mentions: opts?.extraMentions ? [...new Set([...opts.extraMentions, ...parsed.mentions])] : parsed.mentions,
-      channelMentions: parsed.channelMentions, broadcast: parsed.broadcast, ...(screenshot ? { screenshot } : {}),
+      channelMentions: parsed.channelMentions, broadcast: parsed.broadcast,
+      ...(screenshot ? { screenshot } : {}),
+      ...(opts?.replyTo !== undefined ? { replyTo: opts.replyTo } : {}),
+      ...(files ? { files } : {}),
+      ...(checks ? { checks } : {}),
+      ...(contracts ? { contracts } : {}),
+      ...(opts?.priority !== undefined ? { priority: opts.priority } : {}),
     };
     session.posts.push(post);
     const senderKey = this.findMemberKey(session, agent);
@@ -330,12 +449,19 @@ export class PackStore {
       : { name: canonicalName, state: "working", channels, joinedAt: ts, updatedAt: ts, lastPostSeq: 0, lastReadSeq: 0 };
     applyMemberPatch(member, input);
     session.members[canonicalName] = member;
+    const ownershipConflicts = member.state !== "dismissed" && member.state !== "done"
+      ? findOwnershipConflicts(session, canonicalName, member.owns) : [];
     const briefPost = input.brief?.trim()
       ? this.appendPost(session, input.postedBy ? normalizeMemberName(input.postedBy) : DEFAULT_LEAD, DEFAULT_CHANNEL, input.brief, ts, { kind: "brief", extraMentions: [canonicalName] }).post
       : undefined;
     session.updatedAt = ts;
     this.saveSession(session);
-    return { member, ...(briefPost ? { briefPost } : {}), head: session.head };
+    return {
+      member,
+      ...(briefPost ? { briefPost } : {}),
+      head: session.head,
+      ...(ownershipConflicts.length ? { ownershipConflicts } : {}),
+    };
   }
 
   updateMember(sessionId: string | undefined, name: string, patch: UpdateMemberInput): Member {
@@ -362,6 +488,13 @@ export class PackStore {
     const ts = nowIso();
     if (!input.text?.trim()) throw new PackStoreError("Post text cannot be empty", 400);
     if (input.kind !== undefined && !POST_KINDS.has(input.kind)) throw new PackStoreError(`Invalid post kind: "${String(input.kind)}"`, 400);
+    if (input.priority !== undefined && !POST_PRIORITIES.has(input.priority)) throw new PackStoreError(`Invalid post priority: "${String(input.priority)}"`, 400);
+    if (input.nextState !== undefined && !MEMBER_STATES.has(input.nextState)) throw new PackStoreError(`Invalid nextState: "${String(input.nextState)}"`, 400);
+    if (input.replyTo !== undefined) {
+      if (!Number.isInteger(input.replyTo) || input.replyTo < 1 || input.replyTo > session.head) {
+        throw new PackStoreError(`Invalid replyTo: post #${String(input.replyTo)} does not exist (head is #${session.head})`, 400);
+      }
+    }
     const agent = normalizeMemberName(input.agent);
     const senderKey = this.findMemberKey(session, agent);
     const canonicalAgent = senderKey ? session.members[senderKey].name : agent;
@@ -372,33 +505,57 @@ export class PackStore {
       const ch = ensureChannel(session, chName, canonicalAgent, ts);
       if (senderKey) { addUnique(ch.subscribers, canonicalAgent); addUnique(session.members[senderKey].channels, chName); }
     }
-    const { post, parsed } = this.appendPost(session, canonicalAgent, chName, input.text, ts, { kind: input.kind, screenshot: input.screenshot });
+    const { post, parsed } = this.appendPost(session, canonicalAgent, chName, input.text, ts, {
+      kind: input.kind, screenshot: input.screenshot, replyTo: input.replyTo,
+      files: input.files, checks: input.checks, contracts: input.contracts, priority: input.priority,
+    });
+    let updatedMemberState: MemberState | undefined;
+    if (input.nextState !== undefined && senderKey) {
+      session.members[senderKey].state = input.nextState;
+      session.members[senderKey].updatedAt = ts;
+      updatedMemberState = input.nextState;
+    }
     const wakeTargets = computeWakeTargets(session, canonicalAgent, parsed);
     session.updatedAt = ts;
     this.saveSession(session);
-    return { post, head: session.head, wakeTargets };
+    return { post, head: session.head, wakeTargets, ...(updatedMemberState !== undefined ? { memberState: updatedMemberState } : {}) };
   }
 
   readPosts(sessionId: string | undefined, opts: ReadPostsOptions = {}): ReadPostsResult {
     const session = this.getSession(sessionId);
+    if (opts.kind !== undefined && !POST_KINDS.has(opts.kind)) {
+      throw new PackStoreError(`Invalid post kind: "${String(opts.kind)}"`, 400);
+    }
     const hasSeqs = Array.isArray(opts.seqs) && opts.seqs.length > 0;
     const chFilter = opts.channel?.trim() && opts.channel.trim().replace(/^#+/, "").toLowerCase() !== "all"
       ? normalizeChannelName(opts.channel) : undefined;
-    let posts = hasSeqs
-      ? session.posts.filter((p) => new Set(opts.seqs).has(p.seq))
-      : session.posts.filter((p) => (!chFilter || p.channel === chFilter) && (typeof opts.since !== "number" || !Number.isFinite(opts.since) || p.seq > opts.since));
+    const agentName = opts.agent?.trim() ? normalizeMemberName(opts.agent) : undefined;
+    const readerKey = agentName ? this.findMemberKey(session, agentName) : undefined;
+    const reader = readerKey ? session.members[readerKey] : undefined;
+    const explicitSince = typeof opts.since === "number" && Number.isFinite(opts.since) ? opts.since : undefined;
+    const effectiveSince = explicitSince !== undefined ? explicitSince : (opts.unreadOnly && reader ? reader.lastReadSeq : undefined);
+    const seqSet = hasSeqs ? new Set(opts.seqs) : undefined;
+
+    let posts = seqSet
+      ? session.posts.filter((p) => seqSet.has(p.seq))
+      : session.posts.filter((p) => (!chFilter || p.channel === chFilter) && (effectiveSince === undefined || p.seq > effectiveSince));
+
+    if (opts.kind !== undefined) {
+      posts = posts.filter((p) => p.kind === opts.kind);
+    }
+    if (opts.mentionsOnly && agentName) {
+      posts = posts.filter((p) => postMentionsMember(session, p, reader?.name ?? agentName, reader));
+    }
+
     if (!hasSeqs && typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
       const limit = Math.floor(opts.limit);
-      posts = typeof opts.since === "number" && Number.isFinite(opts.since) ? posts.slice(0, limit) : posts.slice(-limit);
+      posts = effectiveSince !== undefined ? posts.slice(0, limit) : posts.slice(-limit);
     }
-    if (opts.agent?.trim()) {
-      const key = this.findMemberKey(session, normalizeMemberName(opts.agent));
-      if (key) {
-        const m = session.members[key];
-        const next = posts.length > 0 ? Math.max(m.lastReadSeq, posts[posts.length - 1].seq)
-          : !hasSeqs && !chFilter ? Math.max(m.lastReadSeq, session.head) : m.lastReadSeq;
-        if (next !== m.lastReadSeq) { m.lastReadSeq = next; m.updatedAt = nowIso(); this.saveSession(session); }
-      }
+    if (opts.advanceRead !== false && reader) {
+      const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly;
+      const next = posts.length > 0 ? Math.max(reader.lastReadSeq, posts[posts.length - 1].seq)
+        : isUnfiltered ? Math.max(reader.lastReadSeq, session.head) : reader.lastReadSeq;
+      if (next !== reader.lastReadSeq) { reader.lastReadSeq = next; reader.updatedAt = nowIso(); this.saveSession(session); }
     }
     return { posts, head: session.head };
   }

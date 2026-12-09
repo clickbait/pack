@@ -6,7 +6,7 @@ import { DEFAULT_HUB_PORT, HUB_HOST, formatBoardUrl, getHubFilePath, resolveData
 import type {
   CreatePostInput, CreatePostResult, CreateSessionInput, HealthResponse, HubInfo,
   JoinMemberInput, JoinMemberResult, ListSessionsResponse, ManageChannelInput, ManageChannelResult,
-  Member, ReadPostsOptions, ReadPostsResult, Session, SessionResponse, UpdateMemberInput, UpdateSessionInput,
+  Member, OwnershipConflict, ReadPostsOptions, ReadPostsResult, Session, SessionResponse, UpdateMemberInput, UpdateSessionInput,
 } from "./types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -171,7 +171,7 @@ export class PackHubClient {
     this.request("PATCH", `/api/sessions/${this.sid(sessionId)}`, patch);
   joinMember = (sessionId: string | undefined, input: JoinMemberInput): Promise<JoinMemberResult & { boardUrl: string }> =>
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/members`, input);
-  updateMember = (sessionId: string | undefined, name: string, patch: UpdateMemberInput): Promise<{ member: Member }> =>
+  updateMember = (sessionId: string | undefined, name: string, patch: UpdateMemberInput): Promise<{ member: Member; ownershipConflicts?: OwnershipConflict[] }> =>
     this.request("PATCH", `/api/sessions/${this.sid(sessionId)}/members/${encodeURIComponent(name)}`, patch);
   createPost = (sessionId: string | undefined, input: CreatePostInput): Promise<CreatePostResult> =>
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/posts`, input);
@@ -184,14 +184,20 @@ export class PackHubClient {
     if (opts.limit !== undefined) params.set("limit", String(opts.limit));
     if (opts.channel?.trim()) params.set("channel", opts.channel);
     if (opts.seqs?.length) params.set("seqs", opts.seqs.join(","));
+    if (opts.agent?.trim()) params.set("forAgent", opts.agent.trim());
+    if (opts.unreadOnly) params.set("unreadOnly", "true");
+    if (opts.mentionsOnly) params.set("mentionsOnly", "true");
+    if (opts.kind) params.set("kind", opts.kind);
     const qs = params.toString();
     const res = await this.request<ReadPostsResult>("GET", `/api/sessions/${this.sid(sessionId)}/posts${qs ? `?${qs}` : ""}`);
 
     // Advance lastReadSeq via PATCH instead of mutating on GET.
-    if (opts.agent?.trim()) {
+    if (opts.agent?.trim() && opts.advanceRead !== false) {
+      const isUnfiltered = !opts.seqs?.length && !opts.kind && !opts.mentionsOnly &&
+        (!opts.channel || opts.channel.replace(/^#+/, "").toLowerCase() === "all");
       const nextSeq = res.posts.length
         ? res.posts[res.posts.length - 1].seq
-        : (!opts.seqs?.length && (!opts.channel || opts.channel.replace(/^#+/, "").toLowerCase() === "all") ? res.head : 0);
+        : (isUnfiltered ? res.head : 0);
       if (nextSeq > 0) {
         try { await this.updateMember(sessionId, opts.agent.trim().replace(/^@+/, ""), { lastReadSeq: nextSeq }); }
         catch (err) { if (!(err instanceof PackHubError && err.statusCode === 404)) throw err; }

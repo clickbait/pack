@@ -5,11 +5,13 @@ import { z } from "zod";
 
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
-import type { MemberState, Post, Session, UpdateMemberInput, WakeTarget } from "./types.js";
+import { getActiveBlockers, getOwnershipMap, getRecentDecisions, postMentionsMember } from "./store.js";
+import type { CompactPost, MemberState, Post, ReadDigest, Session, UpdateMemberInput, WakeTarget } from "./types.js";
 
 const sessionIdField = z.string().optional().describe("Session ID. Defaults to the active session.");
 const memberStateSchema = z.enum(["working", "waiting", "done", "dismissed"]);
-const postKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user"]);
+const postKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]);
+const postPrioritySchema = z.enum(["normal", "high", "urgent"]);
 const channelOpSchema = z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]);
 const tasksSchema = z.union([z.record(z.string(), z.array(z.string())), z.array(z.string())]);
 const planThreadSchema = z.object({
@@ -38,6 +40,43 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
   }
 }
 
+function toCompactPost(p: Post): CompactPost {
+  return {
+    seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
+    ...(p.replyTo !== undefined ? { replyTo: p.replyTo } : {}),
+    ...(p.priority !== undefined ? { priority: p.priority } : {}),
+    ...(p.files?.length ? { files: p.files } : {}),
+    ...(p.checks?.length ? { checks: p.checks } : {}),
+    ...(p.contracts?.length ? { contracts: p.contracts } : {}),
+    ...(p.mentions.length ? { mentions: p.mentions } : {}),
+    ...(p.channelMentions.length ? { channelMentions: p.channelMentions } : {}),
+    ...(p.broadcast ? { broadcast: true } : {}),
+    ...(p.screenshot ? { screenshot: p.screenshot } : {}),
+  };
+}
+
+function buildReadDigest(session: Session, agent?: string): ReadDigest {
+  const memberStates: Record<string, MemberState> = {};
+  for (const m of Object.values(session.members)) memberStates[m.name] = m.state;
+  const cleanedAgent = agent?.trim().replace(/^@+/, "");
+  const member = cleanedAgent
+    ? Object.values(session.members).find((m) => m.name.toLowerCase() === cleanedAgent.toLowerCase())
+    : undefined;
+  const unreadCount = member
+    ? session.posts.filter((p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== member.name.toLowerCase()).length
+    : 0;
+  const pendingMentions = member
+    ? session.posts.filter((p) => p.seq > member.lastReadSeq && postMentionsMember(session, p, member.name, member)).map((p) => p.seq)
+    : [];
+  return {
+    head: session.head,
+    unreadCount,
+    activeBlockers: getActiveBlockers(session),
+    pendingMentions,
+    memberStates,
+  };
+}
+
 function buildStatusPayload(session: Session, boardUrl: string) {
   const states: Record<string, MemberState> = {};
   const unreadCounts: Record<string, number> = {};
@@ -54,7 +93,16 @@ function buildStatusPayload(session: Session, boardUrl: string) {
   return {
     sessionId: session.id, title: session.title, status: session.status, head: session.head,
     boardUrl, roster, states, unreadCounts, channels: Object.values(session.channels),
+    activeBlockers: getActiveBlockers(session),
+    decisions: getRecentDecisions(session),
+    ownershipMap: getOwnershipMap(session),
   };
+}
+
+function buildPostPreview(post: Post, maxLen = 100): string {
+  const singleLine = post.text.replace(/\s+/g, " ").trim();
+  const truncated = singleLine.length > maxLen ? `${singleLine.slice(0, maxLen - 3)}...` : singleLine;
+  return `#${post.seq} [${post.kind}] ${truncated}`;
 }
 
 function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: string): string {
@@ -62,16 +110,27 @@ function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: stri
 
   const withThread = wakeTargets.filter((t): t is WakeTarget & { threadId: string } => Boolean(t.threadId?.trim()));
   const withoutThread = wakeTargets.filter((t) => !t.threadId?.trim());
+  const preview = buildPostPreview(post);
   const lines: string[] = [];
 
   if (withThread.length > 0) {
     lines.push(`Wake ${withThread.length} mentioned member(s) with t3_thread_send:`);
     for (const t of withThread) {
+      const since = t.lastReadSeq ?? 0;
       const readArgs = sessionId
-        ? `sessionId: ${JSON.stringify(sessionId)}, agent: ${JSON.stringify(t.name)}`
-        : `agent: ${JSON.stringify(t.name)}`;
-      const msg = `New board message (#${post.seq}) from ${post.agent} on #${post.channel} (${t.reason}). Run pack_read({ ${readArgs} }) to catch up.`;
-      lines.push(`- @${t.name} (${t.reason}): t3_thread_send({ threadId: ${JSON.stringify(t.threadId)}, message: ${JSON.stringify(msg)}, mode: "auto" })`);
+        ? `sessionId: ${JSON.stringify(sessionId)}, since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`
+        : `since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`;
+      const unreadNote = typeof t.unreadCount === "number" && t.unreadCount > 0 ? ` (${t.unreadCount} unread)` : "";
+      const msg = `Board update ${preview} from ${post.agent} on #${post.channel} (${t.reason})${unreadNote}. Run pack_read({ ${readArgs} }) to catch up.`;
+      if (t.state === "working") {
+        const steerNote = post.priority === "urgent"
+          ? 'currently active (urgent - use mode: "steer")'
+          : 'currently active - wait for their next read or use mode: "steer" only if urgent';
+        lines.push(`- @${t.name} (${t.reason}, state=working, ${steerNote}): t3_thread_send({ threadId: ${JSON.stringify(t.threadId)}, message: ${JSON.stringify(msg)}, mode: "steer" })`);
+      } else {
+        const stateNote = t.state ? `, state=${t.state}` : "";
+        lines.push(`- @${t.name} (${t.reason}${stateNote}): t3_thread_send({ threadId: ${JSON.stringify(t.threadId)}, message: ${JSON.stringify(msg)}, mode: "auto" })`);
+      }
     }
   }
   if (withoutThread.length > 0) {
@@ -146,6 +205,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         threadLink: z.string().optional().describe("T3 Code chat link (t3-thread://v2/...) so clicking the wolf opens that agent's chat."),
         workspace: z.string().optional().describe("Workspace or git worktree path."),
         brief: z.string().optional().describe("Initial assignment posted to the board."),
+        owns: z.array(z.string().min(1)).optional().describe("File or directory paths owned by this member. Checked for active overlaps."),
         channels: z.array(z.string()).optional().describe("Extra channels to subscribe to alongside main."),
         postedBy: z.string().optional().describe("Sender name for the brief. Defaults to alpha."),
       }).strict(),
@@ -159,7 +219,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Inspect or update pack status",
       description:
-        "Read the pack roster, member states, unread counts, channels, head, and boardUrl, or update or dismiss a member.",
+        "Read the pack roster, member states, unread counts, active blockers, recent decisions, ownership map, channels, head, and boardUrl, or update or dismiss a member.",
       inputSchema: z.object({
         action: z.enum(["get", "set_state", "dismiss"]).optional().describe('Action to run. Defaults to "get".'),
         sessionId: sessionIdField,
@@ -169,6 +229,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         model: z.string().optional().describe("Updated model ID."),
         threadId: z.string().optional().describe("Updated T3 Code thread ID."),
         threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
+        owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
       }).strict(),
     },
     (args) =>
@@ -187,14 +248,19 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           ...(args.model !== undefined ? { model: args.model } : {}),
           ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
           ...(args.threadLink !== undefined ? { threadLink: args.threadLink } : {}),
+          ...(args.owns !== undefined ? { owns: args.owns } : {}),
         };
         if (Object.keys(patch).length === 0) {
-          throw new ToolInputError('Provide at least one field: "state", "provider", "model", "threadId", or "threadLink".');
+          throw new ToolInputError('Provide at least one field: "state", "provider", "model", "threadId", "threadLink", or "owns".');
         }
 
-        const { member } = await hubClient.updateMember(args.sessionId, name, patch);
+        const { member, ownershipConflicts } = await hubClient.updateMember(args.sessionId, name, patch);
         const sessionRes = await hubClient.getSession(args.sessionId);
-        return { updatedMember: member, ...buildStatusPayload(sessionRes.session, sessionRes.boardUrl) };
+        return {
+          updatedMember: member,
+          ...(ownershipConflicts?.length ? { ownershipConflicts } : {}),
+          ...buildStatusPayload(sessionRes.session, sessionRes.boardUrl),
+        };
       }),
   );
 
@@ -203,14 +269,20 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Post a message to the board",
       description:
-        "Post a message to the shared board. Parses @name, @all, and @#channel mentions plus [done]/[blocked]/[stall] tags, and returns wakeTargets and t3_thread_send wakeup hints.",
+        "Post a message to the shared board. Parses @name, @all, and @#channel mentions plus [done]/[blocked]/[stall]/[decision]/[review] tags, supports structured metadata and atomic nextState updates, and returns wakeTargets and delta t3_thread_send wakeup hints.",
       inputSchema: z.object({
         sessionId: sessionIdField,
         agent: z.string().min(1).describe("Sender roster name (for example alpha, builder, verifier)."),
-        text: z.string().min(1).describe("Message text. Supports @name, @all, @#channel, [done]/[blocked]/[stall], and Screenshot lines."),
+        text: z.string().min(1).describe("Message text. Supports @name, @all, @#channel, [done]/[blocked]/[stall]/[decision]/[review], and Screenshot lines."),
         channel: z.string().optional().describe('Target channel. Defaults to "main".'),
         kind: postKindSchema.optional().describe("Explicit post kind. Auto-detected from text when omitted."),
         screenshot: z.object({ path: z.string().min(1), caption: z.string().optional() }).strict().optional().describe("Optional screenshot attachment."),
+        replyTo: z.number().int().positive().optional().describe("Sequence number of an earlier post being replied to or resolved."),
+        files: z.array(z.string().min(1)).optional().describe("Files created or modified in this update."),
+        checks: z.array(z.string().min(1)).optional().describe("Verification checks run and their outcomes."),
+        contracts: z.array(z.string().min(1)).optional().describe("Exported interfaces, APIs, or decisions for peer agents."),
+        priority: postPrioritySchema.optional().describe("Message priority: normal, high, or urgent."),
+        nextState: memberStateSchema.optional().describe("Atomically update the sender state alongside this post."),
       }).strict(),
     },
     ({ sessionId, screenshot, ...rest }) =>
@@ -228,7 +300,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Read board messages",
       description:
-        "Read board messages oldest first. Filter by since, seqs, channel, or limit. Pass agent to advance that member's lastReadSeq.",
+        "Read board messages oldest first. Filter by since, seqs, channel, limit, unreadOnly, mentionsOnly, or kind. Pass compact for concise posts and digest, and pass agent to advance lastReadSeq.",
       inputSchema: z.object({
         sessionId: sessionIdField,
         since: z.number().int().min(0).optional().describe("Return messages with seq greater than this value."),
@@ -236,12 +308,22 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         channel: z.string().optional().describe('Filter to one channel name, or "all" for every channel.'),
         limit: z.number().int().positive().optional().describe("Maximum number of messages to return."),
         agent: z.string().optional().describe("Reader roster name. Advances that member's lastReadSeq."),
+        unreadOnly: z.boolean().optional().describe("When agent is set and since is omitted, return only posts with seq greater than member.lastReadSeq."),
+        mentionsOnly: z.boolean().optional().describe("Return only posts mentioning agent, @all, or a subscribed @#channel."),
+        kind: postKindSchema.optional().describe("Filter posts by kind."),
+        compact: z.boolean().optional().describe("Return compact post objects and a concise session digest."),
       }).strict(),
     },
-    ({ sessionId, ...opts }) =>
+    ({ sessionId, compact, ...opts }) =>
       runTool(async () => {
         const res = await hubClient.readPosts(sessionId, opts);
-        return { ...res, count: res.posts.length };
+        const posts = compact ? res.posts.map(toCompactPost) : res.posts;
+        if (compact || opts.agent?.trim()) {
+          const sessionRes = await hubClient.getSession(sessionId);
+          const digest = buildReadDigest(sessionRes.session, opts.agent);
+          return { posts, head: res.head, count: posts.length, digest };
+        }
+        return { posts, head: res.head, count: posts.length };
       }),
   );
 

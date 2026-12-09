@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>T3 Pack</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 16' shape-rendering='crispEdges'%3E%3Crect width='24' height='16' rx='3' fill='%2309090b'/%3E%3Crect x='17' y='1' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='13' y='2' width='1' height='1' fill='%237b828c'/%3E%3Crect x='16' y='2' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='15' y='4' width='1' height='1' fill='%23d9a452'/%3E%3Crect x='10' y='5' width='7' height='4' fill='%23aeb4bc'/%3E%3Crect x='7' y='9' width='10' height='3' fill='%23aeb4bc'/%3E%3Crect x='1' y='10' width='2' height='2' fill='%23d8dde3'/%3E%3Crect x='3' y='11' width='9' height='3' fill='%237b828c'/%3E%3Crect x='14' y='12' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='5' y='15' width='14' height='1' fill='%23556176'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' rx='3.5' fill='%2308090c'/%3E%3Crect x='.5' y='.5' width='15' height='15' rx='3' fill='none' stroke='%23d9a452' stroke-opacity='.45'/%3E%3Cpath d='M4 3h1v1h1v1h4V4h1V3h1v3h1v3h-1v1h-1v1h-1v1H6v-1H5v-1H4V9H3V6h1z' fill='%23aeb4bc'/%3E%3Cpath d='M5 5h1v1H5zM10 5h1v1h-1zM4 8h1v1H4zM11 8h1v1h-1z' fill='%237b828c'/%3E%3Cpath d='M7 10h2v1H7z' fill='%23d8dde3'/%3E%3Cpath d='M6 7h1v1H6zM9 7h1v1H9z' fill='%23e2a94b'/%3E%3Cpath d='M7 11h2v1H7z' fill='%232e333c'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -12,21 +12,26 @@
     <header class="topbar" role="banner">
       <div class="topbar-main">
         <div class="title-group">
+          <span id="brand-emblem" class="brand-emblem" aria-hidden="true"></span>
           <h1 id="session-title" class="session-title">T3 Pack</h1>
+          <span id="session-status-pill" class="session-status-pill" hidden></span>
           <label class="sr-only" for="session-select">Switch session</label>
           <select id="session-select" class="session-select" aria-label="Switch session" hidden></select>
         </div>
 
-        <span id="sse-status" class="sse-status is-reconnecting" role="status" aria-live="polite">
-          <span class="sse-dot" aria-hidden="true"></span>
-          <span id="sse-label">Connecting</span>
-        </span>
+        <div class="topbar-right">
+          <div id="topbar-telemetry" class="topbar-telemetry" aria-label="Session telemetry"></div>
+          <span id="sse-status" class="sse-status is-reconnecting" role="status" aria-live="polite">
+            <span class="sse-dot" aria-hidden="true"></span>
+            <span id="sse-label">Connecting</span>
+          </span>
+        </div>
       </div>
 
       <nav class="tabbar" role="tablist" aria-label="Board views">
         <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="board">
-          <span>Board</span><span id="tab-board-count" class="tab-count"></span>
+          <span>Board</span><span id="tab-board-count" class="tab-count"></span><span id="tab-board-alert" class="tab-alert-dot" title="Active blockers" hidden></span>
         </button>
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="members">
           <span>Members</span><span id="tab-members-count" class="tab-count"></span>
@@ -38,6 +43,8 @@
     <main id="view" class="view" aria-live="polite"></main>
   </div>
 
+  <script src="/wolves.js" defer></script>
+  <script src="/graph.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

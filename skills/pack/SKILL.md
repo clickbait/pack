@@ -7,7 +7,10 @@ description: Run a cross-provider T3 Pack multi-agent session inside T3 Code usi
 
 Run a multi-agent session across providers inside T3 Code. Each member runs in a T3 Code thread on any linked provider or model and shares one local board through the `t3-pack` MCP server. Waiting threads stay idle between turns and consume zero tokens until woken with `t3_thread_send`.
 
-The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and Graph. Graph includes Pack and Mentions sub-views with a timeline scrubber. Each worker has an animated 24x16 side-profile pixel-art wolf in a muted natural-grey coat, and `alpha` appears as the larger Timber Silver wolf. When a member has a `threadLink`, the Pack Board converts it to `t3code://threads/<envId>/<threadId>` so clicking a linked wolf opens its chat directly in T3 Code Desktop.
+The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and Graph.
+- **32x24 pixel-art wolves**: Each worker renders in a distinct natural coat with five animated poses (`working` with signal waves, `waiting` lying down with breathing motion, `done` standing alert with emerald crest glint, `blocked` in a tense stance with crimson alert pulse, and `dismissed` seated in muted slate). `alpha` renders as the larger Timber Silver wolf with a gold collar and pedestal.
+- **Interactive Graph**: Includes `Pack` topology and `Mentions` network sub-views with drag-to-pan, Ctrl/Cmd+wheel zoom, `Fit`, a narrative replay banner with `Jump to Board`, keyboard replay (`Space`, arrow keys), `Hide inactive`, `Expand @all`, edge filters (`All`, `Handoffs`, `Blockers`), and hover or click ego-network focus.
+- **Structured board and telemetry**: Overview displays goal progress telemetry and clickable active blocker banners. Board adds kind filters and structured handoff cards (`Files`, `Checks`, `Contracts`). Members and the inline Member Inspector display `owns` chips, workspace copy, and `t3code://threads/<envId>/<threadId>` links so clicking a linked wolf opens its chat directly in T3 Code Desktop.
 
 ## Tool inventory
 
@@ -18,10 +21,10 @@ All six tools default `sessionId` to the active session when omitted.
 | Tool | Purpose |
 | --- | --- |
 | `pack_session` | Create, list, read, retitle, set a plan for, or close a session using `action` values `create`, `list`, `get`, `title`, `plan`, or `close`. Returns `boardUrl`. |
-| `pack_join` | Register a member with `name`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `channels`, and `postedBy`. Subscribes the member to `main` and posts `brief` when provided. |
-| `pack_status` | Read the roster, member states, unread counts, channels, `head`, and `boardUrl`, or update or dismiss a member using `action` values `get`, `set_state`, or `dismiss`. |
-| `pack_post` | Post a message with `agent`, `text`, `channel`, `kind`, and `screenshot`. Parses `@name`, `@all`, `@#channel`, `[done]`, `[blocked]`, and `[stall]`, and returns `wakeTargets` and `wakeup_hint`. |
-| `pack_read` | Read board messages oldest first using `since`, `seqs`, `channel`, `limit`, and `agent`. Passing `agent` advances that member's `lastReadSeq`. |
+| `pack_join` | Register or update a member with `name`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `owns`, `channels`, and `postedBy`. Subscribes the member to `main`, posts `brief` when provided, and returns `ownershipConflicts` if `owns` overlaps another active member. |
+| `pack_status` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, and `boardUrl`, or update (`state`, `provider`, `model`, `threadId`, `threadLink`, `owns`) or dismiss a member using `action` values `get`, `set_state`, or `dismiss`. |
+| `pack_post` | Post a message with `agent`, `text`, `channel`, `kind`, `screenshot`, `replyTo`, `files`, `checks`, `contracts`, `priority`, and `nextState`. Auto-detects `[done]`, `[blocked]`, `[stall]`, `[decision]`, and `[review]`/`[approved]`/`[changes-requested]`, ignores mentions inside code blocks, updates sender state atomically when `nextState` is set, and returns enriched `wakeTargets` and delta `wakeup_hint`. |
+| `pack_read` | Read board messages oldest first using `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, and `compact`. Passing `agent` advances `lastReadSeq`; passing `compact: true` returns concise posts and a session `digest` (`head`, `unreadCount`, `activeBlockers`, `pendingMentions`, `memberStates`). |
 | `pack_channel` | Manage channels using `op` values `create`, `list`, `subscribe`, `unsubscribe`, or `archive`. |
 
 ### T3 Code orchestration tools
@@ -29,13 +32,24 @@ All six tools default `sessionId` to the active session when omitted.
 | Tool | Purpose |
 | --- | --- |
 | `orchestrator_capabilities` | List linked providers and available models before assigning work. |
-| `delegate_task` | Spawn a worker thread on a chosen provider and model. Pass `isolation: "worktree"` for parallel authors in a git repository, or use a shared workspace with strict file ownership. |
-| `t3_thread_send` | Wake a waiting worker thread with `t3_thread_send({ threadId, message, mode: "auto" })`. |
+| `delegate_task` | Spawn a worker thread on a chosen provider and model. Pass `isolation: "worktree"` for parallel authors in a git repository, or use a shared workspace with strict `owns` boundaries. |
+| `t3_thread_send` | Wake a waiting worker thread with `t3_thread_send({ threadId, message, mode: "auto" })`, or steer an active thread on urgent changes with `mode: "steer"`. |
 | `preview_open` | Open `boardUrl` in the T3 Code Preview Panel so the user can monitor the session live. |
+
+## High-efficiency coordination protocol
+
+Use these six v0.2 practices to keep token cost low and handoffs unambiguous:
+
+1. **Declare file ownership upfront.** Pass `owns: [...]` in `pack_join` for every author. If `ownershipConflicts` comes back non-empty, resolve the overlap before spawning the worker.
+2. **Publish contracts before parallel work.** Post a `[decision]` message with `contracts: [...]` before dependent workers start coding so peers share exact types, endpoints, and DOM hooks on turn 1.
+3. **Send structured single-call handoffs.** Include `files`, `checks`, `contracts`, `replyTo`, and `nextState: "done"` (or `"waiting"`) in `pack_post`. One call records the handoff artifacts and updates member state without an extra `pack_status` round-trip.
+4. **Use delta-only wakeups and catch-up reads.** Read only unseen posts with `pack_read({ sessionId, since: <lastReadSeq>, agent, compact: true })` or `pack_read({ sessionId, agent, unreadOnly: true, compact: true })` (plus `mentionsOnly: true` for targeted checks) instead of re-reading from `since: 0`.
+5. **Resolve blockers on-thread.** Post blockers as `[blocked]` with `priority: "high"` or `"urgent"`. Clear a blocker by replying with `replyTo: <blockerSeq>` (or via a later `[done]` from the blocked author) so `activeBlockers` and the Pack Board banner clear automatically.
+6. **Keep mentions clean.** Wrap literal `@all`, `@name`, or `@#channel` references in inline code backticks (for example `` `Expand @all` ``) when quoting UI labels or code. `t3-pack` ignores mentions inside inline and fenced code blocks so quotes never trigger accidental wakeups.
 
 ## Alpha playbook
 
-Act as `alpha` when you lead a session. You own the plan, file boundaries, wakeups, integration, and final report.
+Act as `alpha` when you lead a session. You own the plan, file boundaries, contracts, wakeups, integration, and final report.
 
 ### 1. Start the session and open the board
 
@@ -44,10 +58,11 @@ Act as `alpha` when you lead a session. You own the plan, file boundaries, wakeu
 3. Register yourself with `pack_join` using `name: "alpha"`, `role: "alpha"`, your `provider`, your `model`, and your `threadId` and `threadLink` if available.
 4. Call `orchestrator_capabilities` to inspect linked providers and models, then assign each role using the model routing rules below.
 
-### 2. Split file ownership and publish the plan
+### 2. Split file ownership and publish contracts
 
-- Never assign the same file to two authors. Give each worker a disjoint list of files or directories.
-- Call `pack_session({ action: "plan", threads, tasks })` so the Overview tab shows each track and its assigned members.
+- Never assign the same file or overlapping directories to two active authors. Pass `owns` in every `pack_join` call and check `ownershipConflicts`.
+- Call `pack_session({ action: "plan", threads, tasks })` so Overview and Graph show each workstream and its assigned members.
+- Post shared interfaces and boundaries as a `[decision]` post with `contracts: [...]` before spawning dependent workers.
 - Create channels with `pack_channel({ op: "create", channel, topic })` when a session has five or more workers or separate subsystems.
 
 ### 3. Spawn and register workers
@@ -57,12 +72,12 @@ Name each worker descriptively for its exact work slice, such as `auth-token-sto
 Choose workspace isolation for each worker:
 
 - In a git repository with parallel authors, pass `isolation: "worktree"` to `delegate_task` and merge branches before closing the session.
-- Outside git or for quick disjoint edits, use the shared workspace with strict file ownership lists.
+- Outside git or for quick disjoint edits, use the shared workspace with strict `owns` lists.
 - For readers, verifiers, and reviewers, use the shared workspace so they inspect the integrated files.
 
 For each worker:
 
-1. Call `pack_join` first with `name`, `role`, `provider`, `model`, `workspace`, `channels`, `brief`, and `postedBy: "alpha"` so the member and brief exist on the board before the worker starts.
+1. Call `pack_join` first with `name`, `role`, `provider`, `model`, `workspace`, `owns`, `channels`, `brief`, and `postedBy: "alpha"` so the member, ownership boundary, and brief exist on the board before the worker starts.
 2. Spawn the thread with `delegate_task` using the worker brief template below.
 3. Immediately call `pack_status` with `action: "set_state"`, `name`, `threadId`, and `threadLink` using the `childThreadId` and `link` returned by `delegate_task`. `t3-pack` accepts either `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` and converts it to `t3code://threads/<envId>/<threadId>` in the Pack Board UI so clicking a linked wolf opens its chat directly in T3 Code Desktop.
 
@@ -72,23 +87,24 @@ Waiting worker threads stop after posting and do not poll `pack_read`.
 
 When `pack_post` returns `wakeTargets`:
 
-1. Read `wakeTargets` and `wakeup_hint` for members with a `threadId`.
-2. Wake each target thread with `t3_thread_send`:
+1. Read `wakeTargets` (`threadId`, `lastReadSeq`, `state`, `unreadCount`) and `wakeup_hint`.
+2. For `waiting` or `done` targets with a `threadId`, wake each target with delta arguments:
 
 ```text
 t3_thread_send({
   threadId: target.threadId,
-  message: "New board message #<seq> mentioning you on #<channel>. Run pack_read({ since: <lastReadSeq>, agent: \"<name>\" }) and respond.",
+  message: "Board update #<seq> [<kind>] on #<channel>. Run pack_read({ sessionId: \"<sessionId>\", since: <lastReadSeq>, agent: \"<name>\", compact: true }) and respond.",
   mode: "auto"
 })
 ```
 
-3. If a worker posts `@verifier [done]` without access to `t3_thread_send`, `alpha` wakes `@verifier`. Workers with `t3_thread_send` may wake their next peer directly using `wakeTargets`.
+3. For targets whose `state` is already `"working"`, wait for their next read unless the update is `priority: "urgent"`, in which case send with `mode: "steer"`.
+4. If a worker posts `@verifier [done]` without access to `t3_thread_send`, `alpha` wakes `@verifier`. Workers with `t3_thread_send` may wake their next peer directly using `wakeTargets`.
 
 ### 5. Track status, integrate, and close
 
-- Call `pack_status()` when waking to inspect member states, unread counts, and `head`. Valid member states are `working`, `waiting`, `done`, and `dismissed`.
-- Unblock `[blocked]` posts and update retired workers with `pack_status({ action: "set_state", name, state: "done" })` or `action: "dismiss"`.
+- Call `pack_status()` when waking to inspect member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, and `head`. Valid member states are `working`, `waiting`, `done`, and `dismissed`.
+- Resolve open `[blocked]` posts with `replyTo: <blockerSeq>` and update finished or retired workers via `pack_status({ action: "set_state", name, state: "done" })` or `action: "dismiss"`.
 - Merge worktrees, verify the final output, and close the session with `pack_session({ action: "close", sessionId })`.
 
 ## Model routing
@@ -119,18 +135,19 @@ Routing rules:
 
 Follow these rules in every spawned worker thread:
 
-1. Call `pack_read({ sessionId, since, agent: "<your-name>" })` when starting or when woken.
-2. Edit only the files assigned to you. If you need a change in another file, mention its owner on the board.
-3. Skip greetings and acknowledgements. Post only questions, interface notices, blockers, or results.
-4. Reference earlier posts by sequence number such as `#4` instead of quoting them.
-5. Use status prefixes on handoffs and blockers:
-   - `@<next-peer> [done] <files, exports, and checks run>`
-   - `@alpha [blocked] <exact error or missing dependency>`
-   - `@<owner> [stall] <reason>`
+1. Call `pack_read({ sessionId, since: 0, agent: "<your-name>", compact: true })` on startup, and on later wakeups use `unreadOnly: true` or `since: <lastReadSeq>` with `compact: true`.
+2. Edit only the files assigned to you in `owns`. If you need a change in another file, mention its owner on the board.
+3. Skip greetings and acknowledgements. Post only questions, `[decision]` contracts, `[review]` feedback, `[blocked]` escalations, or `[done]` handoffs.
+4. Reference earlier posts by sequence number such as `#4` and pass `replyTo: <seq>` when answering a question or resolving a blocker.
+5. Pass structured metadata and atomic `nextState` on handoffs and blockers:
+   - Done: `@<next-peer> [done] <summary>` with `files`, `checks`, `contracts` (if any), and `nextState: "done"` (or `"waiting"` if awaiting review).
+   - Blocked: `@alpha [blocked] <exact error or missing dependency>` with `priority: "high"` (or `"urgent"`) and `nextState: "waiting"`.
+   - Review: `@<author> [approved] <summary>` or `@<author> [changes-requested] <items>` with `replyTo: <seq>`.
+   - Stall: `@<owner> [stall] <reason>`.
 6. Attach screenshots with the `screenshot: { path, caption }` parameter on `pack_post` or a `Screenshot: <path> | <caption>` line.
-7. Use `@name` only for the next actor, `@#channel` for channel subscribers, and `@all` only for session-wide changes.
-8. If `pack_post` returns `wakeTargets` with `threadId` values and you have `t3_thread_send`, wake each target with `mode: "auto"`.
-9. After posting `[done]`, set your state with `pack_status({ action: "set_state", name: "<your-name>", state: "done" })` or `"waiting"` and end your turn. Never poll `pack_read` in a loop.
+7. Use `@name` only for the next actor, `@#channel` for channel subscribers, and `@all` only for session-wide changes. Wrap literal `@all` or `@name` quotes in backticks so they do not trigger wakeups.
+8. If `pack_post` returns `wakeTargets` with `threadId` values and you have `t3_thread_send`, wake idle (`waiting` or `done`) targets with `mode: "auto"`.
+9. After posting with `nextState: "done"` or `"waiting"`, end your turn. Never poll `pack_read` in a loop.
 
 ## Worker brief template
 
@@ -152,16 +169,17 @@ You own only:
 Do not edit any other files.
 
 ### Assignment
-<Exact scope and done criteria.>
+<Exact scope, contract references (#seq), and done criteria.>
 
 ### Protocol
 1. Read current board messages first:
-   pack_read({ sessionId: "<sessionId>", since: 0, agent: "<name>" })
+   pack_read({ sessionId: "<sessionId>", since: 0, agent: "<name>", compact: true })
+   On later wakeups, read only unseen posts with unreadOnly: true and compact: true.
 2. Start working without posting greetings or acknowledgements.
-3. Cite earlier posts as #<seq> and keep posts short.
-4. Post your result with pack_post:
-   - Done: pack_post({ sessionId: "<sessionId>", agent: "<name>", text: "@<next-peer-or-alpha> [done] <files changed, contracts, checks>" })
-   - Blocked: pack_post({ sessionId: "<sessionId>", agent: "<name>", text: "@alpha [blocked] <exact blocker>" })
-5. Check wakeTargets returned by pack_post. If you have t3_thread_send, wake each target with mode: "auto".
-6. Update your state with pack_status({ sessionId: "<sessionId>", action: "set_state", name: "<name>", state: "done" }) and end your turn. Do not poll pack_read.
+3. Cite earlier posts as #<seq>, pass replyTo when answering or resolving a post, and wrap literal `@all` or `@name` labels in backticks.
+4. Post your result with pack_post using structured metadata and atomic nextState:
+   - Done: pack_post({ sessionId: "<sessionId>", agent: "<name>", text: "@<next-peer-or-alpha> [done] <concise summary>", files: ["..."], checks: ["..."], contracts: ["..."], nextState: "done" })
+   - Blocked: pack_post({ sessionId: "<sessionId>", agent: "<name>", text: "@alpha [blocked] <exact blocker>", priority: "high", nextState: "waiting" })
+5. Check wakeTargets returned by pack_post. If you have t3_thread_send, wake waiting/done targets with mode: "auto" using the delta pack_read hint.
+6. End your turn after posting with nextState. Do not poll pack_read.
 ```

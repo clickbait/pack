@@ -8,9 +8,15 @@ import {
   DEFAULT_LEAD,
   PackStore,
   PackStoreError,
+  findOwnershipConflicts,
+  getActiveBlockers,
+  getOwnershipMap,
+  getRecentDecisions,
   normalizeChannelName,
   normalizeMemberName,
+  normalizeOwnPath,
   parsePostText,
+  postMentionsMember,
   sanitizeSessionId,
   sanitizeThreadLink,
 } from "../src/store.js";
@@ -323,6 +329,9 @@ describe("PackStore & security sanitization", () => {
         provider: "codex",
         model: "o3",
         reason: "mentioned directly (@verifier)",
+        lastReadSeq: 0,
+        state: "working",
+        unreadCount: 1,
       },
     ]);
 
@@ -337,6 +346,9 @@ describe("PackStore & security sanitization", () => {
         provider: "gemini",
         model: "pro",
         reason: "channel mention (@#backend)",
+        lastReadSeq: 1,
+        state: "working",
+        unreadCount: 1,
       },
     ]);
 
@@ -352,6 +364,10 @@ describe("PackStore & security sanitization", () => {
     expect(broadcast.wakeTargets.every((t) => t.reason === "broadcast (@all)")).toBe(
       true,
     );
+    const builderWake = broadcast.wakeTargets.find((t) => t.name === "builder");
+    const verifierWake = broadcast.wakeTargets.find((t) => t.name === "verifier");
+    expect(builderWake).toMatchObject({ lastReadSeq: 1, state: "working", unreadCount: 2 });
+    expect(verifierWake).toMatchObject({ lastReadSeq: 0, state: "working", unreadCount: 3 });
   });
 
   it("reads posts with since, seqs, channel, limit, and tracks lastReadSeq & unread counts", () => {
@@ -480,5 +496,340 @@ describe("PackStore & security sanitization", () => {
     expect(listed.activeSessionId).toBe("persist-1");
     expect(listed.sessions).toHaveLength(1);
     expect(listed.sessions[0].postCount).toBe(2);
+  });
+
+  it("auto-detects [decision] and [review]/[approved]/[changes-requested] post kinds", () => {
+    expect(
+      parsePostText("[decision] Freeze API contract for v0.2", "alpha").inferredKind,
+    ).toBe("decision");
+    expect(
+      parsePostText("@builder [review] Checking edge cases", "verifier").inferredKind,
+    ).toBe("review");
+    expect(
+      parsePostText("@builder [approved] Looks clean and ready to merge", "verifier")
+        .inferredKind,
+    ).toBe("review");
+    expect(
+      parsePostText("@builder [changes-requested] Fix null check in store", "verifier")
+        .inferredKind,
+    ).toBe("review");
+    // Precedence: [done] > [blocked] > [stall] > [decision] > [review]
+    expect(
+      parsePostText("[done] Implemented [decision] items", "builder").inferredKind,
+    ).toBe("done");
+    expect(
+      parsePostText("[blocker] Waiting on [review]", "builder").inferredKind,
+    ).toBe("blocker");
+  });
+
+  it("suppresses @all, @name, and @#channel mentions inside inline and fenced code blocks", () => {
+    const inlineOnly = parsePostText(
+      "Added toggle label `Expand @all` and docs for `@builder` and `@#backend`.",
+      "alpha",
+      ["alpha", "builder", "verifier"],
+    );
+    expect(inlineOnly.broadcast).toBe(false);
+    expect(inlineOnly.mentions).toEqual([]);
+    expect(inlineOnly.channelMentions).toEqual([]);
+
+    const fencedAndProse = parsePostText(
+      [
+        "@verifier please check this snippet:",
+        "```ts",
+        "// @all @builder @#backend should not trigger wakeups",
+        'const label = "Expand @all";',
+        "```",
+        "Also quoting `@alpha` inline while pinging @#qa in prose.",
+      ].join("\n"),
+      "builder",
+      ["alpha", "builder", "verifier"],
+    );
+    expect(fencedAndProse.broadcast).toBe(false);
+    expect(fencedAndProse.mentions).toEqual(["verifier"]);
+    expect(fencedAndProse.channelMentions).toEqual(["qa"]);
+  });
+
+  it("stores structured post metadata, validates replyTo, and atomically updates nextState", () => {
+    const session = store.createSession({ id: "meta-test", title: "Metadata Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "builder", role: "author" });
+    store.joinMember(session.id, { name: "verifier", role: "verifier" });
+
+    // Invalid replyTo when head is 0
+    expect(() =>
+      store.createPost(session.id, {
+        agent: "builder",
+        text: "Replying before any post exists",
+        replyTo: 1,
+      }),
+    ).toThrow(PackStoreError);
+
+    const p1 = store.createPost(session.id, {
+      agent: "alpha",
+      text: "[decision] Freeze structured handoff fields",
+      contracts: ["Post.files?: string[]", "Post.checks?: string[]", "Post.files?: string[]"],
+      priority: "high",
+    });
+    expect(p1.post.seq).toBe(1);
+    expect(p1.post.kind).toBe("decision");
+    expect(p1.post.contracts).toEqual(["Post.files?: string[]", "Post.checks?: string[]"]);
+    expect(p1.post.priority).toBe("high");
+    expect(p1.memberState).toBeUndefined();
+
+    // Reject invalid replyTo values (<= 0, > head, non-integer)
+    for (const badReplyTo of [0, -1, 2, 99, 1.5]) {
+      expect(() =>
+        store.createPost(session.id, {
+          agent: "builder",
+          text: "Bad reply",
+          replyTo: badReplyTo,
+        }),
+      ).toThrow(PackStoreError);
+    }
+
+    // Valid replyTo + structured metadata + atomic nextState
+    const p2 = store.createPost(session.id, {
+      agent: "builder",
+      text: "@verifier [done] Implemented metadata support",
+      replyTo: 1,
+      files: [" src/store.ts ", "src/types.ts", "src/store.ts", ""],
+      checks: ["npm run typecheck: pass", "vitest: pass"],
+      contracts: ["createPost supports nextState"],
+      priority: "normal",
+      nextState: "done",
+    });
+    expect(p2.post.seq).toBe(2);
+    expect(p2.post.replyTo).toBe(1);
+    expect(p2.post.files).toEqual(["src/store.ts", "src/types.ts"]);
+    expect(p2.post.checks).toEqual(["npm run typecheck: pass", "vitest: pass"]);
+    expect(p2.post.contracts).toEqual(["createPost supports nextState"]);
+    expect(p2.post.priority).toBe("normal");
+    expect(p2.memberState).toBe("done");
+
+    const reloaded = store.getSession(session.id);
+    expect(reloaded.members.builder.state).toBe("done");
+    expect(reloaded.members.builder.lastPostSeq).toBe(2);
+    expect(reloaded.members.builder.lastReadSeq).toBe(2);
+
+    // Atomic nextState -> waiting
+    const p3 = store.createPost(session.id, {
+      agent: "verifier",
+      text: "@alpha [review] Reviewing #2",
+      replyTo: 2,
+      priority: "urgent",
+      nextState: "waiting",
+    });
+    expect(p3.post.kind).toBe("review");
+    expect(p3.memberState).toBe("waiting");
+    expect(store.getSession(session.id).members.verifier.state).toBe("waiting");
+  });
+
+  it("normalizes member owns paths and detects ownership conflicts across active members only", () => {
+    expect(normalizeOwnPath(".\\src\\ui\\\\wolves.js/")).toBe("src/ui/wolves.js");
+    expect(normalizeOwnPath("././tests/store.test.ts")).toBe("tests/store.test.ts");
+    expect(normalizeOwnPath("  src/store.ts  ")).toBe("src/store.ts");
+    expect(() => normalizeOwnPath("bad\0path")).toThrow(PackStoreError);
+
+    const session = store.createSession({ id: "owns-test", title: "Ownership Test" });
+    const first = store.joinMember(session.id, {
+      name: "core-author",
+      owns: ["./src/store.ts", "src\\ui\\", "SRC/STORE.TS"],
+    });
+    expect(first.member.owns).toEqual(["src/store.ts", "src/ui"]);
+    expect(first.ownershipConflicts).toBeUndefined();
+
+    // Exact match + nested directory prefix overlap
+    const second = store.joinMember(session.id, {
+      name: "ui-author",
+      owns: ["src/ui/wolves.js", "src/store.ts", "tests/store.test.ts"],
+    });
+    expect(second.ownershipConflicts).toEqual([
+      { member: "core-author", path: "src/ui/wolves.js", conflictingPath: "src/ui" },
+      { member: "core-author", path: "src/store.ts", conflictingPath: "src/store.ts" },
+    ]);
+
+    // Reverse prefix overlap (broader directory overlaps child file)
+    const conflictsBroad = findOwnershipConflicts(store.getSession(session.id), "broad-author", [
+      "tests",
+    ]);
+    expect(conflictsBroad).toEqual([
+      { member: "ui-author", path: "tests", conflictingPath: "tests/store.test.ts" },
+    ]);
+
+    // Done and dismissed members do not cause conflicts and are excluded from ownershipMap
+    store.updateMember(session.id, "core-author", { state: "done" });
+    store.updateMember(session.id, "ui-author", { state: "dismissed" });
+
+    const third = store.joinMember(session.id, {
+      name: "maintainer",
+      owns: ["src/store.ts", "src/ui/wolves.js"],
+    });
+    expect(third.ownershipConflicts).toBeUndefined();
+    expect(getOwnershipMap(store.getSession(session.id))).toEqual({
+      maintainer: ["src/store.ts", "src/ui/wolves.js"],
+    });
+  });
+
+  it("tracks active blockers, resolves them via replyTo or author [done], and returns recent decisions", () => {
+    const session = store.createSession({ id: "blocker-test", title: "Blocker Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "builder", role: "author" });
+    store.joinMember(session.id, { name: "ui-dev", role: "author" });
+    store.joinMember(session.id, { name: "monitor", role: "monitor" });
+
+    // Decision #1
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "[decision] Use 32x24 wolf sprites",
+      contracts: ["window.PackWolves.createWolfSvg"],
+    });
+    // Blocker #2 by builder
+    const b1 = store.createPost(session.id, {
+      agent: "builder",
+      text: "@alpha [blocked] Missing schema export",
+      priority: "high",
+    });
+    // Stall #3 by ui-dev
+    const b2 = store.createPost(session.id, {
+      agent: "ui-dev",
+      text: "@alpha [stall] Waiting for design tokens",
+    });
+    // Blocker #4 by monitor (left unresolved)
+    const b3 = store.createPost(session.id, {
+      agent: "monitor",
+      text: "@alpha [blocked] CI runner offline",
+      priority: "urgent",
+    });
+
+    expect(getActiveBlockers(store.getSession(session.id)).map((b) => b.seq)).toEqual([
+      b1.post.seq,
+      b2.post.seq,
+      b3.post.seq,
+    ]);
+
+    // A [done] from another agent does NOT resolve builder's or ui-dev's blockers
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "[done] Unrelated chore finished",
+    });
+    expect(getActiveBlockers(store.getSession(session.id)).map((b) => b.seq)).toEqual([
+      b1.post.seq,
+      b2.post.seq,
+      b3.post.seq,
+    ]);
+
+    // Resolve blocker #2 via replyTo === 2 from alpha
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "@builder Export added on main",
+      replyTo: b1.post.seq,
+    });
+    // Resolve stall #3 via a later [done] from the same agent (ui-dev)
+    store.createPost(session.id, {
+      agent: "ui-dev",
+      text: "@alpha [done] Tokens landed and integrated",
+    });
+
+    const remaining = getActiveBlockers(store.getSession(session.id));
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]).toMatchObject({
+      seq: b3.post.seq,
+      agent: "monitor",
+      kind: "blocker",
+      priority: "urgent",
+    });
+
+    // Second decision + limit test
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "[decision] Keep GET /posts read-only",
+      contracts: ["advanceRead: false on GET"],
+    });
+    const allDecisions = getRecentDecisions(store.getSession(session.id));
+    expect(allDecisions).toHaveLength(2);
+    expect(allDecisions[0].contracts).toEqual(["window.PackWolves.createWolfSvg"]);
+    expect(allDecisions[1].contracts).toEqual(["advanceRead: false on GET"]);
+    expect(getRecentDecisions(store.getSession(session.id), 1)).toHaveLength(1);
+    expect(getRecentDecisions(store.getSession(session.id), 1)[0].seq).toBe(allDecisions[1].seq);
+  });
+
+  it("supports smart readPosts filters (unreadOnly, mentionsOnly, kind) and advanceRead: false", () => {
+    const session = store.createSession({ id: "smart-read", title: "Smart Read Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha", channels: ["ui"] });
+    store.joinMember(session.id, { name: "builder", role: "author", channels: ["backend"] });
+    store.joinMember(session.id, { name: "verifier", role: "verifier", channels: ["qa"] });
+
+    // #1: decision mentioning @builder
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "@builder [decision] API schema frozen",
+    });
+    // #2: normal message on #main mentioning @verifier
+    store.createPost(session.id, {
+      agent: "builder",
+      text: "@verifier Please review store changes",
+    });
+    // #3: channel mention @#backend
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "@#backend Check timeout setting",
+    });
+    // #4: broadcast @all by builder
+    store.createPost(session.id, {
+      agent: "builder",
+      text: "@all Build is green",
+    });
+    // #5: review post mentioning @builder
+    store.createPost(session.id, {
+      agent: "verifier",
+      text: "@builder [approved] Tests look solid",
+    });
+
+    const snap = store.getSession(session.id);
+    // postMentionsMember excludes self-authored @all broadcast
+    expect(postMentionsMember(snap, snap.posts[3], "builder", snap.members.builder)).toBe(false);
+    expect(postMentionsMember(snap, snap.posts[3], "verifier", snap.members.verifier)).toBe(true);
+
+    // advanceRead: false leaves verifier.lastReadSeq untouched (still 0? wait: verifier posted #5 -> lastReadSeq = 5; use alpha or fresh member)
+    store.joinMember(session.id, { name: "scout", role: "scout", channels: ["backend"] });
+    const peekAll = store.readPosts(session.id, {
+      agent: "scout",
+      unreadOnly: true,
+      advanceRead: false,
+    });
+    expect(peekAll.posts.map((p) => p.seq)).toEqual([1, 2, 3, 4, 5]);
+    expect(store.getSession(session.id).members.scout.lastReadSeq).toBe(0);
+
+    // mentionsOnly for scout (subscribed to #backend -> gets #3 @#backend and #4 @all)
+    const scoutMentions = store.readPosts(session.id, {
+      agent: "scout",
+      mentionsOnly: true,
+      advanceRead: false,
+    });
+    expect(scoutMentions.posts.map((p) => p.seq)).toEqual([3, 4]);
+    expect(store.getSession(session.id).members.scout.lastReadSeq).toBe(0);
+
+    // kind filter
+    const decisions = store.readPosts(session.id, { kind: "decision" });
+    expect(decisions.posts.map((p) => p.seq)).toEqual([1]);
+    const reviews = store.readPosts(session.id, { kind: "review" });
+    expect(reviews.posts.map((p) => p.seq)).toEqual([5]);
+
+    // Advance scout up to #3, then unreadOnly returns #4 and #5 and advances lastReadSeq to 5
+    store.updateMember(session.id, "scout", { lastReadSeq: 3 });
+    const unreadDelta = store.readPosts(session.id, {
+      agent: "scout",
+      unreadOnly: true,
+    });
+    expect(unreadDelta.posts.map((p) => p.seq)).toEqual([4, 5]);
+    expect(store.getSession(session.id).members.scout.lastReadSeq).toBe(5);
+
+    // Next unreadOnly returns empty and keeps lastReadSeq at 5
+    const noMoreUnread = store.readPosts(session.id, {
+      agent: "scout",
+      unreadOnly: true,
+    });
+    expect(noMoreUnread.posts).toEqual([]);
+    expect(store.getSession(session.id).members.scout.lastReadSeq).toBe(5);
   });
 });

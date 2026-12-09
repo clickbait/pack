@@ -1,6 +1,6 @@
 {
   "name": "t3-pack",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cross-provider Wolf Pack swarm MCP server and live Pack Board UI for T3 Code",
   "license": "MIT",
   "repository": {

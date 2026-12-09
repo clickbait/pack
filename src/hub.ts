@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { PackStore, PackStoreError } from "./store.js";
-import type { HubEvent, HubEventType, HubInfo } from "./types.js";
+import { PackStore, PackStoreError, findOwnershipConflicts } from "./store.js";
+import type { HubEvent, HubEventType, HubInfo, PostKind } from "./types.js";
 
 export const DEFAULT_HUB_PORT = 43120;
 export const HUB_HOST = "127.0.0.1";
-export const HUB_VERSION = "0.1.0";
+export const HUB_VERSION = "0.2.0";
 export const HUB_FILE_NAME = "hub.json";
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -26,6 +26,8 @@ const STATIC_ASSETS: Record<string, [string, string]> = {
   "/index.html": ["index.html", "text/html; charset=utf-8"],
   "/styles.css": ["styles.css", "text/css; charset=utf-8"],
   "/app.js": ["app.js", "application/javascript; charset=utf-8"],
+  "/wolves.js": ["wolves.js", "application/javascript; charset=utf-8"],
+  "/graph.js": ["graph.js", "application/javascript; charset=utf-8"],
 };
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -48,6 +50,7 @@ const UpdateSessionSchema = CreateSessionSchema.omit({ id: true }).extend({
 const JoinMemberSchema = z.object({
   name: z.string().min(1), role: z.string().optional(), provider: z.string().optional(), model: z.string().optional(),
   threadId: z.string().optional(), threadLink: z.string().optional(), workspace: z.string().optional(), brief: z.string().optional(),
+  owns: z.array(z.string().min(1)).optional(),
   state: z.enum(["working", "waiting", "done", "dismissed"]).optional(), channels: z.array(z.string()).optional(), postedBy: z.string().optional(),
 }).strict();
 const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true }).extend({
@@ -55,8 +58,14 @@ const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true })
 }).strict();
 const CreatePostSchema = z.object({
   agent: z.string().min(1), text: z.string().min(1), channel: z.string().optional(),
-  kind: z.enum(["brief", "message", "done", "blocker", "stall", "user"]).optional(),
+  kind: z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]).optional(),
   screenshot: z.object({ path: z.string(), caption: z.string() }).strict().optional(),
+  replyTo: z.number().int().positive().optional(),
+  files: z.array(z.string().min(1)).optional(),
+  checks: z.array(z.string().min(1)).optional(),
+  contracts: z.array(z.string().min(1)).optional(),
+  priority: z.enum(["normal", "high", "urgent"]).optional(),
+  nextState: z.enum(["working", "waiting", "done", "dismissed"]).optional(),
 }).strict();
 const ManageChannelSchema = z.object({
   op: z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]),
@@ -100,16 +109,28 @@ function sendJson(res: ServerResponse, statusCode: number, data: unknown): void 
 async function readBody<T extends z.ZodTypeAny>(req: IncomingMessage, schema: T): Promise<z.infer<T>> {
   const mediaType = req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
   if (mediaType !== "application/json") throw new PackStoreError("Content-Type must be application/json", 415);
+  const declaredLen = Number(req.headers["content-length"]);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+    req.resume();
+    throw new PackStoreError("Request body too large", 413);
+  }
   const raw = await new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let bytes = 0;
+    let settled = false;
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       bytes += chunk.length;
-      if (bytes > MAX_BODY_BYTES) { reject(new PackStoreError("Request body too large", 413)); req.destroy(); return; }
+      if (bytes > MAX_BODY_BYTES) {
+        settled = true;
+        req.pause();
+        reject(new PackStoreError("Request body too large", 413));
+        return;
+      }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8").trim()));
-    req.on("error", reject);
+    req.on("end", () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString("utf8").trim()); } });
+    req.on("error", (err) => { if (!settled) { settled = true; reject(err); } });
   });
   let parsed: unknown = {};
   if (raw) { try { parsed = JSON.parse(raw); } catch { throw new PackStoreError("Invalid JSON request body", 400); } }
@@ -121,6 +142,14 @@ const parseIntParam = (val: string | null): number | undefined => {
   const n = Number(val);
   if (!Number.isInteger(n)) throw new PackStoreError(`Invalid integer parameter: "${val}"`, 400);
   return n;
+};
+
+const parseBoolParam = (val: string | null, name: string): boolean | undefined => {
+  if (!val?.trim()) return undefined;
+  const lower = val.trim().toLowerCase();
+  if (lower === "true" || lower === "1") return true;
+  if (lower === "false" || lower === "0") return false;
+  throw new PackStoreError(`Invalid boolean parameter for ${name}: "${val}"`, 400);
 };
 
 const parseSeqs = (params: URLSearchParams): number[] | undefined => {
@@ -261,14 +290,25 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
         const sessionId = store.resolveSessionId(rawId);
         const member = store.updateMember(sessionId, decodeSeg(seg[4]), body);
         broadcast("member_updated", { member }, sessionId);
-        return sendJson(res, 200, { member });
+        const ownershipConflicts = body.owns !== undefined && member.state !== "dismissed" && member.state !== "done"
+          ? findOwnershipConflicts(store.getSession(sessionId), member.name, member.owns)
+          : [];
+        return sendJson(res, 200, { member, ...(ownershipConflicts.length ? { ownershipConflicts } : {}) });
       }
       if (sub === "posts" && seg.length === 4) {
         if (method === "GET") {
-          // GET is read-only; never pass agent so lastReadSeq is not mutated on GET.
+          // GET is strictly read-only; pass advanceRead: false so lastReadSeq is never mutated on GET.
+          const rawKind = url.searchParams.get("kind")?.trim() || undefined;
           return sendJson(res, 200, store.readPosts(store.resolveSessionId(rawId), {
-            since: parseIntParam(url.searchParams.get("since")), limit: parseIntParam(url.searchParams.get("limit")),
-            channel: url.searchParams.get("channel") ?? undefined, seqs: parseSeqs(url.searchParams),
+            since: parseIntParam(url.searchParams.get("since")),
+            limit: parseIntParam(url.searchParams.get("limit")),
+            channel: url.searchParams.get("channel") ?? undefined,
+            seqs: parseSeqs(url.searchParams),
+            agent: url.searchParams.get("forAgent") ?? undefined,
+            unreadOnly: parseBoolParam(url.searchParams.get("unreadOnly"), "unreadOnly"),
+            mentionsOnly: parseBoolParam(url.searchParams.get("mentionsOnly"), "mentionsOnly"),
+            kind: rawKind as PostKind | undefined,
+            advanceRead: false,
           }));
         }
         if (method === "POST") {

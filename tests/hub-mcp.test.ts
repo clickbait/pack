@@ -220,6 +220,9 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const healthRes = await fetch(`${hub.url}/health`);
     expect(healthRes.status).toBe(200);
     expect(healthRes.headers.get("cache-control")).toBe("no-store");
+    const healthBody = (await healthRes.json()) as { ok: boolean; version: string };
+    expect(healthBody.ok).toBe(true);
+    expect(healthBody.version).toBe("0.2.0");
 
     // 2. DNS rebinding protection: reject non-loopback Host header (403)
     const badHost = await rawHttpRequest({
@@ -272,6 +275,31 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     });
     expect(extraField.status).toBe(400);
 
+    // 5b. Oversized payload (> 256 KB) rejected (413 or abrupt socket close; never creates a session)
+    const oversizedBody = JSON.stringify({ title: "Oversized_" + "x".repeat(260 * 1024) });
+    let oversizedStatus: number | "reset" = "reset";
+    try {
+      const tooLarge = await rawHttpRequest({
+        port: hub.port,
+        method: "POST",
+        path: "/api/sessions",
+        headers: {
+          Host: `127.0.0.1:${hub.port}`,
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(oversizedBody)),
+        },
+        body: oversizedBody,
+      });
+      oversizedStatus = tooLarge.status;
+    } catch {
+      oversizedStatus = "reset";
+    }
+    expect([413, "reset"]).toContain(oversizedStatus);
+    const sessionsAfterOversized = await client.listSessions();
+    expect(sessionsAfterOversized.sessions.some((s) => s.title.startsWith("Oversized_"))).toBe(
+      false,
+    );
+
     // 6. Path traversal & invalid sessionId rejected (400)
     for (const badPath of [
       "/api/sessions/..%2Fevil",
@@ -308,28 +336,59 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     });
     expect(badLinkRes.status).toBe(400);
 
-    // Extra field on member PATCH rejected (400)
-    await client.joinMember("sec-test", { name: "builder" });
+    // Extra/unknown fields rejected by strict Zod .strict() on v0.2 POST /members, PATCH /members/:name, and POST /posts
+    const badJoinExtra = await fetch(`${hub.url}/api/sessions/sec-test/members`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "builder", owns: ["src/a.ts"], unknownJoinKey: true }),
+    });
+    expect(badJoinExtra.status).toBe(400);
+
+    await client.joinMember("sec-test", { name: "builder", owns: ["src/a.ts"] });
     const badPatch = await fetch(`${hub.url}/api/sessions/sec-test/members/builder`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ state: "waiting", __proto_extra__: 1 }),
+      body: JSON.stringify({ state: "waiting", owns: ["src/b.ts"], __proto_extra__: 1 }),
     });
     expect(badPatch.status).toBe(400);
 
-    // 8. GET /api/sessions/:id/posts is strictly read-only (does NOT mutate lastReadSeq)
-    await client.createPost("sec-test", { agent: "alpha", text: "Hello @builder" });
+    const badPostExtra = await fetch(`${hub.url}/api/sessions/sec-test/posts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent: "builder",
+        text: "Testing strict schema",
+        files: ["src/a.ts"],
+        nextState: "waiting",
+        sneakyField: "nope",
+      }),
+    });
+    expect(badPostExtra.status).toBe(400);
+    // Opaque error body: never leaks stack traces
+    const badPostBody = await badPostExtra.text();
+    expect(badPostBody).not.toContain("at ");
+    expect(badPostBody).not.toContain("node_modules");
+
+    // 8. GET /api/sessions/:id/posts with v0.2 query params is strictly read-only (never mutates lastReadSeq)
+    await client.createPost("sec-test", { agent: "alpha", text: "[decision] Freeze API for @builder" });
+    await client.createPost("sec-test", { agent: "alpha", text: "General update on main" });
     const rawGetPosts = await fetch(
-      `${hub.url}/api/sessions/sec-test/posts?agent=builder`,
+      `${hub.url}/api/sessions/sec-test/posts?forAgent=builder&unreadOnly=true&mentionsOnly=true&kind=decision`,
     );
     expect(rawGetPosts.status).toBe(200);
+    const filteredJson = (await rawGetPosts.json()) as {
+      posts: Array<{ seq: number; kind: string }>;
+      head: number;
+    };
+    expect(filteredJson.posts.map((p) => p.seq)).toEqual([1]);
+    expect(filteredJson.posts[0].kind).toBe("decision");
     const afterRawGet = await client.getSession("sec-test");
     expect(afterRawGet.session.members.builder.lastReadSeq).toBe(0);
 
     // Client readPosts advances lastReadSeq cleanly via PATCH
     await client.readPosts("sec-test", { agent: "builder" });
     const afterClientRead = await client.getSession("sec-test");
-    expect(afterClientRead.session.members.builder.lastReadSeq).toBe(1);
+    expect(afterClientRead.session.members.builder.lastReadSeq).toBe(2);
   });
 
   it("serves read-only 4-view UI with animated pixel wolves, zero innerHTML, and passes $unslop checks", async () => {
@@ -343,6 +402,9 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(htmlText).toContain("Board");
     expect(htmlText).toContain("Members");
     expect(htmlText).toContain("Graph");
+    expect(htmlText).toContain('src="/wolves.js"');
+    expect(htmlText).toContain('src="/graph.js"');
+    expect(htmlText).toContain('src="/app.js"');
     expect(htmlText).not.toMatch(/<form\b/i);
     expect(htmlText).not.toMatch(LEGACY_JARGON_RE);
     expect(htmlText).not.toMatch(DASH_OR_CURLY_RE);
@@ -354,6 +416,47 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(cssText).toContain("@keyframes");
     expect(cssText).toContain("steps(1)");
     expect(cssText).not.toMatch(LEGACY_JARGON_RE);
+
+    // Verify /wolves.js and /graph.js served with 200, application/javascript; charset=utf-8, and strict SECURITY_HEADERS / CSP
+    const wolvesRes = await fetch(`${hub.url}/wolves.js`);
+    expect(wolvesRes.status).toBe(200);
+    expect(wolvesRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+    expect(wolvesRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(wolvesRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(wolvesRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    expect(wolvesRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+    const wolvesText = await wolvesRes.text();
+    expect(wolvesText).toContain("window.PackWolves");
+    expect(wolvesText).toContain("0 0 32 24");
+    expect(wolvesText).toContain("crispEdges");
+    for (const pose of ["working", "waiting", "done", "blocked", "dismissed"]) {
+      expect(wolvesText, `wolves.js should support pose ${pose}`).toContain(pose);
+    }
+
+    const graphRes = await fetch(`${hub.url}/graph.js`);
+    expect(graphRes.status).toBe(200);
+    expect(graphRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+    expect(graphRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(graphRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(graphRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    expect(graphRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+    const graphText = await graphRes.text();
+    expect(graphText).toContain("window.PackGraph");
+    expect(graphText).toContain("replay-banner");
+    expect(graphText).toContain("Jump to Board");
+    expect(graphText).toContain('"Pack"');
+    expect(graphText).toContain('"Mentions"');
+    expect(graphText).toContain('"range"');
+    expect(graphText).toContain("Hide inactive");
+    expect(graphText).toContain("Expand @all");
+    expect(graphText).toContain("Message just sent");
+    expect(graphText).toContain("Waiting on");
+    expect(graphText).toContain("Handoffs");
+    expect(graphText).toContain("Blockers");
+    expect(graphText).toContain("zoom-controls");
+    expect(graphText).toContain("panX");
+    expect(graphText).toContain("panY");
+    expect(graphText).toContain('"Fit"');
 
     const jsRes = await fetch(`${hub.url}/app.js`);
     expect(jsRes.status).toBe(200);
@@ -423,14 +526,25 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     }
     expect(jsText).not.toMatch(/href\s*[:=]\s*["'`]t3-thread:\/\//);
     expect(jsText).not.toMatch(/setAttribute\s*\(\s*["']href["']/);
-    // Strict DOM safety, zero inline styles, and read-only board checks
-    expect(jsText).not.toContain("innerHTML");
-    expect(jsText).not.toContain("outerHTML");
-    expect(jsText).not.toContain("insertAdjacentHTML");
-    expect(jsText).not.toContain(".style.");
-    expect(jsText).not.toMatch(/setAttribute\s*\(\s*["']style["']/);
+    // Strict DOM safety across ALL src/ui/* files (index.html, app.js, wolves.js, graph.js)
+    for (const uiFile of ["index.html", "app.js", "wolves.js", "graph.js"]) {
+      const uiContent = fs.readFileSync(path.join(REPO_ROOT, "src", "ui", uiFile), "utf8");
+      expect(uiContent, `${uiFile} must not use innerHTML`).not.toContain("innerHTML");
+      expect(uiContent, `${uiFile} must not use outerHTML`).not.toContain("outerHTML");
+      expect(uiContent, `${uiFile} must not use insertAdjacentHTML`).not.toContain(
+        "insertAdjacentHTML",
+      );
+      expect(uiContent, `${uiFile} must not use document.write`).not.toContain("document.write");
+      expect(uiContent, `${uiFile} must not use eval(`).not.toMatch(/\beval\s*\(/);
+      expect(uiContent, `${uiFile} must have no legacy jargon`).not.toMatch(LEGACY_JARGON_RE);
+      if (uiFile.endsWith(".js")) {
+        expect(uiContent, `${uiFile} must not mutate .style.`).not.toContain(".style.");
+        expect(uiContent, `${uiFile} must not set inline style attr`).not.toMatch(
+          /setAttribute\s*\(\s*["']style["']/,
+        );
+      }
+    }
     expect(jsText).not.toContain("POST");
-    expect(jsText).not.toMatch(LEGACY_JARGON_RE);
 
     // $unslop checks on README.md and skills/pack/SKILL.md
     for (const rel of ["README.md", "skills/pack/SKILL.md"]) {
@@ -889,7 +1003,13 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(created.session.title).toBe("Stdio Smoke Session");
       expect(created.boardUrl).toContain(hub.url);
 
-      const status = parseToolJson<{ sessionId: string; title: string }>(
+      const status = parseToolJson<{
+        sessionId: string;
+        title: string;
+        activeBlockers: unknown[];
+        decisions: unknown[];
+        ownershipMap: Record<string, string[]>;
+      }>(
         await stdioClient.callTool({
           name: "pack_status",
           arguments: { action: "get" },
@@ -897,8 +1017,291 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       );
       expect(status.sessionId).toBe(created.session.id);
       expect(status.title).toBe("Stdio Smoke Session");
+      expect(status.activeBlockers).toEqual([]);
+      expect(status.decisions).toEqual([]);
+      expect(status.ownershipMap).toEqual({});
     } finally {
       await stdioClient.close();
+    }
+  });
+
+  it("supports v0.2 MCP workflow end-to-end (owns conflicts, structured handoffs, nextState, delta wakeup_hint, smart pack_read + digest, pack_status intelligence)", async () => {
+    const mcpServer = createPackMcpServer(client);
+    const mcpClient = new Client({ name: "t3-pack-v02-client", version: "0.2.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      mcpClient.connect(clientTransport),
+    ]);
+
+    try {
+      const created = parseToolJson<{ session: { id: string } }>(
+        await mcpClient.callTool({
+          name: "pack_session",
+          arguments: {
+            action: "create",
+            title: "v0.2 Protocol E2E",
+            goalTitle: "Verify v0.2 features",
+          },
+        }),
+      );
+      const sessionId = created.session.id;
+
+      await mcpClient.callTool({
+        name: "pack_join",
+        arguments: {
+          sessionId,
+          name: "alpha",
+          role: "alpha",
+          provider: "claude",
+          model: "claude-opus-5-5",
+          threadId: "thr-alpha",
+        },
+      });
+
+      // Join core-builder with owns
+      const joinCore = parseToolJson<{
+        member: { name: string; owns?: string[] };
+        ownershipConflicts?: Array<{ member: string; path: string; conflictingPath: string }>;
+      }>(
+        await mcpClient.callTool({
+          name: "pack_join",
+          arguments: {
+            sessionId,
+            name: "core-builder",
+            role: "author",
+            provider: "gemini",
+            model: "gemini-4-neon",
+            threadId: "thr-core",
+            owns: ["src/store.ts", "src/ui/"],
+          },
+        }),
+      );
+      expect(joinCore.member.owns).toEqual(["src/store.ts", "src/ui"]);
+      expect(joinCore.ownershipConflicts).toBeUndefined();
+
+      // Join overlapping ui-builder -> returns ownershipConflicts
+      const joinUi = parseToolJson<{
+        member: { name: string; owns?: string[] };
+        ownershipConflicts?: Array<{ member: string; path: string; conflictingPath: string }>;
+      }>(
+        await mcpClient.callTool({
+          name: "pack_join",
+          arguments: {
+            sessionId,
+            name: "ui-builder",
+            role: "author",
+            provider: "claude",
+            model: "claude-opus-5-5",
+            threadId: "thr-ui",
+            owns: ["src/ui/graph.js"],
+          },
+        }),
+      );
+      expect(joinUi.ownershipConflicts).toEqual([
+        { member: "core-builder", path: "src/ui/graph.js", conflictingPath: "src/ui" },
+      ]);
+
+      // Join verifier (set to waiting so wakeup_hint emits mode: "auto")
+      await mcpClient.callTool({
+        name: "pack_join",
+        arguments: {
+          sessionId,
+          name: "verifier",
+          role: "verifier",
+          provider: "gemini",
+          model: "gemini-4-neon",
+          threadId: "thr-verifier",
+          owns: ["tests/store.test.ts"],
+        },
+      });
+      await mcpClient.callTool({
+        name: "pack_status",
+        arguments: { sessionId, action: "set_state", name: "verifier", state: "waiting" },
+      });
+
+      // 1. Alpha publishes a [decision] with contracts
+      const decisionPost = parseToolJson<{
+        post: { seq: number; kind: string; contracts?: string[] };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_post",
+          arguments: {
+            sessionId,
+            agent: "alpha",
+            text: "[decision] Freeze v0.2 handoff contract",
+            contracts: ["Post.files?: string[]", "Post.checks?: string[]"],
+          },
+        }),
+      );
+      expect(decisionPost.post.seq).toBe(1);
+      expect(decisionPost.post.kind).toBe("decision");
+
+      // Verifier reads up to #1 so its lastReadSeq becomes 1
+      await mcpClient.callTool({
+        name: "pack_read",
+        arguments: { sessionId, since: 0, agent: "verifier", compact: true },
+      });
+
+      // 2. ui-builder posts a [blocked] post with priority: "high"
+      const blockerPost = parseToolJson<{
+        post: { seq: number; kind: string; priority?: string };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_post",
+          arguments: {
+            sessionId,
+            agent: "ui-builder",
+            text: "@alpha [blocked] Need PackWolves export signature",
+            priority: "high",
+          },
+        }),
+      );
+      expect(blockerPost.post.seq).toBe(2);
+      expect(blockerPost.post.kind).toBe("blocker");
+      expect(blockerPost.post.priority).toBe("high");
+
+      // 3. core-builder posts structured [done] handoff with files/checks/contracts/replyTo/nextState
+      const handoff = parseToolJson<{
+        post: {
+          seq: number;
+          kind: string;
+          replyTo?: number;
+          files?: string[];
+          checks?: string[];
+          contracts?: string[];
+        };
+        memberState?: string;
+        wakeTargets: Array<{ name: string; lastReadSeq?: number; state?: string; unreadCount?: number }>;
+        wakeup_hint: string;
+      }>(
+        await mcpClient.callTool({
+          name: "pack_post",
+          arguments: {
+            sessionId,
+            agent: "core-builder",
+            text: "@verifier [done] Protocol upgraded. Note: `Expand @all` in code ticks does not broadcast.",
+            replyTo: 1,
+            files: ["src/store.ts", "src/mcp.ts"],
+            checks: ["npm run typecheck: 0 errors"],
+            contracts: ["pack_read supports compact + digest"],
+            nextState: "done",
+          },
+        }),
+      );
+      expect(handoff.post.seq).toBe(3);
+      expect(handoff.post.kind).toBe("done");
+      expect(handoff.post.replyTo).toBe(1);
+      expect(handoff.post.files).toEqual(["src/store.ts", "src/mcp.ts"]);
+      expect(handoff.post.checks).toEqual(["npm run typecheck: 0 errors"]);
+      expect(handoff.post.contracts).toEqual(["pack_read supports compact + digest"]);
+      expect(handoff.memberState).toBe("done");
+      expect(handoff.wakeTargets).toHaveLength(1);
+      expect(handoff.wakeTargets[0]).toMatchObject({
+        name: "verifier",
+        lastReadSeq: 1,
+        state: "waiting",
+        unreadCount: 2,
+      });
+      // Delta wakeup_hint uses verifier's lastReadSeq (1) and compact: true, with mode: "auto" for waiting state
+      expect(handoff.wakeup_hint).toContain("since: 1");
+      expect(handoff.wakeup_hint).toContain("compact: true");
+      expect(handoff.wakeup_hint).toContain('mode: "auto"');
+
+      // 4. pack_status get reports activeBlockers, decisions, ownershipMap (excluding done core-builder)
+      const status = parseToolJson<{
+        states: Record<string, string>;
+        activeBlockers: Array<{ seq: number; agent: string; priority?: string }>;
+        decisions: Array<{ seq: number; contracts?: string[] }>;
+        ownershipMap: Record<string, string[]>;
+      }>(
+        await mcpClient.callTool({
+          name: "pack_status",
+          arguments: { sessionId, action: "get" },
+        }),
+      );
+      expect(status.states["core-builder"]).toBe("done");
+      expect(status.activeBlockers).toHaveLength(1);
+      expect(status.activeBlockers[0]).toMatchObject({
+        seq: 2,
+        agent: "ui-builder",
+        priority: "high",
+      });
+      expect(status.decisions).toHaveLength(1);
+      expect(status.decisions[0]).toMatchObject({
+        seq: 1,
+        contracts: ["Post.files?: string[]", "Post.checks?: string[]"],
+      });
+      expect(status.ownershipMap).toEqual({
+        "ui-builder": ["src/ui/graph.js"],
+        verifier: ["tests/store.test.ts"],
+      });
+
+      // 5. pack_read with unreadOnly, mentionsOnly, compact returns compact posts + digest
+      const verifierRead = parseToolJson<{
+        posts: Array<{
+          seq: number;
+          kind: string;
+          files?: string[];
+          broadcast?: boolean;
+          channelMentions?: string[];
+        }>;
+        count: number;
+        head: number;
+        digest: {
+          head: number;
+          unreadCount: number;
+          activeBlockers: Array<{ seq: number }>;
+          pendingMentions: number[];
+          memberStates: Record<string, string>;
+        };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_read",
+          arguments: {
+            sessionId,
+            agent: "verifier",
+            unreadOnly: true,
+            mentionsOnly: true,
+            compact: true,
+          },
+        }),
+      );
+      expect(verifierRead.count).toBe(1);
+      expect(verifierRead.posts[0].seq).toBe(3);
+      expect(verifierRead.posts[0].files).toEqual(["src/store.ts", "src/mcp.ts"]);
+      // Compact post omits empty channelMentions and false broadcast
+      expect(verifierRead.posts[0].broadcast).toBeUndefined();
+      expect(verifierRead.posts[0].channelMentions).toBeUndefined();
+      expect(verifierRead.digest.head).toBe(3);
+      expect(verifierRead.digest.unreadCount).toBe(0);
+      expect(verifierRead.digest.pendingMentions).toEqual([]);
+      expect(verifierRead.digest.activeBlockers.map((b) => b.seq)).toEqual([2]);
+      expect(verifierRead.digest.memberStates["core-builder"]).toBe("done");
+
+      // 6. Alpha resolves blocker #2 via replyTo: 2 -> activeBlockers becomes empty
+      await mcpClient.callTool({
+        name: "pack_post",
+        arguments: {
+          sessionId,
+          agent: "alpha",
+          text: "@ui-builder Export signature published in #1.",
+          replyTo: 2,
+        },
+      });
+      const statusAfterResolve = parseToolJson<{
+        activeBlockers: Array<{ seq: number }>;
+      }>(
+        await mcpClient.callTool({
+          name: "pack_status",
+          arguments: { sessionId, action: "get" },
+        }),
+      );
+      expect(statusAfterResolve.activeBlockers).toEqual([]);
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
     }
   });
 });
