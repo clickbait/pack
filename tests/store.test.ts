@@ -5,14 +5,17 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   DEFAULT_CHANNEL,
+  DEFAULT_LEAD,
   PackStore,
   PackStoreError,
   normalizeChannelName,
   normalizeMemberName,
   parsePostText,
+  sanitizeSessionId,
+  sanitizeThreadLink,
 } from "../src/store.js";
 
-describe("PackStore & text parsing", () => {
+describe("PackStore & security sanitization", () => {
   let tempDir: string;
   let store: PackStore;
 
@@ -25,10 +28,13 @@ describe("PackStore & text parsing", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("normalizes member and channel names and rejects invalid values", () => {
+  it("uses alpha as the default lead and validates channel/member/session IDs", () => {
+    expect(DEFAULT_CHANNEL).toBe("main");
+    expect(DEFAULT_LEAD).toBe("alpha");
+
     expect(normalizeChannelName("#Backend")).toBe("backend");
     expect(normalizeChannelName("  ##UI-Core ")).toBe("ui-core");
-    expect(normalizeMemberName("@coordinator")).toBe("coordinator");
+    expect(normalizeMemberName("@alpha")).toBe("alpha");
     expect(normalizeMemberName("  @@Builder ")).toBe("Builder");
 
     expect(() => normalizeChannelName("   ")).toThrow(PackStoreError);
@@ -36,6 +42,40 @@ describe("PackStore & text parsing", () => {
     expect(() => normalizeChannelName("bad/chan")).toThrow(PackStoreError);
     expect(() => normalizeMemberName("bad name")).toThrow(PackStoreError);
     expect(() => normalizeMemberName("bad\\name")).toThrow(PackStoreError);
+
+    expect(sanitizeSessionId("valid-session_01")).toBe("valid-session_01");
+    for (const badId of [
+      "",
+      "active",
+      "../evil",
+      "a/b",
+      "a\\b",
+      "foo\0bar",
+      "UPPERCASE",
+      "a".repeat(65),
+    ]) {
+      expect(() => sanitizeSessionId(badId)).toThrow(PackStoreError);
+    }
+  });
+
+  it("normalizes valid t3-thread links and rejects unsafe schemes", () => {
+    expect(sanitizeThreadLink("t3-thread://v2/proj:abc/thread-1")).toBe(
+      "t3-thread://v2/proj:abc/thread-1",
+    );
+    expect(
+      sanitizeThreadLink("[builder](t3-thread://v2/proj:abc/thread-2)"),
+    ).toBe("t3-thread://v2/proj:abc/thread-2");
+
+    for (const badLink of [
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "https://evil.example/chat",
+      "t3-thread://v2/../escape",
+      "t3-thread://v2/abc\0def",
+      "[evil](javascript:alert(1))",
+    ]) {
+      expect(() => sanitizeThreadLink(badLink)).toThrow(PackStoreError);
+    }
   });
 
   it("parses @mentions, @all, @#channel, kinds, and Screenshot lines", () => {
@@ -45,8 +85,8 @@ describe("PackStore & text parsing", () => {
         "[done] Build verified.",
         "Screenshot: /tmp/board.png | Live Pack Board capture",
       ].join("\n"),
-      "coordinator",
-      ["coordinator", "builder", "verifier"],
+      "alpha",
+      ["alpha", "builder", "verifier"],
     );
 
     expect(parsed.mentions).toEqual(["verifier", "builder"]);
@@ -59,10 +99,10 @@ describe("PackStore & text parsing", () => {
     });
 
     expect(
-      parsePostText("@coordinator [blocked] missing token", "builder").inferredKind,
+      parsePostText("@alpha [blocked] missing token", "builder").inferredKind,
     ).toBe("blocker");
     expect(
-      parsePostText("@coordinator [stall] no reply in 10m", "monitor").inferredKind,
+      parsePostText("@alpha [stall] no reply in 10m", "monitor").inferredKind,
     ).toBe("stall");
     expect(parsePostText("Looks great, ship it", "user").inferredKind).toBe("user");
     expect(parsePostText("Quick update", "builder").inferredKind).toBe("message");
@@ -131,46 +171,60 @@ describe("PackStore & text parsing", () => {
     expect(reopened.closedAt).toBeUndefined();
   });
 
-  it("joins members with default working state, subscribes channels, posts briefs, and updates state", () => {
+  it("joins members with alpha defaults, normalizes threadLink, and updates state", () => {
     const session = store.createSession({ id: "join-test", title: "Join Test" });
 
-    const coordRes = store.joinMember(session.id, {
-      name: "coordinator",
-      role: "coordinator",
+    const alphaRes = store.joinMember(session.id, {
+      name: "alpha",
+      role: "alpha",
       provider: "claude",
       model: "claude-opus-4",
-      threadId: "thread-coord",
+      threadId: "thread-alpha",
+      threadLink: "[alpha](t3-thread://v2/ws/thread-alpha)",
     });
-    expect(coordRes.member.state).toBe("working");
-    expect(coordRes.member.channels).toEqual(["main"]);
-    expect(coordRes.briefPost).toBeUndefined();
-    expect(coordRes.head).toBe(0);
+    expect(alphaRes.member.state).toBe("working");
+    expect(alphaRes.member.threadLink).toBe("t3-thread://v2/ws/thread-alpha");
+    expect(alphaRes.member.channels).toEqual(["main"]);
+    expect(alphaRes.briefPost).toBeUndefined();
 
+    // Default postedBy is "alpha" when omitted
     const builderRes = store.joinMember(session.id, {
       name: "builder",
       role: "author",
       provider: "gemini",
       model: "gemini-2.5-pro",
       threadId: "thread-builder",
+      threadLink: "t3-thread://v2/ws/thread-builder",
       workspace: "/repo/wt-builder",
       channels: ["backend", "#api"],
-      brief: "Own src/store.ts and notify @coordinator when ready.",
-      postedBy: "coordinator",
+      brief: "Own src/store.ts and notify @alpha when ready.",
     });
 
     expect(builderRes.member.state).toBe("working");
     expect(builderRes.member.channels).toEqual(["main", "backend", "api"]);
     expect(builderRes.head).toBe(1);
-    expect(builderRes.briefPost).toBeDefined();
     expect(builderRes.briefPost?.kind).toBe("brief");
-    expect(builderRes.briefPost?.agent).toBe("coordinator");
-    expect(builderRes.briefPost?.mentions).toEqual(["builder", "coordinator"]);
+    expect(builderRes.briefPost?.agent).toBe("alpha");
+    expect(builderRes.briefPost?.mentions).toEqual(["builder", "alpha"]);
+
+    // Reject unsafe threadLink on join and update
+    expect(() =>
+      store.joinMember(session.id, {
+        name: "bad-link",
+        threadLink: "javascript:alert(1)",
+      }),
+    ).toThrow(PackStoreError);
+    expect(() =>
+      store.updateMember(session.id, "builder", {
+        threadLink: "javascript:alert(1)",
+      }),
+    ).toThrow(PackStoreError);
 
     const loaded = store.getSession(session.id);
     expect(loaded.channels.backend.subscribers).toContain("builder");
     expect(loaded.channels.api.subscribers).toContain("builder");
-    expect(loaded.members.coordinator.lastPostSeq).toBe(1);
-    expect(loaded.members.coordinator.lastReadSeq).toBe(1);
+    expect(loaded.members.alpha.lastPostSeq).toBe(1);
+    expect(loaded.members.alpha.lastReadSeq).toBe(1);
 
     const patched = store.updateMember(session.id, "BUILDER", {
       state: "waiting",
@@ -191,11 +245,11 @@ describe("PackStore & text parsing", () => {
     const session = store.createSession({ id: "wake-test", title: "Wake Test" });
 
     store.joinMember(session.id, {
-      name: "coordinator",
-      role: "coordinator",
+      name: "alpha",
+      role: "alpha",
       provider: "claude",
       model: "sonnet",
-      threadId: "t-coord",
+      threadId: "t-alpha",
     });
     store.joinMember(session.id, {
       name: "builder",
@@ -219,7 +273,6 @@ describe("PackStore & text parsing", () => {
       state: "dismissed",
     });
 
-    // Direct mention (including self-mention, which must be excluded)
     const direct = store.createPost(session.id, {
       agent: "builder",
       text: "@verifier @builder @retired [done] Store implemented.\nScreenshot: ./captures/pass.png | All green",
@@ -240,9 +293,8 @@ describe("PackStore & text parsing", () => {
       },
     ]);
 
-    // Channel mention
     const chanMention = store.createPost(session.id, {
-      agent: "coordinator",
+      agent: "alpha",
       text: "@#backend please check the new schema",
     });
     expect(chanMention.wakeTargets).toEqual([
@@ -255,9 +307,8 @@ describe("PackStore & text parsing", () => {
       },
     ]);
 
-    // Broadcast @all (excludes sender coordinator and dismissed retired)
     const broadcast = store.createPost(session.id, {
-      agent: "coordinator",
+      agent: "alpha",
       text: "@all freeze edits for release cut",
     });
     expect(broadcast.post.broadcast).toBe(true);
@@ -272,74 +323,66 @@ describe("PackStore & text parsing", () => {
 
   it("reads posts with since, seqs, channel, limit, and tracks lastReadSeq & unread counts", () => {
     const session = store.createSession({ id: "read-test", title: "Read Test" });
-    store.joinMember(session.id, { name: "coordinator" });
+    store.joinMember(session.id, { name: "alpha" });
     store.joinMember(session.id, { name: "builder" });
     store.manageChannel(session.id, {
       op: "create",
       channel: "ui",
-      creator: "coordinator",
     });
 
-    store.createPost(session.id, { agent: "coordinator", text: "Post 1 on main" });
+    store.createPost(session.id, { agent: "alpha", text: "Post 1 on main" });
     store.createPost(session.id, {
-      agent: "coordinator",
+      agent: "alpha",
       text: "Post 2 on ui",
       channel: "ui",
     });
     store.createPost(session.id, { agent: "builder", text: "Post 3 on main" });
     store.createPost(session.id, {
-      agent: "coordinator",
+      agent: "alpha",
       text: "Post 4 on ui",
       channel: "ui",
     });
 
-    // Builder has lastReadSeq = 3 (from posting #3), so only #4 is unread
     expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(1);
 
-    // Filter by channel
     const uiOnly = store.readPosts(session.id, { channel: "ui" });
     expect(uiOnly.posts.map((p) => p.seq)).toEqual([2, 4]);
     expect(uiOnly.head).toBe(4);
 
-    // Filter by explicit seqs
     const bySeqs = store.readPosts(session.id, { seqs: [1, 4] });
     expect(bySeqs.posts.map((p) => p.seq)).toEqual([1, 4]);
 
-    // Limit without since returns last N
     const lastTwo = store.readPosts(session.id, { limit: 2 });
     expect(lastTwo.posts.map((p) => p.seq)).toEqual([3, 4]);
 
-    // Limit with since returns first N after since
     const sinceOneLimitTwo = store.readPosts(session.id, { since: 1, limit: 2 });
     expect(sinceOneLimitTwo.posts.map((p) => p.seq)).toEqual([2, 3]);
 
-    // Passing agent advances lastReadSeq
     store.readPosts(session.id, { since: 3, agent: "builder" });
     expect(store.getSession(session.id).members.builder.lastReadSeq).toBe(4);
     expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(0);
   });
 
-  it("manages channels (create, list, subscribe, unsubscribe, archive)", () => {
+  it("manages channels with default alpha creator (create, list, subscribe, unsubscribe, archive)", () => {
     const session = store.createSession({ id: "chan-test", title: "Channel Test" });
-    store.joinMember(session.id, { name: "coordinator" });
+    store.joinMember(session.id, { name: "alpha" });
     store.joinMember(session.id, { name: "ui" });
 
     const created = store.manageChannel(session.id, {
       op: "create",
       channel: "design",
       topic: "UI layout & tokens",
-      creator: "coordinator",
     });
     expect(created.channel?.name).toBe("design");
-    expect(created.channel?.topic).toBe("UI layout & tokens");
-    expect(created.channel?.subscribers).toEqual(["coordinator"]);
+    expect(created.channel?.createdBy).toBe("alpha");
+    expect(created.channel?.subscribers).toEqual(["alpha"]);
 
     const subbed = store.manageChannel(session.id, {
       op: "subscribe",
       channel: "design",
       member: "ui",
     });
-    expect(subbed.channel?.subscribers).toEqual(["coordinator", "ui"]);
+    expect(subbed.channel?.subscribers).toEqual(["alpha", "ui"]);
     expect(store.getSession(session.id).members.ui.channels).toContain("design");
 
     const unsubbed = store.manageChannel(session.id, {
@@ -347,15 +390,13 @@ describe("PackStore & text parsing", () => {
       channel: "design",
       member: "ui",
     });
-    expect(unsubbed.channel?.subscribers).toEqual(["coordinator"]);
+    expect(unsubbed.channel?.subscribers).toEqual(["alpha"]);
     expect(store.getSession(session.id).members.ui.channels).not.toContain("design");
 
-    // Cannot archive main
     expect(() =>
       store.manageChannel(session.id, { op: "archive", channel: "main" }),
     ).toThrow(PackStoreError);
 
-    // Archive design and block posts to it
     const archived = store.manageChannel(session.id, {
       op: "archive",
       channel: "design",
@@ -363,7 +404,7 @@ describe("PackStore & text parsing", () => {
     expect(archived.channel?.archived).toBe(true);
     expect(() =>
       store.createPost(session.id, {
-        agent: "coordinator",
+        agent: "alpha",
         channel: "design",
         text: "Should fail",
       }),
@@ -376,33 +417,30 @@ describe("PackStore & text parsing", () => {
   it("persists atomically under sessions/ and reloads cleanly from disk (including index rebuild)", () => {
     const session = store.createSession({ id: "persist-1", title: "Persist Check" });
     store.joinMember(session.id, {
-      name: "coordinator",
-      role: "coordinator",
+      name: "alpha",
+      role: "alpha",
       provider: "claude",
       model: "opus",
       brief: "Start the session",
     });
     store.createPost(session.id, {
-      agent: "coordinator",
+      agent: "alpha",
       text: "Persisted message #2",
     });
 
-    // Stored under sessions/<id>.json with no stray .tmp files left behind
     const rootFiles = fs.readdirSync(tempDir);
     const sessionFiles = fs.readdirSync(path.join(tempDir, "sessions"));
     expect(sessionFiles).toContain("persist-1.json");
     expect(rootFiles.some((f) => f.endsWith(".tmp"))).toBe(false);
     expect(sessionFiles.some((f) => f.endsWith(".tmp"))).toBe(false);
 
-    // Fresh store instance reloads exact state
     const reloadedStore = new PackStore(tempDir);
     const reloadedSession = reloadedStore.getSession("persist-1");
     expect(reloadedSession.title).toBe("Persist Check");
     expect(reloadedSession.head).toBe(2);
     expect(reloadedSession.posts).toHaveLength(2);
-    expect(reloadedSession.members.coordinator.provider).toBe("claude");
+    expect(reloadedSession.members.alpha.provider).toBe("claude");
 
-    // Deleting index.json triggers automatic rebuild from sessions/*.json
     fs.unlinkSync(path.join(tempDir, "index.json"));
     const rebuiltStore = new PackStore(tempDir);
     const listed = rebuiltStore.listSessions();

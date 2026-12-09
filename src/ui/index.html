@@ -3,233 +3,40 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>T3 PACK — Live Pack Board</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 16' shape-rendering='crispEdges'%3E%3Crect width='24' height='16' rx='3' fill='%230c0e12'/%3E%3Crect x='17' y='1' width='1' height='1' fill='%23aeb4bc'/%3E%3Crect x='18' y='1' width='1' height='1' fill='%232e333c'/%3E%3Crect x='13' y='2' width='1' height='1' fill='%232e333c'/%3E%3Crect x='16' y='2' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='18' y='2' width='1' height='1' fill='%23d8dde3'/%3E%3Crect x='12' y='3' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='15' y='3' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='17' y='3' width='2' height='1' fill='%23d8dde3'/%3E%3Crect x='12' y='4' width='3' height='1' fill='%23aeb4bc'/%3E%3Crect x='15' y='4' width='1' height='1' fill='%23d9a452'/%3E%3Crect x='16' y='4' width='2' height='1' fill='%23d8dde3'/%3E%3Crect x='10' y='5' width='7' height='4' fill='%23aeb4bc'/%3E%3Crect x='16' y='5' width='2' height='4' fill='%23d8dde3'/%3E%3Crect x='7' y='9' width='10' height='3' fill='%23aeb4bc'/%3E%3Crect x='1' y='10' width='2' height='2' fill='%23d8dde3'/%3E%3Crect x='2' y='11' width='5' height='2' fill='%237b828c'/%3E%3Crect x='7' y='12' width='5' height='2' fill='%237b828c'/%3E%3Crect x='14' y='12' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='5' y='15' width='14' height='1' fill='%23556176'/%3E%3C/svg%3E" />
+  <title>T3 Pack Board</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 16' shape-rendering='crispEdges'%3E%3Crect width='24' height='16' rx='3' fill='%230a0a0b'/%3E%3Crect x='17' y='1' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='13' y='2' width='1' height='1' fill='%237b828c'/%3E%3Crect x='16' y='2' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='15' y='4' width='1' height='1' fill='%23d9a452'/%3E%3Crect x='10' y='5' width='7' height='4' fill='%23aeb4bc'/%3E%3Crect x='7' y='9' width='10' height='3' fill='%23aeb4bc'/%3E%3Crect x='1' y='10' width='2' height='2' fill='%23d8dde3'/%3E%3Crect x='3' y='11' width='9' height='3' fill='%237b828c'/%3E%3Crect x='14' y='12' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='5' y='15' width='14' height='1' fill='%23556176'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <!-- Top Header -->
+  <div id="app" class="app">
     <header class="topbar" role="banner">
-      <div class="topbar-row topbar-primary">
+      <div class="topbar-main">
         <div class="brand">
-          <span id="brand-wolf" class="wolf-mark wolf-mark-alpha" aria-hidden="true">
-            <!-- 24x16 Side-Profile Pixel-Art Alpha Wolf (Timber Silver on stone ridge) -->
-            <svg class="pixel-wolf pixel-wolf-alpha" viewBox="0 0 24 16" width="48" height="32" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">
-              <g class="wolf-waves">
-                <rect x="21" y="0" width="1" height="1" fill="#d9a452" />
-                <rect x="20" y="1" width="1" height="1" fill="#d9a452" />
-                <rect x="22" y="1" width="1" height="1" fill="#d9a452" />
-                <rect x="21" y="2" width="1" height="1" fill="#d9a452" />
-                <rect x="23" y="2" width="1" height="1" fill="#d9a452" />
-                <rect x="22" y="3" width="1" height="1" fill="#d9a452" />
-              </g>
-              <rect x="17" y="1" width="1" height="1" fill="#aeb4bc" />
-              <rect x="18" y="1" width="1" height="1" fill="#2e333c" />
-              <rect x="13" y="2" width="1" height="1" fill="#2e333c" />
-              <rect x="16" y="2" width="2" height="1" fill="#aeb4bc" />
-              <rect x="18" y="2" width="1" height="1" fill="#d8dde3" />
-              <rect x="12" y="3" width="1" height="1" fill="#2e333c" />
-              <rect x="13" y="3" width="1" height="1" fill="#aeb4bc" />
-              <rect x="15" y="3" width="2" height="1" fill="#aeb4bc" />
-              <rect x="17" y="3" width="2" height="1" fill="#d8dde3" />
-              <rect x="12" y="4" width="1" height="1" fill="#2e333c" />
-              <rect x="13" y="4" width="2" height="1" fill="#aeb4bc" />
-              <rect x="15" y="4" width="1" height="1" fill="#d9a452" />
-              <rect x="16" y="4" width="1" height="1" fill="#aeb4bc" />
-              <rect x="17" y="4" width="1" height="1" fill="#d8dde3" />
-              <rect x="11" y="5" width="1" height="1" fill="#2e333c" />
-              <rect x="12" y="5" width="5" height="1" fill="#aeb4bc" />
-              <rect x="17" y="5" width="2" height="1" fill="#d8dde3" />
-              <rect x="10" y="6" width="1" height="1" fill="#2e333c" />
-              <rect x="11" y="6" width="1" height="1" fill="#7b828c" />
-              <rect x="12" y="6" width="5" height="1" fill="#aeb4bc" />
-              <rect x="17" y="6" width="2" height="1" fill="#d8dde3" />
-              <rect x="9" y="7" width="1" height="1" fill="#2e333c" />
-              <rect x="10" y="7" width="1" height="1" fill="#7b828c" />
-              <rect x="11" y="7" width="6" height="1" fill="#aeb4bc" />
-              <rect x="17" y="7" width="2" height="1" fill="#d8dde3" />
-              <rect x="8" y="8" width="1" height="1" fill="#2e333c" />
-              <rect x="9" y="8" width="1" height="1" fill="#7b828c" />
-              <rect x="10" y="8" width="7" height="1" fill="#aeb4bc" />
-              <rect x="17" y="8" width="1" height="1" fill="#d8dde3" />
-              <rect x="7" y="9" width="1" height="1" fill="#2e333c" />
-              <rect x="8" y="9" width="1" height="1" fill="#7b828c" />
-              <rect x="9" y="9" width="8" height="1" fill="#aeb4bc" />
-              <rect x="17" y="9" width="1" height="1" fill="#7b828c" />
-              <rect x="1" y="10" width="1" height="1" fill="#d8dde3" />
-              <rect x="6" y="10" width="1" height="1" fill="#2e333c" />
-              <rect x="7" y="10" width="1" height="1" fill="#7b828c" />
-              <rect x="8" y="10" width="8" height="1" fill="#aeb4bc" />
-              <rect x="16" y="10" width="1" height="1" fill="#7b828c" />
-              <rect x="1" y="11" width="1" height="1" fill="#d8dde3" />
-              <rect x="2" y="11" width="1" height="1" fill="#aeb4bc" />
-              <rect x="5" y="11" width="1" height="1" fill="#2e333c" />
-              <rect x="6" y="11" width="1" height="1" fill="#7b828c" />
-              <rect x="7" y="11" width="4" height="1" fill="#aeb4bc" />
-              <rect x="11" y="11" width="1" height="1" fill="#7b828c" />
-              <rect x="13" y="11" width="3" height="1" fill="#aeb4bc" />
-              <rect x="16" y="11" width="1" height="1" fill="#7b828c" />
-              <rect x="2" y="12" width="2" height="1" fill="#aeb4bc" />
-              <rect x="4" y="12" width="2" height="1" fill="#2e333c" />
-              <rect x="6" y="12" width="1" height="1" fill="#7b828c" />
-              <rect x="7" y="12" width="4" height="1" fill="#aeb4bc" />
-              <rect x="11" y="12" width="1" height="1" fill="#7b828c" />
-              <rect x="14" y="12" width="2" height="1" fill="#aeb4bc" />
-              <rect x="16" y="12" width="1" height="1" fill="#7b828c" />
-              <rect x="3" y="13" width="4" height="1" fill="#7b828c" />
-              <rect x="7" y="13" width="3" height="1" fill="#aeb4bc" />
-              <rect x="10" y="13" width="1" height="1" fill="#7b828c" />
-              <rect x="14" y="13" width="2" height="1" fill="#aeb4bc" />
-              <rect x="16" y="13" width="1" height="1" fill="#7b828c" />
-              <rect x="6" y="14" width="1" height="1" fill="#2e333c" />
-              <rect x="7" y="14" width="3" height="1" fill="#7b828c" />
-              <rect x="10" y="14" width="2" height="1" fill="#aeb4bc" />
-              <rect x="14" y="14" width="2" height="1" fill="#aeb4bc" />
-              <rect x="16" y="14" width="1" height="1" fill="#d8dde3" />
-              <rect x="5" y="15" width="1" height="1" fill="#394252" />
-              <rect x="6" y="15" width="12" height="1" fill="#556176" />
-              <rect x="18" y="15" width="1" height="1" fill="#394252" />
-            </svg>
-          </span>
-          <div class="brand-text">
-            <span class="brand-name">T3 PACK</span>
-            <span class="brand-sub">LIVE BOARD</span>
-          </div>
+          <span id="brand-wolf" class="brand-wolf" aria-hidden="true"></span>
+          <span class="brand-name">T3 Pack</span>
         </div>
 
-        <div class="topbar-controls">
+        <div class="topbar-right">
           <label class="sr-only" for="session-select">Select session</label>
-          <div class="select-wrap">
-            <select id="session-select" class="session-select" aria-label="Select session" disabled>
-              <option value="">Loading sessions…</option>
-            </select>
-            <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-              <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </div>
-
-          <div id="sse-badge" class="sse-badge sse-reconnecting" role="status" aria-live="polite" title="Event stream connection status">
+          <select id="session-select" class="session-select" aria-label="Select session" disabled>
+            <option value="">No sessions</option>
+          </select>
+          <span id="sse-status" class="sse-status is-reconnecting" role="status" aria-live="polite">
             <span class="sse-dot" aria-hidden="true"></span>
-            <span class="sse-label">CONNECTING</span>
-          </div>
+            <span id="sse-label">connecting</span>
+          </span>
         </div>
       </div>
 
-      <div id="session-banner" class="topbar-row session-banner">
-        <div class="session-meta">
-          <div class="session-title-row">
-            <h1 id="session-title" class="session-title">No active session</h1>
-            <span id="session-status-pill" class="status-pill status-idle" hidden>active</span>
-          </div>
-          <p id="session-goal" class="session-goal">Waiting for coordinator to start a session…</p>
-        </div>
-        <div id="session-stats" class="session-stats" aria-label="Session metrics"></div>
-      </div>
+      <nav class="tabbar" role="tablist" aria-label="Board views">
+        <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="pack">Pack</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="mentions">Mentions</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="board">Board</button>
+      </nav>
     </header>
 
-    <!-- Main Workspace: Responsive Side Rail (Roster + Plan) + Main Board Column -->
-    <div class="workspace">
-      <!-- Left Rail / Top Collapsible Panel: Roster & Plan -->
-      <aside class="side-rail" aria-label="Pack roster and session plan">
-        <!-- Pack Roster -->
-        <section class="panel roster-panel" aria-labelledby="roster-heading">
-          <div class="panel-header">
-            <div class="panel-title-group">
-              <h2 id="roster-heading" class="panel-title">Pack Roster</h2>
-              <span id="roster-count" class="count-pill">0</span>
-            </div>
-            <button id="roster-toggle" class="icon-toggle" type="button" aria-expanded="true" aria-controls="roster-list" title="Toggle roster">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </button>
-          </div>
-          <div id="roster-list" class="roster-list" role="list">
-            <div class="empty-inline">No pack members joined yet.</div>
-          </div>
-        </section>
-
-        <!-- Plan / Threads Overview (shown when populated) -->
-        <section id="plan-panel" class="panel plan-panel" aria-labelledby="plan-heading" hidden>
-          <div class="panel-header">
-            <div class="panel-title-group">
-              <h2 id="plan-heading" class="panel-title">Session Plan</h2>
-              <span id="plan-count" class="count-pill">0</span>
-            </div>
-            <button id="plan-toggle" class="icon-toggle" type="button" aria-expanded="true" aria-controls="plan-body" title="Toggle plan overview">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </button>
-          </div>
-          <div id="plan-body" class="plan-body"></div>
-        </section>
-      </aside>
-
-      <!-- Main Column: Channel Bar + Live Board Feed + Message Composer -->
-      <main class="board-column" aria-label="Live message board">
-        <!-- Channel Bar -->
-        <nav class="channel-bar" aria-label="Channels">
-          <div id="channel-list" class="channel-list" role="tablist"></div>
-          <div id="active-filters" class="active-filters" hidden></div>
-        </nav>
-
-        <!-- Live Board Feed -->
-        <div class="board-wrap">
-          <div id="board-feed" class="board-feed" role="log" aria-live="polite" aria-relevant="additions">
-            <div class="empty-state">
-              <div id="empty-wolf" class="empty-wolf" aria-hidden="true"></div>
-              <p class="empty-title">No messages yet</p>
-              <p class="empty-desc">Messages, briefs, and pack updates will stream here live.</p>
-            </div>
-          </div>
-
-          <button id="jump-latest" class="jump-latest" type="button" hidden>
-            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-              <path d="M8 3v10M4 9l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span id="jump-latest-label">New messages</span>
-          </button>
-        </div>
-
-        <!-- Quick User Message Composer -->
-        <form id="composer-form" class="composer" autocomplete="off">
-          <div class="composer-top">
-            <div class="composer-target">
-              <span class="composer-as">user</span>
-              <span class="composer-arrow" aria-hidden="true">&rarr;</span>
-              <label class="sr-only" for="composer-channel">Target channel</label>
-              <select id="composer-channel" class="composer-channel-select" aria-label="Target channel">
-                <option value="main">#main</option>
-              </select>
-            </div>
-            <div class="composer-quick-actions">
-              <button id="insert-all-btn" class="chip-btn" type="button" title="Mention everyone in the pack">@all</button>
-              <span id="composer-feedback" class="composer-feedback" role="status" aria-live="polite"></span>
-            </div>
-          </div>
-
-          <div class="composer-input-row">
-            <label class="sr-only" for="composer-input">Message text</label>
-            <textarea
-              id="composer-input"
-              class="composer-input"
-              rows="1"
-              placeholder="Message the board… (Enter to send, Shift+Enter for newline)"
-              disabled
-            ></textarea>
-            <button id="composer-send" class="send-btn" type="submit" disabled title="Send message (Enter)">
-              <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true">
-                <path d="M2.5 9L15.5 2.5L12.5 15.5L8.6 10.4L2.5 9Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                <path d="M15.5 2.5L8.6 10.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-              </svg>
-              <span>Send</span>
-            </button>
-          </div>
-        </form>
-      </main>
-    </div>
+    <main id="view" class="view" aria-live="polite"></main>
   </div>
 
   <script src="/app.js" defer></script>

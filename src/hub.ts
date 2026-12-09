@@ -4,759 +4,358 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
+import { z } from "zod";
 import { PackStore, PackStoreError } from "./store.js";
-import type {
-  CreatePostInput,
-  CreatePostResponse,
-  CreateSessionInput,
-  CreateSessionResponse,
-  ErrorResponse,
-  GetSessionResponse,
-  HealthResponse,
-  HubEvent,
-  HubEventType,
-  HubInfo,
-  JoinMemberInput,
-  JoinMemberResponse,
-  ListSessionsResponse,
-  ManageChannelInput,
-  ManageChannelResponse,
-  ReadPostsOptions,
-  ReadPostsResponse,
-  UpdateMemberInput,
-  UpdateMemberResponse,
-  UpdateSessionInput,
-  UpdateSessionResponse,
-} from "./types.js";
+import type { HubEvent, HubEventType, HubInfo } from "./types.js";
 
 export const DEFAULT_HUB_PORT = 43120;
 export const HUB_HOST = "127.0.0.1";
 export const HUB_VERSION = "0.1.0";
 export const HUB_FILE_NAME = "hub.json";
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
-const DEFAULT_KEEPALIVE_MS = 15_000;
+const MAX_BODY_BYTES = 256 * 1024;
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
+};
+const STATIC_ASSETS: Record<string, [string, string]> = {
+  "/": ["index.html", "text/html; charset=utf-8"],
+  "/index.html": ["index.html", "text/html; charset=utf-8"],
+  "/styles.css": ["styles.css", "text/css; charset=utf-8"],
+  "/app.js": ["app.js", "application/javascript; charset=utf-8"],
+};
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const TasksSchema = z.union([z.array(z.string()), z.record(z.string(), z.array(z.string()))]);
+const PlanThreadSchema = z.object({
+  id: z.string().optional(), name: z.string().optional(), title: z.string().optional(),
+  goal: z.string(), members: z.array(z.string()).optional(), tasks: z.array(z.string()).optional(), status: z.string().optional(),
+}).strict();
+const SessionPlanSchema = z.object({
+  goalTitle: z.string().optional(), goalLine: z.string().optional(),
+  tasks: TasksSchema.optional(), threads: z.array(PlanThreadSchema).optional(), updatedAt: z.string().optional(),
+}).strict();
+const CreateSessionSchema = z.object({
+  id: z.string().optional(), title: z.string().optional(), goalTitle: z.string().optional(), goalLine: z.string().optional(),
+  tasks: TasksSchema.optional(), threads: z.array(PlanThreadSchema).optional(), plan: SessionPlanSchema.optional(), setActive: z.boolean().optional(),
+}).strict();
+const UpdateSessionSchema = CreateSessionSchema.omit({ id: true }).extend({
+  status: z.enum(["active", "closed"]).optional(),
+}).strict();
+const JoinMemberSchema = z.object({
+  name: z.string().min(1), role: z.string().optional(), provider: z.string().optional(), model: z.string().optional(),
+  threadId: z.string().optional(), threadLink: z.string().optional(), workspace: z.string().optional(), brief: z.string().optional(),
+  state: z.enum(["working", "waiting", "done", "dismissed"]).optional(), channels: z.array(z.string()).optional(), postedBy: z.string().optional(),
+}).strict();
+const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true }).extend({
+  lastReadSeq: z.number().int().min(0).optional(),
+}).strict();
+const CreatePostSchema = z.object({
+  agent: z.string().min(1), text: z.string().min(1), channel: z.string().optional(),
+  kind: z.enum(["brief", "message", "done", "blocker", "stall", "user"]).optional(),
+  screenshot: z.object({ path: z.string(), caption: z.string() }).strict().optional(),
+}).strict();
+const ManageChannelSchema = z.object({
+  op: z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]),
+  channel: z.string().optional(), topic: z.string().optional(), member: z.string().optional(), creator: z.string().optional(),
+}).strict();
 
-export interface StartHubOptions {
-  port?: number;
-  host?: string;
-  dataDir?: string;
-  writeHubFile?: boolean;
-  keepAliveMs?: number;
-}
-
+export interface StartHubOptions { port?: number; host?: string; dataDir?: string; writeHubFile?: boolean; keepAliveMs?: number; }
 export interface HubServerHandle {
-  server: http.Server;
-  store: PackStore;
-  port: number;
-  host: string;
-  url: string;
-  dataDir: string;
-  hubFilePath: string;
-  boardUrl: (sessionId?: string) => string;
-  close: () => Promise<void>;
+  server: http.Server; store: PackStore; port: number; host: string; url: string;
+  dataDir: string; hubFilePath: string; boardUrl: (sessionId?: string) => string; close: () => Promise<void>;
 }
 
-interface SseClient {
-  res: ServerResponse;
-  sessionId?: string;
-}
+export const resolveDataDir = (dataDir?: string): string =>
+  path.resolve(dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"));
+export const getHubFilePath = (dataDir?: string): string => path.join(resolveDataDir(dataDir), HUB_FILE_NAME);
+export const formatBoardUrl = (baseUrl: string, sessionId?: string): string => {
+  const base = baseUrl.replace(/\/+$/, "");
+  return sessionId?.trim() ? `${base}/?session=${encodeURIComponent(sessionId.trim())}` : `${base}/`;
+};
 
-export function resolveDataDir(dataDir?: string): string {
-  return path.resolve(
-    dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"),
-  );
-}
-
-export function getHubFilePath(dataDir?: string): string {
-  return path.join(resolveDataDir(dataDir), HUB_FILE_NAME);
-}
-
-export function formatBoardUrl(baseUrl: string, sessionId?: string): string {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  if (sessionId && sessionId.trim() !== "") {
-    return `${cleanBase}/?session=${encodeURIComponent(sessionId)}`;
-  }
-  return `${cleanBase}/`;
-}
-
-function resolveStaticAsset(filename: string): string | null {
-  const candidates = [
-    path.resolve(__dirname, "ui", filename),
-    path.resolve(__dirname, "..", "dist", "ui", filename),
-    path.resolve(__dirname, "..", "src", "ui", filename),
-    path.resolve(process.cwd(), "dist", "ui", filename),
-    path.resolve(process.cwd(), "src", "ui", filename),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
+function resolveAsset(filename: string): string | null {
+  for (const dir of [
+    path.resolve(__dirname, "ui"), path.resolve(__dirname, "..", "dist", "ui"),
+    path.resolve(__dirname, "..", "src", "ui"), path.resolve(process.cwd(), "dist", "ui"), path.resolve(process.cwd(), "src", "ui"),
+  ]) {
+    const target = path.join(dir, filename);
+    if (fs.existsSync(target)) return target;
   }
   return null;
 }
 
-function writeHubFileAtomic(hubFilePath: string, info: HubInfo): void {
-  const dir = path.dirname(hubFilePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const payload = JSON.stringify(info, null, 2) + "\n";
-  const tmpPath = `${hubFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, payload, "utf8");
-    fs.renameSync(tmpPath, hubFilePath);
-  } catch {
-    // Fallback to direct write if rename is blocked on Windows
-    fs.writeFileSync(hubFilePath, payload, "utf8");
-  } finally {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
-}
-
-function removeHubFileIfOwned(hubFilePath: string, pid: number, port: number): void {
-  try {
-    if (!fs.existsSync(hubFilePath)) {
-      return;
-    }
-    const raw = fs.readFileSync(hubFilePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<HubInfo>;
-    if (parsed.pid === pid && parsed.port === port) {
-      fs.unlinkSync(hubFilePath);
-    }
-  } catch {
-    // ignore cleanup error
-  }
-}
-
-function setCorsHeaders(res: ServerResponse): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-}
-
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
-  setCorsHeaders(res);
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(body),
-    "Cache-Control": "no-store",
+    ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body), "Cache-Control": "no-store",
   });
   res.end(body);
 }
 
-function sendError(res: ServerResponse, statusCode: number, message: string): void {
-  const payload: ErrorResponse = { error: message, statusCode };
-  sendJson(res, statusCode, payload);
-}
-
-function readJsonBody<T>(req: IncomingMessage): Promise<T> {
-  return new Promise((resolve, reject) => {
+async function readBody<T extends z.ZodTypeAny>(req: IncomingMessage, schema: T): Promise<z.infer<T>> {
+  const mediaType = req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+  if (mediaType !== "application/json") throw new PackStoreError("Content-Type must be application/json", 415);
+  const raw = await new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
-    let totalBytes = 0;
-
+    let bytes = 0;
     req.on("data", (chunk: Buffer) => {
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_BODY_BYTES) {
-        reject(new PackStoreError("Request body too large", 413));
-        req.destroy();
-        return;
-      }
+      bytes += chunk.length;
+      if (bytes > MAX_BODY_BYTES) { reject(new PackStoreError("Request body too large", 413)); req.destroy(); return; }
       chunks.push(chunk);
     });
-
-    req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) {
-        resolve({} as T);
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw) as T;
-        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-          reject(new PackStoreError("JSON body must be an object", 400));
-          return;
-        }
-        resolve(parsed);
-      } catch {
-        reject(new PackStoreError("Invalid JSON request body", 400));
-      }
-    });
-
-    req.on("error", (err) => {
-      reject(err);
-    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8").trim()));
+    req.on("error", reject);
   });
+  let parsed: unknown = {};
+  if (raw) { try { parsed = JSON.parse(raw); } catch { throw new PackStoreError("Invalid JSON request body", 400); } }
+  return schema.parse(parsed);
 }
 
-function parseOptionalInt(value: string | null): number | undefined {
-  if (value === null || value.trim() === "") {
-    return undefined;
-  }
-  const num = Number(value);
-  if (!Number.isFinite(num) || !Number.isInteger(num)) {
-    throw new PackStoreError(`Invalid integer query parameter: "${value}"`, 400);
-  }
-  return num;
-}
+const parseIntParam = (val: string | null): number | undefined => {
+  if (!val?.trim()) return undefined;
+  const n = Number(val);
+  if (!Number.isInteger(n)) throw new PackStoreError(`Invalid integer parameter: "${val}"`, 400);
+  return n;
+};
 
-function parseSeqsParam(params: URLSearchParams): number[] | undefined {
-  const rawValues = params.getAll("seqs");
-  if (rawValues.length === 0) {
-    return undefined;
-  }
-  const seqs: number[] = [];
-  for (const raw of rawValues) {
-    for (const part of raw.split(",")) {
-      const trimmed = part.trim();
-      if (!trimmed) continue;
-      const num = Number(trimmed);
-      if (!Number.isFinite(num) || !Number.isInteger(num)) {
-        throw new PackStoreError(`Invalid seqs parameter: "${trimmed}"`, 400);
-      }
-      seqs.push(num);
-    }
-  }
-  return seqs.length > 0 ? seqs : undefined;
-}
+const parseSeqs = (params: URLSearchParams): number[] | undefined => {
+  const parts = params.getAll("seqs").flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return undefined;
+  return parts.map((p) => {
+    const n = Number(p);
+    if (!Number.isInteger(n)) throw new PackStoreError(`Invalid seqs parameter: "${p}"`, 400);
+    return n;
+  });
+};
 
-function decodeSegment(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    throw new PackStoreError(`Invalid URL path segment: "${segment}"`, 400);
-  }
-}
+const decodeSeg = (s: string): string => {
+  try { return decodeURIComponent(s); } catch { throw new PackStoreError("Invalid URL path segment", 400); }
+};
 
-export async function startHubServer(
-  opts: StartHubOptions = {},
-): Promise<HubServerHandle> {
+export async function startHubServer(opts: StartHubOptions = {}): Promise<HubServerHandle> {
   const host = opts.host ?? HUB_HOST;
-  const requestedPort =
-    opts.port !== undefined
-      ? opts.port
-      : Number(process.env.T3_PACK_PORT || DEFAULT_HUB_PORT);
+  const requestedPort = opts.port ?? Number(process.env.T3_PACK_PORT || DEFAULT_HUB_PORT);
   const dataDir = resolveDataDir(opts.dataDir);
   const hubFilePath = getHubFilePath(dataDir);
-  const writeHubFile = opts.writeHubFile !== false;
-  const keepAliveMs = opts.keepAliveMs ?? DEFAULT_KEEPALIVE_MS;
-
+  const writeFile = opts.writeHubFile !== false;
   const store = new PackStore(dataDir);
-  const sseClients = new Set<SseClient>();
+  const sseClients = new Set<{ res: ServerResponse; sessionId?: string }>();
 
   let actualPort = requestedPort;
   let baseUrl = `http://${host}:${actualPort}`;
   let closed = false;
-
   const boardUrl = (sessionId?: string): string => formatBoardUrl(baseUrl, sessionId);
 
-  const broadcastEvent = <T>(
-    type: HubEventType,
-    data: T,
-    sessionId?: string,
-  ): void => {
-    if (sseClients.size === 0) {
-      return;
-    }
-    const event: HubEvent<T> = {
-      type,
-      ...(sessionId ? { sessionId } : {}),
-      timestamp: new Date().toISOString(),
-      data,
-    };
+  const broadcast = <T>(type: HubEventType, data: T, sessionId?: string): void => {
+    if (!sseClients.size) return;
+    const event: HubEvent<T> = { type, ...(sessionId ? { sessionId } : {}), timestamp: new Date().toISOString(), data };
     const frame = `event: ${type}\ndata: ${JSON.stringify(event)}\n\n`;
-    for (const client of Array.from(sseClients)) {
-      if (client.sessionId && sessionId && client.sessionId !== sessionId) {
-        continue;
-      }
-      try {
-        client.res.write(frame);
-      } catch {
-        sseClients.delete(client);
-      }
+    for (const c of [...sseClients]) {
+      if (c.sessionId && sessionId && c.sessionId !== sessionId) continue;
+      try { c.res.write(frame); } catch { sseClients.delete(c); }
     }
   };
 
-  const keepAliveTimer = setInterval(() => {
-    if (sseClients.size === 0) {
-      return;
-    }
+  const keepAlive = setInterval(() => {
     const ping = `: ping ${Date.now()}\n\n`;
-    for (const client of Array.from(sseClients)) {
-      try {
-        client.res.write(ping);
-      } catch {
-        sseClients.delete(client);
+    for (const c of [...sseClients]) { try { c.res.write(ping); } catch { sseClients.delete(c); } }
+  }, opts.keepAliveMs ?? 15_000);
+  keepAlive.unref();
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`, `${host.toLowerCase()}:${actualPort}`]);
+    if (!req.headers.host || !allowedHosts.has(req.headers.host.toLowerCase())) return sendJson(res, 403, { error: "Forbidden" });
+
+    const rawUrl = req.url ?? "/";
+    const rawPath = rawUrl.split("?")[0] ?? "/";
+    if (rawPath.startsWith("/api/") && (rawPath.includes("..") || rawPath.includes("\0") || /%00|%2e%2e/i.test(rawPath))) {
+      return sendJson(res, 400, { error: "Invalid path" });
+    }
+
+    const url = new URL(rawUrl, baseUrl);
+    const { pathname } = url;
+    if (pathname.startsWith("/api/") && req.headers.origin !== undefined) {
+      if (req.headers.origin !== `http://127.0.0.1:${actualPort}` && req.headers.origin !== `http://localhost:${actualPort}`) {
+        return sendJson(res, 403, { error: "Forbidden" });
       }
     }
-  }, keepAliveMs);
-  keepAliveTimer.unref();
 
-  const handleStaticFile = (
-    res: ServerResponse,
-    filename: string,
-    contentType: string,
-  ): void => {
-    const filePath = resolveStaticAsset(filename);
-    if (!filePath) {
-      sendError(res, 404, `UI asset not found: ${filename}`);
-      return;
-    }
-    try {
-      const content = fs.readFileSync(filePath);
-      setCorsHeaders(res);
-      res.writeHead(200, {
-        "Content-Type": contentType,
-        "Content-Length": content.length,
-        "Cache-Control": "no-cache",
-      });
-      res.end(content);
-    } catch (err) {
-      sendError(
-        res,
-        500,
-        err instanceof Error ? err.message : `Failed to read ${filename}`,
-      );
-    }
-  };
-
-  const handleSse = (req: IncomingMessage, res: ServerResponse, url: URL): void => {
-    const requestedSessionId =
-      url.searchParams.get("sessionId")?.trim() ||
-      url.searchParams.get("session")?.trim() ||
-      undefined;
-
-    setCorsHeaders(res);
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-
-    // Flush headers immediately
-    res.write(": connected\n\n");
-
-    const client: SseClient = { res, sessionId: requestedSessionId };
-    sseClients.add(client);
-
-    // Send initial snapshot event
-    try {
-      const list = store.listSessions();
-      let snapshotSession = undefined;
-      const targetSessionId = requestedSessionId ?? list.activeSessionId ?? undefined;
-      if (targetSessionId) {
-        try {
-          snapshotSession = store.getSession(targetSessionId);
-        } catch {
-          snapshotSession = undefined;
-        }
-      }
-      const snapshotEvent: HubEvent = {
-        type: "snapshot",
-        ...(snapshotSession ? { sessionId: snapshotSession.id } : {}),
-        timestamp: new Date().toISOString(),
-        data: {
-          sessions: list.sessions,
-          activeSessionId: list.activeSessionId,
-          ...(snapshotSession ? { session: snapshotSession } : {}),
-          boardUrl: boardUrl(snapshotSession?.id),
-        },
-      };
-      res.write(`event: snapshot\ndata: ${JSON.stringify(snapshotEvent)}\n\n`);
-    } catch {
-      // Ignore snapshot read errors; keep stream open
-    }
-
-    const cleanup = () => {
-      sseClients.delete(client);
-    };
-    req.on("close", cleanup);
-    res.on("close", cleanup);
-    res.on("error", cleanup);
-  };
-
-  const handleRequest = async (
-    req: IncomingMessage,
-    res: ServerResponse,
-  ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
-    if (method === "OPTIONS") {
-      setCorsHeaders(res);
-      res.writeHead(204);
-      res.end();
+    if (method === "GET" && pathname in STATIC_ASSETS) {
+      const [file, contentType] = STATIC_ASSETS[pathname];
+      const filePath = resolveAsset(file);
+      if (!filePath) return sendJson(res, 404, { error: "Asset not found" });
+      const content = fs.readFileSync(filePath);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": contentType, "Content-Length": content.length, "Cache-Control": "no-cache" });
+      res.end(content);
       return;
     }
+    if (method === "GET" && pathname === "/favicon.ico") { res.writeHead(204, SECURITY_HEADERS); res.end(); return; }
+    if (method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true, pid: process.pid, port: actualPort, version: HUB_VERSION });
 
-    const url = new URL(req.url ?? "/", baseUrl);
-    const pathname = url.pathname;
-
-    // Static UI routes
-    if (method === "GET") {
-      if (pathname === "/" || pathname === "/index.html") {
-        handleStaticFile(res, "index.html", "text/html; charset=utf-8");
-        return;
-      }
-      if (pathname === "/styles.css") {
-        handleStaticFile(res, "styles.css", "text/css; charset=utf-8");
-        return;
-      }
-      if (pathname === "/app.js") {
-        handleStaticFile(res, "app.js", "application/javascript; charset=utf-8");
-        return;
-      }
-      if (pathname === "/favicon.ico") {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-    }
-
-    // Health check
-    if (method === "GET" && pathname === "/health") {
-      const payload: HealthResponse = {
-        ok: true,
-        pid: process.pid,
-        port: actualPort,
-        version: HUB_VERSION,
-      };
-      sendJson(res, 200, payload);
-      return;
-    }
-
-    // SSE stream
     if (method === "GET" && pathname === "/api/events") {
-      handleSse(req, res, url);
-      return;
-    }
-
-    // REST API: /api/sessions
-    if (pathname === "/api/sessions") {
-      if (method === "GET") {
-        const result: ListSessionsResponse = store.listSessions();
-        sendJson(res, 200, result);
-        return;
-      }
-      if (method === "POST") {
-        const body = await readJsonBody<CreateSessionInput>(req);
-        const session = store.createSession(body);
-        const response: CreateSessionResponse = {
-          session,
-          boardUrl: boardUrl(session.id),
-        };
+      const requestedId = url.searchParams.get("sessionId")?.trim() || url.searchParams.get("session")?.trim() || undefined;
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" });
+      res.write(": connected\n\n");
+      const client = { res, sessionId: requestedId };
+      sseClients.add(client);
+      try {
         const list = store.listSessions();
-        broadcastEvent(
-          "session_updated",
-          {
-            session,
-            activeSessionId: list.activeSessionId,
-            boardUrl: response.boardUrl,
-          },
-          session.id,
-        );
-        sendJson(res, 201, response);
-        return;
-      }
-      sendError(res, 405, `Method ${method} not allowed`);
+        const targetId = requestedId ?? list.activeSessionId ?? undefined;
+        let session = undefined;
+        if (targetId) { try { session = store.getSession(targetId); } catch { /* ignore */ } }
+        const snap: HubEvent = {
+          type: "snapshot", ...(session ? { sessionId: session.id } : {}), timestamp: new Date().toISOString(),
+          data: { sessions: list.sessions, activeSessionId: list.activeSessionId, ...(session ? { session } : {}), boardUrl: boardUrl(session?.id) },
+        };
+        res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+      } catch { /* keep stream open */ }
+      const drop = () => { sseClients.delete(client); };
+      req.on("close", drop); res.on("close", drop); res.on("error", drop);
       return;
     }
 
-    // REST API: /api/sessions/:id and sub-resources
-    const segments = pathname.split("/").filter(Boolean);
-    if (segments[0] === "api" && segments[1] === "sessions" && segments.length >= 3) {
-      const rawSessionId = decodeSegment(segments[2]);
+    if (pathname === "/api/sessions") {
+      if (method === "GET") return sendJson(res, 200, store.listSessions());
+      if (method === "POST") {
+        const session = store.createSession(await readBody(req, CreateSessionSchema));
+        const urlForSession = boardUrl(session.id);
+        broadcast("session_updated", { session, activeSessionId: store.listSessions().activeSessionId, boardUrl: urlForSession }, session.id);
+        return sendJson(res, 201, { session, boardUrl: urlForSession });
+      }
+      return sendJson(res, 405, { error: "Method not allowed" });
+    }
 
-      // /api/sessions/:id
-      if (segments.length === 3) {
-        if (method === "GET") {
-          const session = store.getSession(rawSessionId);
-          const response: GetSessionResponse = {
-            session,
-            boardUrl: boardUrl(session.id),
-          };
-          sendJson(res, 200, response);
-          return;
-        }
+    const seg = pathname.split("/").filter(Boolean);
+    if (seg[0] === "api" && seg[1] === "sessions" && seg.length >= 3) {
+      const rawId = decodeSeg(seg[2]);
+      if (seg.length === 3) {
+        if (method === "GET") { const session = store.getSession(rawId); return sendJson(res, 200, { session, boardUrl: boardUrl(session.id) }); }
         if (method === "PATCH") {
-          const body = await readJsonBody<UpdateSessionInput>(req);
-          const session = store.updateSession(rawSessionId, body);
-          const response: UpdateSessionResponse = { session };
-          const list = store.listSessions();
-          broadcastEvent(
-            "session_updated",
-            {
-              session,
-              activeSessionId: list.activeSessionId,
-              boardUrl: boardUrl(session.id),
-            },
-            session.id,
-          );
-          sendJson(res, 200, response);
-          return;
+          const session = store.updateSession(rawId, await readBody(req, UpdateSessionSchema));
+          broadcast("session_updated", { session, activeSessionId: store.listSessions().activeSessionId, boardUrl: boardUrl(session.id) }, session.id);
+          return sendJson(res, 200, { session });
         }
-        sendError(res, 405, `Method ${method} not allowed`);
-        return;
+        return sendJson(res, 405, { error: "Method not allowed" });
       }
 
-      const subResource = segments[3];
-
-      // /api/sessions/:id/members
-      if (subResource === "members" && segments.length === 4) {
-        if (method === "POST") {
-          const body = await readJsonBody<JoinMemberInput>(req);
-          const sessionId = store.resolveSessionId(rawSessionId);
-          const beforeChannels = Object.keys(store.getSession(sessionId).channels).length;
-          const result = store.joinMember(sessionId, body);
-          const response: JoinMemberResponse = {
-            ...result,
-            boardUrl: boardUrl(sessionId),
-          };
-
-          broadcastEvent(
-            "member_updated",
-            { member: result.member, head: result.head },
-            sessionId,
-          );
-          if (result.briefPost) {
-            broadcastEvent(
-              "post_created",
-              { post: result.briefPost, head: result.head, wakeTargets: [] },
-              sessionId,
-            );
-          }
-          const updatedSession = store.getSession(sessionId);
-          if (Object.keys(updatedSession.channels).length !== beforeChannels) {
-            broadcastEvent(
-              "channel_updated",
-              { channels: Object.values(updatedSession.channels) },
-              sessionId,
-            );
-          }
-          sendJson(res, 201, response);
-          return;
-        }
-        sendError(res, 405, `Method ${method} not allowed`);
-        return;
+      const sub = seg[3];
+      if (sub === "members" && seg.length === 4 && method === "POST") {
+        const body = await readBody(req, JoinMemberSchema);
+        const sessionId = store.resolveSessionId(rawId);
+        const prevCh = Object.keys(store.getSession(sessionId).channels).length;
+        const result = store.joinMember(sessionId, body);
+        broadcast("member_updated", { member: result.member, head: result.head }, sessionId);
+        if (result.briefPost) broadcast("post_created", { post: result.briefPost, head: result.head, wakeTargets: [] }, sessionId);
+        const updated = store.getSession(sessionId);
+        if (Object.keys(updated.channels).length !== prevCh) broadcast("channel_updated", { channels: Object.values(updated.channels) }, sessionId);
+        return sendJson(res, 201, { ...result, boardUrl: boardUrl(sessionId) });
       }
-
-      // /api/sessions/:id/members/:name
-      if (subResource === "members" && segments.length === 5) {
-        const memberName = decodeSegment(segments[4]);
-        if (method === "PATCH") {
-          const body = await readJsonBody<UpdateMemberInput>(req);
-          const sessionId = store.resolveSessionId(rawSessionId);
-          const member = store.updateMember(sessionId, memberName, body);
-          const response: UpdateMemberResponse = { member };
-          broadcastEvent("member_updated", { member }, sessionId);
-          sendJson(res, 200, response);
-          return;
-        }
-        sendError(res, 405, `Method ${method} not allowed`);
-        return;
+      if (sub === "members" && seg.length === 5 && method === "PATCH") {
+        const body = await readBody(req, UpdateMemberSchema);
+        const sessionId = store.resolveSessionId(rawId);
+        const member = store.updateMember(sessionId, decodeSeg(seg[4]), body);
+        broadcast("member_updated", { member }, sessionId);
+        return sendJson(res, 200, { member });
       }
-
-      // /api/sessions/:id/posts
-      if (subResource === "posts" && segments.length === 4) {
+      if (sub === "posts" && seg.length === 4) {
         if (method === "GET") {
-          const sessionId = store.resolveSessionId(rawSessionId);
-          const readOpts: ReadPostsOptions = {
-            since: parseOptionalInt(url.searchParams.get("since")),
-            limit: parseOptionalInt(url.searchParams.get("limit")),
-            channel: url.searchParams.get("channel") ?? undefined,
-            agent: url.searchParams.get("agent") ?? undefined,
-            seqs: parseSeqsParam(url.searchParams),
-          };
-          const result: ReadPostsResponse = store.readPosts(sessionId, readOpts);
-          sendJson(res, 200, result);
-          return;
+          // GET is read-only; never pass agent so lastReadSeq is not mutated on GET.
+          return sendJson(res, 200, store.readPosts(store.resolveSessionId(rawId), {
+            since: parseIntParam(url.searchParams.get("since")), limit: parseIntParam(url.searchParams.get("limit")),
+            channel: url.searchParams.get("channel") ?? undefined, seqs: parseSeqs(url.searchParams),
+          }));
         }
         if (method === "POST") {
-          const body = await readJsonBody<CreatePostInput>(req);
-          const sessionId = store.resolveSessionId(rawSessionId);
-          const beforeChannels = Object.keys(store.getSession(sessionId).channels).length;
-          const result: CreatePostResponse = store.createPost(sessionId, body);
-          broadcastEvent(
-            "post_created",
-            {
-              post: result.post,
-              head: result.head,
-              wakeTargets: result.wakeTargets,
-            },
-            sessionId,
-          );
-          const updatedSession = store.getSession(sessionId);
-          const sender = updatedSession.members[result.post.agent];
-          if (sender) {
-            broadcastEvent(
-              "member_updated",
-              { member: sender, head: result.head },
-              sessionId,
-            );
-          }
-          if (Object.keys(updatedSession.channels).length !== beforeChannels) {
-            broadcastEvent(
-              "channel_updated",
-              { channels: Object.values(updatedSession.channels) },
-              sessionId,
-            );
-          }
-          sendJson(res, 201, result);
-          return;
+          const body = await readBody(req, CreatePostSchema);
+          const sessionId = store.resolveSessionId(rawId);
+          const prevCh = Object.keys(store.getSession(sessionId).channels).length;
+          const result = store.createPost(sessionId, body);
+          broadcast("post_created", result, sessionId);
+          const updated = store.getSession(sessionId);
+          if (updated.members[result.post.agent]) broadcast("member_updated", { member: updated.members[result.post.agent], head: result.head }, sessionId);
+          if (Object.keys(updated.channels).length !== prevCh) broadcast("channel_updated", { channels: Object.values(updated.channels) }, sessionId);
+          return sendJson(res, 201, result);
         }
-        sendError(res, 405, `Method ${method} not allowed`);
-        return;
+        return sendJson(res, 405, { error: "Method not allowed" });
       }
-
-      // /api/sessions/:id/channels
-      if (subResource === "channels" && segments.length === 4) {
-        if (method === "GET") {
-          const sessionId = store.resolveSessionId(rawSessionId);
-          const result: ManageChannelResponse = store.manageChannel(sessionId, {
-            op: "list",
-          });
-          sendJson(res, 200, result);
-          return;
-        }
+      if (sub === "channels" && seg.length === 4) {
+        if (method === "GET") return sendJson(res, 200, store.manageChannel(store.resolveSessionId(rawId), { op: "list" }));
         if (method === "POST") {
-          const body = await readJsonBody<ManageChannelInput>(req);
-          const sessionId = store.resolveSessionId(rawSessionId);
-          const result: ManageChannelResponse = store.manageChannel(sessionId, body);
+          const body = await readBody(req, ManageChannelSchema);
+          const sessionId = store.resolveSessionId(rawId);
+          const result = store.manageChannel(sessionId, body);
           if (body.op !== "list") {
-            broadcastEvent(
-              "channel_updated",
-              {
-                channels: result.channels,
-                ...(result.channel ? { channel: result.channel } : {}),
-              },
-              sessionId,
-            );
+            broadcast("channel_updated", result, sessionId);
             if (body.member) {
-              const updatedSession = store.getSession(sessionId);
-              const matched = Object.values(updatedSession.members).find(
-                (m) =>
-                  m.name.toLowerCase() ===
-                  body.member?.trim().replace(/^@+/, "").toLowerCase(),
-              );
-              if (matched) {
-                broadcastEvent("member_updated", { member: matched }, sessionId);
-              }
+              const target = body.member.trim().replace(/^@+/, "").toLowerCase();
+              const matched = Object.values(store.getSession(sessionId).members).find((m) => m.name.toLowerCase() === target);
+              if (matched) broadcast("member_updated", { member: matched }, sessionId);
             }
           }
-          sendJson(res, 200, result);
-          return;
+          return sendJson(res, 200, result);
         }
-        sendError(res, 405, `Method ${method} not allowed`);
-        return;
+        return sendJson(res, 405, { error: "Method not allowed" });
+      }
+      if ((sub === "members" && (seg.length === 4 || seg.length === 5)) || sub === "posts" || sub === "channels") {
+        return sendJson(res, 405, { error: "Method not allowed" });
       }
     }
 
-    sendError(res, 404, `Not found: ${method} ${pathname}`);
+    sendJson(res, 404, { error: "Not found" });
   };
 
   const server = http.createServer((req, res) => {
     void handleRequest(req, res).catch((err) => {
-      if (res.headersSent) {
-        try {
-          res.end();
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      if (err instanceof PackStoreError) {
-        sendError(res, err.statusCode, err.message);
-        return;
-      }
-      sendError(
-        res,
-        500,
-        err instanceof Error ? err.message : "Internal server error",
-      );
+      if (res.headersSent) { try { res.end(); } catch { /* ignore */ } return; }
+      if (err instanceof PackStoreError) return sendJson(res, err.statusCode, { error: err.message });
+      if (err instanceof z.ZodError) return sendJson(res, 400, { error: err.issues[0]?.message ?? "Invalid request body" });
+      sendJson(res, 500, { error: "Internal server error" });
     });
   });
 
   await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => {
-      server.off("listening", onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.off("error", onError);
-      resolve();
-    };
-    server.once("error", onError);
-    server.once("listening", onListening);
+    server.once("error", reject);
+    server.once("listening", () => { server.off("error", reject); resolve(); });
     server.listen(requestedPort, host);
   });
 
   const addr = server.address();
-  if (addr && typeof addr === "object") {
-    actualPort = addr.port;
-  }
+  if (addr && typeof addr === "object") actualPort = addr.port;
   baseUrl = `http://${host}:${actualPort}`;
 
-  const startedAt = new Date().toISOString();
-  if (writeHubFile) {
-    const info: HubInfo = {
-      pid: process.pid,
-      port: actualPort,
-      url: baseUrl,
-      startedAt,
-    };
-    writeHubFileAtomic(hubFilePath, info);
+  if (writeFile) {
+    fs.mkdirSync(path.dirname(hubFilePath), { recursive: true });
+    const payload = JSON.stringify({ pid: process.pid, port: actualPort, url: baseUrl, startedAt: new Date().toISOString() } satisfies HubInfo, null, 2) + "\n";
+    const tmp = `${hubFilePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try { fs.writeFileSync(tmp, payload, "utf8"); fs.renameSync(tmp, hubFilePath); }
+    catch { fs.writeFileSync(hubFilePath, payload, "utf8"); }
+    finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } } }
   }
 
   const close = async (): Promise<void> => {
-    if (closed) {
-      return;
-    }
+    if (closed) return;
     closed = true;
-    clearInterval(keepAliveTimer);
-
-    for (const client of Array.from(sseClients)) {
-      try {
-        client.res.end();
-      } catch {
-        // ignore
-      }
-    }
+    clearInterval(keepAlive);
+    for (const c of [...sseClients]) { try { c.res.end(); } catch { /* ignore */ } }
     sseClients.clear();
-
-    if (writeHubFile) {
-      removeHubFileIfOwned(hubFilePath, process.pid, actualPort);
+    if (writeFile && fs.existsSync(hubFilePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(hubFilePath, "utf8")) as Partial<HubInfo>;
+        if (parsed.pid === process.pid && parsed.port === actualPort) fs.unlinkSync(hubFilePath);
+      } catch { /* ignore */ }
     }
-
     await new Promise<void>((resolve, reject) => {
-      server.close((err) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        resolve();
-      });
+      server.close((err) => (err ? reject(err) : resolve()));
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
     });
   };
 
-  return {
-    server,
-    store,
-    port: actualPort,
-    host,
-    url: baseUrl,
-    dataDir,
-    hubFilePath,
-    boardUrl,
-    close,
-  };
+  return { server, store, port: actualPort, host, url: baseUrl, dataDir, hubFilePath, boardUrl, close };
 }

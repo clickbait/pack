@@ -2,58 +2,55 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-
 import type {
-  Channel,
-  CreatePostInput,
-  CreatePostResult,
-  CreateSessionInput,
-  JoinMemberInput,
-  JoinMemberResult,
-  ListSessionsResponse,
-  ManageChannelInput,
-  ManageChannelResult,
-  Member,
-  PackIndex,
-  Post,
-  PostKind,
-  PostScreenshot,
-  ReadPostsOptions,
-  ReadPostsResult,
-  Session,
-  SessionPlan,
-  SessionSummary,
-  UpdateMemberInput,
-  UpdateSessionInput,
-  WakeTarget,
+  Channel, CreatePostInput, CreatePostResult, CreateSessionInput, JoinMemberInput, JoinMemberResult,
+  ListSessionsResponse, ManageChannelInput, ManageChannelResult, Member, MemberState, PackIndex,
+  PlanThread, Post, PostKind, PostScreenshot, ReadPostsOptions, ReadPostsResult, Session,
+  SessionPlan, SessionStatus, SessionSummary, UpdateMemberInput, UpdateSessionInput, WakeTarget,
 } from "./types.js";
 
 export const DEFAULT_CHANNEL = "main";
+export const DEFAULT_LEAD = "alpha";
+
+const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const THREAD_LINK_RE = /^t3-thread:\/\/v2\/[A-Za-z0-9:._/-]+$/;
+const MD_THREAD_LINK_RE = /^\[[^\]]*\]\((t3-thread:\/\/v2\/[A-Za-z0-9:._/-]+)\)$/;
+const MEMBER_STATES = new Set<MemberState>(["working", "waiting", "done", "dismissed"]);
+const SESSION_STATUSES = new Set<SessionStatus>(["active", "closed"]);
+const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user"]);
+const MEMBER_STRING_KEYS = ["role", "provider", "model", "threadId", "workspace", "brief"] as const;
 
 export class PackStoreError extends Error {
-  readonly statusCode: number;
-
-  constructor(message: string, statusCode = 400) {
+  constructor(message: string, readonly statusCode = 400) {
     super(message);
     this.name = "PackStoreError";
-    this.statusCode = statusCode;
   }
 }
 
-export function normalizeChannelName(raw: string): string {
-  const cleaned = raw.trim().replace(/^#+/, "").toLowerCase();
-  if (!cleaned || /\s/.test(cleaned) || /[\\/]/.test(cleaned)) {
-    throw new PackStoreError(`Invalid channel name: "${raw}"`, 400);
-  }
-  return cleaned;
+function cleanId(raw: string, prefix: RegExp, label: string, lower = false): string {
+  const out = lower ? raw.trim().replace(prefix, "").toLowerCase() : raw.trim().replace(prefix, "");
+  if (!out || /[\s\\/\0]/.test(out)) throw new PackStoreError(`Invalid ${label}: "${raw}"`, 400);
+  return out;
 }
 
-export function normalizeMemberName(raw: string): string {
-  const cleaned = raw.trim().replace(/^@+/, "");
-  if (!cleaned || /\s/.test(cleaned) || /[\\/]/.test(cleaned)) {
-    throw new PackStoreError(`Invalid member name: "${raw}"`, 400);
+export const normalizeChannelName = (raw: string): string => cleanId(raw, /^#+/, "channel name", true);
+export const normalizeMemberName = (raw: string): string => cleanId(raw, /^@+/, "member name");
+
+export function sanitizeSessionId(raw: string): string {
+  const id = raw.trim();
+  if (!id || id === "active" || id.includes("..") || id.includes("\0") || !SESSION_ID_RE.test(id)) {
+    throw new PackStoreError(`Invalid session id: "${raw}"`, 400);
   }
-  return cleaned;
+  return id;
+}
+
+export function sanitizeThreadLink(raw: string): string {
+  const trimmed = raw.trim();
+  const url = trimmed.match(MD_THREAD_LINK_RE)?.[1] ?? trimmed;
+  if (!THREAD_LINK_RE.test(url) || url.includes("..") || url.includes("\0")) {
+    throw new PackStoreError("Invalid threadLink: expected t3-thread://v2/...", 400);
+  }
+  return url;
 }
 
 export interface ParsedPostMetadata {
@@ -64,226 +61,117 @@ export interface ParsedPostMetadata {
   screenshot?: PostScreenshot;
 }
 
-export function parsePostText(
-  text: string,
-  agent: string,
-  knownMembers: Iterable<string> = [],
-): ParsedPostMetadata {
-  const canonicalByLower = new Map<string, string>();
-  for (const name of knownMembers) {
-    canonicalByLower.set(name.toLowerCase(), name);
-  }
-
-  const channelMentionsSet = new Set<string>();
-  const channelRegex = /(?<![a-zA-Z0-9_.\-])@#([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
-  for (const match of text.matchAll(channelRegex)) {
-    channelMentionsSet.add(match[1].toLowerCase());
-  }
-
-  const broadcastRegex = /(?<![a-zA-Z0-9_.\-])@all(?![a-zA-Z0-9_-])/i;
-  const broadcast = broadcastRegex.test(text);
-
-  const mentionsSet = new Set<string>();
-  const mentionRegex = /(?<![a-zA-Z0-9_.\-])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
-  for (const match of text.matchAll(mentionRegex)) {
-    const rawName = match[1];
-    if (rawName.toLowerCase() === "all") {
-      continue;
-    }
-    const canonical = canonicalByLower.get(rawName.toLowerCase()) ?? rawName;
-    mentionsSet.add(canonical);
-  }
-
-  let inferredKind: PostKind = "message";
-  if (/\[done\]/i.test(text)) {
-    inferredKind = "done";
-  } else if (/\[blocked\]|\[blocker\]/i.test(text)) {
-    inferredKind = "blocker";
-  } else if (/\[stall\]/i.test(text)) {
-    inferredKind = "stall";
-  } else if (agent.trim().toLowerCase() === "user") {
-    inferredKind = "user";
-  }
-
-  let screenshot: PostScreenshot | undefined;
-  const screenshotMatch = text.match(
-    /^\s*Screenshot:\s*([^|\r\n]+?)(?:\s*\|\s*([^\r\n]*))?\s*$/im,
-  );
-  if (screenshotMatch) {
-    const imgPath = screenshotMatch[1].trim();
-    const caption = (screenshotMatch[2] ?? "").trim();
-    if (imgPath) {
-      screenshot = { path: imgPath, caption };
-    }
-  }
-
-  return {
-    mentions: Array.from(mentionsSet),
-    channelMentions: Array.from(channelMentionsSet),
-    broadcast,
-    inferredKind,
-    screenshot,
-  };
+export function parsePostText(text: string, agent: string, knownMembers: Iterable<string> = []): ParsedPostMetadata {
+  const byLower = new Map(Array.from(knownMembers, (n) => [n.toLowerCase(), n]));
+  const channelMentions = [...new Set(Array.from(text.matchAll(/(?<![a-zA-Z0-9_.-])@#([a-zA-Z0-9][a-zA-Z0-9_-]*)/g), (m) => m[1].toLowerCase()))];
+  const broadcast = /(?<![a-zA-Z0-9_.-])@all(?![a-zA-Z0-9_-])/i.test(text);
+  const mentions = [...new Set(
+    Array.from(text.matchAll(/(?<![a-zA-Z0-9_.-])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g), (m) => m[1])
+      .filter((n) => n.toLowerCase() !== "all")
+      .map((n) => byLower.get(n.toLowerCase()) ?? n),
+  )];
+  const inferredKind: PostKind = /\[done\]/i.test(text) ? "done"
+    : /\[blocked\]|\[blocker\]/i.test(text) ? "blocker"
+    : /\[stall\]/i.test(text) ? "stall"
+    : agent.trim().toLowerCase() === "user" ? "user" : "message";
+  const shot = text.match(/^\s*Screenshot:\s*([^|\r\n]+?)(?:\s*\|\s*([^\r\n]*))?\s*$/im);
+  const screenshot = shot?.[1].trim() ? { path: shot[1].trim(), caption: (shot[2] ?? "").trim() } : undefined;
+  return { mentions, channelMentions, broadcast, inferredKind, screenshot };
 }
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function sanitizeSessionId(raw: string): string {
-  const cleaned = raw.trim();
-  if (
-    !cleaned ||
-    cleaned === "active" ||
-    cleaned.includes("..") ||
-    /[\\/\s]/.test(cleaned) ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(cleaned)
-  ) {
-    throw new PackStoreError(`Invalid session id: "${raw}"`, 400);
-  }
-  return cleaned;
-}
-
-function generateSessionId(title?: string): string {
-  const slug = (title ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 28);
-  const stamp = new Date()
-    .toISOString()
-    .replace(/[-:T.Z]/g, "")
-    .slice(0, 14);
-  const rand = crypto.randomBytes(3).toString("hex");
-  return slug ? `${slug}-${rand}` : `session-${stamp}-${rand}`;
-}
+const nowIso = (): string => new Date().toISOString();
+const readJson = <T>(p: string): T | null => (fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, "utf8")) as T) : null);
+const addUnique = (list: string[], value: string): void => { if (!list.includes(value)) list.push(value); };
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const payload = JSON.stringify(data, null, 2) + "\n";
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, payload, "utf8");
-
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        fs.renameSync(tmpPath, filePath);
-        return;
-      } catch (err) {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+    for (let i = 0; i < 5; i++) {
+      try { fs.renameSync(tmp, filePath); return; } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
-          lastErr = err;
-          // Brief synchronous backoff for transient Windows file locks
-          const end = Date.now() + 10 * (attempt + 1);
-          while (Date.now() < end) {
-            // spin briefly
-          }
-          continue;
-        }
-        throw err;
+        if ((code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") || i === 4) throw err;
+        // Brief sync retry for transient Windows file locks.
+        const until = Date.now() + 10 * (i + 1);
+        while (Date.now() < until) { /* wait */ }
       }
     }
-    throw lastErr;
   } finally {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup failure
-      }
-    }
+    if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
   }
-}
-
-function readJsonFile<T>(filePath: string): T | null {
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
-  const raw = fs.readFileSync(filePath, "utf8");
-  return JSON.parse(raw) as T;
-}
-
-function buildSessionSummary(session: Session): SessionSummary {
-  const members = Object.values(session.members);
-  const activeMemberCount = members.filter((m) => m.state !== "dismissed").length;
-  return {
-    id: session.id,
-    title: session.title,
-    status: session.status,
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-    ...(session.closedAt ? { closedAt: session.closedAt } : {}),
-    head: session.head,
-    memberCount: members.length,
-    activeMemberCount,
-    postCount: session.posts.length,
-    ...(session.plan?.goalTitle ? { goalTitle: session.plan.goalTitle } : {}),
-    ...(session.plan?.goalLine ? { goalLine: session.plan.goalLine } : {}),
-  };
 }
 
 function mergePlan(
   existing: SessionPlan | undefined,
-  patch: {
-    plan?: SessionPlan;
-    goalTitle?: string;
-    goalLine?: string;
-    tasks?: Record<string, string[]> | string[];
-    threads?: SessionPlan["threads"];
-  },
-  timestamp: string,
+  patch: Pick<UpdateSessionInput, "plan" | "goalTitle" | "goalLine" | "tasks" | "threads">,
+  ts: string,
 ): SessionPlan | undefined {
-  const hasUpdates =
-    patch.plan !== undefined ||
-    patch.goalTitle !== undefined ||
-    patch.goalLine !== undefined ||
-    patch.tasks !== undefined ||
-    patch.threads !== undefined;
-
-  if (!hasUpdates) {
-    return existing;
+  const goalTitle = patch.goalTitle ?? patch.plan?.goalTitle;
+  const goalLine = patch.goalLine ?? patch.plan?.goalLine;
+  const tasks = patch.tasks ?? patch.plan?.tasks;
+  const threads = patch.threads ?? patch.plan?.threads;
+  if (goalTitle === undefined && goalLine === undefined && tasks === undefined && threads === undefined) return existing;
+  const merged: SessionPlan = { ...(existing ?? {}), updatedAt: ts };
+  if (goalTitle !== undefined) merged.goalTitle = goalTitle;
+  if (goalLine !== undefined) merged.goalLine = goalLine;
+  if (tasks !== undefined) {
+    merged.tasks = Array.isArray(tasks)
+      ? [...tasks]
+      : Object.fromEntries(Object.entries(tasks).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, [...v]]));
   }
-
-  const merged: SessionPlan = {
-    ...(existing ?? {}),
-    ...(patch.plan ?? {}),
-  };
-
-  if (patch.goalTitle !== undefined) {
-    merged.goalTitle = patch.goalTitle;
+  if (threads !== undefined) {
+    merged.threads = threads.map((t): PlanThread => ({
+      goal: String(t.goal),
+      ...(t.id !== undefined ? { id: t.id } : {}), ...(t.name !== undefined ? { name: t.name } : {}),
+      ...(t.title !== undefined ? { title: t.title } : {}), ...(t.status !== undefined ? { status: t.status } : {}),
+      ...(t.members !== undefined ? { members: [...t.members] } : {}), ...(t.tasks !== undefined ? { tasks: [...t.tasks] } : {}),
+    }));
   }
-  if (patch.goalLine !== undefined) {
-    merged.goalLine = patch.goalLine;
-  }
-  if (patch.tasks !== undefined) {
-    merged.tasks = patch.tasks;
-  }
-  if (patch.threads !== undefined) {
-    merged.threads = patch.threads;
-  }
-  merged.updatedAt = timestamp;
   return merged;
 }
 
-function createDefaultMainChannel(createdAt: string): Channel {
+function buildSummary(s: Session): SessionSummary {
+  const members = Object.values(s.members);
   return {
-    name: DEFAULT_CHANNEL,
-    topic: "Main session board",
-    createdBy: "system",
-    createdAt,
-    archived: false,
-    subscribers: [],
+    id: s.id, title: s.title, status: s.status, createdAt: s.createdAt, updatedAt: s.updatedAt, head: s.head,
+    memberCount: members.length, activeMemberCount: members.filter((m) => m.state !== "dismissed").length,
+    postCount: s.posts.length, ...(s.closedAt ? { closedAt: s.closedAt } : {}),
+    ...(s.plan?.goalTitle ? { goalTitle: s.plan.goalTitle } : {}), ...(s.plan?.goalLine ? { goalLine: s.plan.goalLine } : {}),
   };
 }
 
-function addUnique(list: string[], value: string): string[] {
-  if (!list.includes(value)) {
-    list.push(value);
+const ensureChannel = (s: Session, name: string, createdBy: string, ts: string, topic = ""): Channel =>
+  (s.channels[name] ??= { name, topic, createdBy, createdAt: ts, archived: false, subscribers: [] });
+
+function applyMemberPatch(member: Member, patch: UpdateMemberInput): void {
+  if (patch.state !== undefined) {
+    if (!MEMBER_STATES.has(patch.state)) throw new PackStoreError(`Invalid member state: "${String(patch.state)}"`, 400);
+    member.state = patch.state;
   }
-  return list;
+  if (patch.threadLink !== undefined) member.threadLink = sanitizeThreadLink(patch.threadLink);
+  for (const key of MEMBER_STRING_KEYS) if (patch[key] !== undefined) member[key] = patch[key];
+  if (patch.lastReadSeq !== undefined) member.lastReadSeq = Math.max(0, patch.lastReadSeq);
+}
+
+function computeWakeTargets(session: Session, sender: string, parsed: ParsedPostMetadata): WakeTarget[] {
+  const mentionLowers = new Set(parsed.mentions.map((m) => m.toLowerCase()));
+  const chMentions = new Set(parsed.channelMentions);
+  const targets: WakeTarget[] = [];
+  for (const m of Object.values(session.members)) {
+    if (m.state === "dismissed" || m.name.toLowerCase() === sender.toLowerCase()) continue;
+    const matchedCh = [...chMentions].find((ch) => m.channels.includes(ch) || Boolean(session.channels[ch]?.subscribers.includes(m.name)));
+    const reason = mentionLowers.has(m.name.toLowerCase()) ? `mentioned directly (@${m.name})`
+      : matchedCh ? `channel mention (@#${matchedCh})` : parsed.broadcast ? "broadcast (@all)" : undefined;
+    if (reason) {
+      targets.push({
+        name: m.name, reason, ...(m.threadId ? { threadId: m.threadId } : {}),
+        ...(m.threadLink ? { threadLink: m.threadLink } : {}), ...(m.provider ? { provider: m.provider } : {}),
+        ...(m.model ? { model: m.model } : {}),
+      });
+    }
+  }
+  return targets;
 }
 
 export class PackStore {
@@ -292,51 +180,32 @@ export class PackStore {
   readonly indexPath: string;
 
   constructor(dataDir?: string) {
-    this.dataDir = path.resolve(
-      dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"),
-    );
+    this.dataDir = path.resolve(dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"));
     this.sessionsDir = path.join(this.dataDir, "sessions");
     this.indexPath = path.join(this.dataDir, "index.json");
     fs.mkdirSync(this.sessionsDir, { recursive: true });
   }
 
   private sessionPath(id: string): string {
-    return path.join(this.sessionsDir, `${id}.json`);
+    const safeId = sanitizeSessionId(id);
+    const base = path.resolve(this.sessionsDir);
+    const target = path.resolve(base, `${safeId}.json`);
+    if (!target.startsWith(base + path.sep)) throw new PackStoreError("Invalid session path", 400);
+    return target;
   }
 
   private loadIndex(): PackIndex {
-    const existing = readJsonFile<PackIndex>(this.indexPath);
-    if (existing && Array.isArray(existing.sessions)) {
-      return existing;
-    }
-    return this.rebuildIndex();
-  }
-
-  private rebuildIndex(): PackIndex {
+    const existing = readJson<PackIndex>(this.indexPath);
+    if (existing && Array.isArray(existing.sessions)) return existing;
     fs.mkdirSync(this.sessionsDir, { recursive: true });
-    const files = fs
-      .readdirSync(this.sessionsDir)
-      .filter((f) => f.endsWith(".json"));
-    const summaries: SessionSummary[] = [];
-
-    for (const file of files) {
-      const session = readJsonFile<Session>(path.join(this.sessionsDir, file));
-      if (session && session.id) {
-        summaries.push(buildSessionSummary(session));
-      }
-    }
-
-    summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    const active =
-      summaries.find((s) => s.status === "active")?.id ??
-      summaries[0]?.id ??
-      null;
-
-    const index: PackIndex = {
-      activeSessionId: active,
-      sessions: summaries,
-      updatedAt: nowIso(),
-    };
+    const sessions = fs.readdirSync(this.sessionsDir)
+      .filter((f) => f.endsWith(".json") && SESSION_ID_RE.test(f.slice(0, -5)))
+      .map((f) => readJson<Session>(this.sessionPath(f.slice(0, -5))))
+      .filter((s): s is Session => Boolean(s?.id))
+      .map(buildSummary)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const activeSessionId = sessions.find((s) => s.status === "active")?.id ?? sessions[0]?.id ?? null;
+    const index: PackIndex = { activeSessionId, sessions, updatedAt: nowIso() };
     writeJsonAtomic(this.indexPath, index);
     return index;
   }
@@ -344,631 +213,247 @@ export class PackStore {
   private saveSession(session: Session, setActive?: boolean): void {
     writeJsonAtomic(this.sessionPath(session.id), session);
     const index = this.loadIndex();
-    const summary = buildSessionSummary(session);
-    const existingIdx = index.sessions.findIndex((s) => s.id === session.id);
-    if (existingIdx >= 0) {
-      index.sessions[existingIdx] = summary;
-    } else {
-      index.sessions.push(summary);
-    }
+    const summary = buildSummary(session);
+    const idx = index.sessions.findIndex((s) => s.id === session.id);
+    if (idx >= 0) index.sessions[idx] = summary; else index.sessions.push(summary);
     index.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-
-    if (setActive === true || index.activeSessionId === null) {
-      index.activeSessionId = session.id;
-    }
+    if (setActive === true || index.activeSessionId === null) index.activeSessionId = session.id;
     index.updatedAt = nowIso();
     writeJsonAtomic(this.indexPath, index);
   }
 
-  private loadSessionRaw(id: string): Session | null {
-    return readJsonFile<Session>(this.sessionPath(id));
+  private findMemberKey(s: Session, name: string): string | undefined {
+    return s.members[name] ? name : Object.keys(s.members).find((k) => k.toLowerCase() === name.toLowerCase());
   }
 
-  private findMemberKey(session: Session, name: string): string | undefined {
-    if (session.members[name]) {
-      return name;
+  private appendPost(
+    session: Session, agent: string, channel: string, text: string, ts: string,
+    opts?: { kind?: PostKind; extraMentions?: string[]; screenshot?: PostScreenshot },
+  ): { post: Post; parsed: ParsedPostMetadata } {
+    const parsed = parsePostText(text, agent, Object.keys(session.members));
+    const screenshot = opts?.screenshot?.path.trim()
+      ? { path: opts.screenshot.path.trim(), caption: (opts.screenshot.caption ?? "").trim() } : parsed.screenshot;
+    const seq = ++session.head;
+    const post: Post = {
+      seq, agent, channel, text, time: ts, kind: opts?.kind ?? parsed.inferredKind,
+      mentions: opts?.extraMentions ? [...new Set([...opts.extraMentions, ...parsed.mentions])] : parsed.mentions,
+      channelMentions: parsed.channelMentions, broadcast: parsed.broadcast, ...(screenshot ? { screenshot } : {}),
+    };
+    session.posts.push(post);
+    const senderKey = this.findMemberKey(session, agent);
+    if (senderKey) {
+      const s = session.members[senderKey];
+      s.lastPostSeq = seq; s.lastPostTime = ts; s.lastReadSeq = Math.max(s.lastReadSeq, seq); s.updatedAt = ts;
     }
-    const lower = name.toLowerCase();
-    return Object.keys(session.members).find((k) => k.toLowerCase() === lower);
-  }
-
-  private ensureMainChannel(session: Session, timestamp: string): Channel {
-    if (!session.channels[DEFAULT_CHANNEL]) {
-      session.channels[DEFAULT_CHANNEL] = createDefaultMainChannel(timestamp);
-    }
-    return session.channels[DEFAULT_CHANNEL];
+    return { post, parsed };
   }
 
   listSessions(): ListSessionsResponse {
-    const index = this.loadIndex();
-    return {
-      sessions: index.sessions,
-      activeSessionId: index.activeSessionId,
-    };
+    const { sessions, activeSessionId } = this.loadIndex();
+    return { sessions, activeSessionId };
   }
 
   resolveSessionId(id?: string): string {
-    if (id && id.trim() !== "" && id.trim() !== "active") {
+    if (id?.trim() && id.trim() !== "active") {
       const safeId = sanitizeSessionId(id);
-      if (!fs.existsSync(this.sessionPath(safeId))) {
-        throw new PackStoreError(`Session not found: ${safeId}`, 404);
-      }
+      if (!fs.existsSync(this.sessionPath(safeId))) throw new PackStoreError(`Session not found: ${safeId}`, 404);
       return safeId;
     }
-
     const index = this.loadIndex();
-    if (index.activeSessionId && fs.existsSync(this.sessionPath(index.activeSessionId))) {
-      return index.activeSessionId;
-    }
-
-    const fallback =
-      index.sessions.find(
-        (s) => s.status === "active" && fs.existsSync(this.sessionPath(s.id)),
-      ) ?? index.sessions.find((s) => fs.existsSync(this.sessionPath(s.id)));
-
-    if (!fallback) {
-      throw new PackStoreError("No active session found. Create a session first.", 404);
-    }
-
+    const ok = (sid: string | null | undefined): sid is string => Boolean(sid && SESSION_ID_RE.test(sid) && fs.existsSync(this.sessionPath(sid)));
+    if (ok(index.activeSessionId)) return index.activeSessionId;
+    const fallback = index.sessions.find((s) => s.status === "active" && ok(s.id)) ?? index.sessions.find((s) => ok(s.id));
+    if (!fallback) throw new PackStoreError("No active session found. Create a session first.", 404);
     return fallback.id;
   }
 
   getSession(id?: string): Session {
     const resolvedId = this.resolveSessionId(id);
-    const session = this.loadSessionRaw(resolvedId);
-    if (!session) {
-      throw new PackStoreError(`Session not found: ${resolvedId}`, 404);
-    }
+    const session = readJson<Session>(this.sessionPath(resolvedId));
+    if (!session) throw new PackStoreError(`Session not found: ${resolvedId}`, 404);
     return session;
   }
 
   createSession(input: CreateSessionInput = {}): Session {
-    const timestamp = nowIso();
-    let id = input.id ? sanitizeSessionId(input.id) : generateSessionId(input.title);
+    const ts = nowIso();
+    const slug = (input.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28);
+    const rand = crypto.randomBytes(3).toString("hex");
+    let id = input.id ? sanitizeSessionId(input.id) : (slug ? `${slug}-${rand}` : `session-${ts.replace(/[-:T.Z]/g, "").slice(0, 14)}-${rand}`);
     if (fs.existsSync(this.sessionPath(id))) {
-      if (input.id) {
-        throw new PackStoreError(`Session already exists: ${id}`, 409);
-      }
+      if (input.id) throw new PackStoreError(`Session already exists: ${id}`, 409);
       id = `${id}-${crypto.randomBytes(2).toString("hex")}`;
     }
-
-    const plan = mergePlan(undefined, input, timestamp);
-    const title = input.title?.trim() || plan?.goalTitle?.trim() || "Pack Session";
-
+    const plan = mergePlan(undefined, input, ts);
     const session: Session = {
-      id,
-      title,
-      status: "active",
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      head: 0,
-      ...(plan ? { plan } : {}),
-      channels: {
-        [DEFAULT_CHANNEL]: createDefaultMainChannel(timestamp),
-      },
-      members: {},
-      posts: [],
+      id, title: input.title?.trim() || plan?.goalTitle?.trim() || "Pack Session",
+      status: "active", createdAt: ts, updatedAt: ts, head: 0, ...(plan ? { plan } : {}),
+      channels: { [DEFAULT_CHANNEL]: { name: DEFAULT_CHANNEL, topic: "Main session board", createdBy: "system", createdAt: ts, archived: false, subscribers: [] } },
+      members: {}, posts: [],
     };
-
     this.saveSession(session, input.setActive !== false);
     return session;
   }
 
   updateSession(id: string | undefined, patch: UpdateSessionInput): Session {
     const session = this.getSession(id);
-    const timestamp = nowIso();
-
+    const ts = nowIso();
     if (patch.title !== undefined) {
-      const trimmed = patch.title.trim();
-      if (!trimmed) {
-        throw new PackStoreError("Session title cannot be empty", 400);
-      }
-      session.title = trimmed;
+      if (!patch.title.trim()) throw new PackStoreError("Session title cannot be empty", 400);
+      session.title = patch.title.trim();
     }
-
     if (patch.status !== undefined) {
+      if (!SESSION_STATUSES.has(patch.status)) throw new PackStoreError(`Invalid session status: "${String(patch.status)}"`, 400);
       session.status = patch.status;
-      if (patch.status === "closed") {
-        session.closedAt = session.closedAt ?? timestamp;
-      } else {
-        delete session.closedAt;
-      }
+      if (patch.status === "closed") session.closedAt = session.closedAt ?? ts; else delete session.closedAt;
     }
-
-    const updatedPlan = mergePlan(session.plan, patch, timestamp);
-    if (updatedPlan) {
-      session.plan = updatedPlan;
-    }
-
-    session.updatedAt = timestamp;
+    const plan = mergePlan(session.plan, patch, ts);
+    if (plan) session.plan = plan;
+    session.updatedAt = ts;
     this.saveSession(session, patch.setActive);
     return session;
   }
 
   joinMember(sessionId: string | undefined, input: JoinMemberInput): JoinMemberResult {
     const session = this.getSession(sessionId);
-    const timestamp = nowIso();
+    const ts = nowIso();
     const name = normalizeMemberName(input.name);
-
-    this.ensureMainChannel(session, timestamp);
-
+    ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
     const existingKey = this.findMemberKey(session, name);
     const existing = existingKey ? session.members[existingKey] : undefined;
-    const canonicalName = existing ? existing.name : name;
-
-    const requestedChannels = [
-      DEFAULT_CHANNEL,
-      ...(existing?.channels ?? []),
-      ...(input.channels ?? []).map(normalizeChannelName),
-    ];
-    const uniqueChannels = Array.from(new Set(requestedChannels));
-
-    for (const chName of uniqueChannels) {
-      if (!session.channels[chName]) {
-        session.channels[chName] = {
-          name: chName,
-          topic: "",
-          createdBy: input.postedBy ? normalizeMemberName(input.postedBy) : canonicalName,
-          createdAt: timestamp,
-          archived: false,
-          subscribers: [],
-        };
-      }
-      addUnique(session.channels[chName].subscribers, canonicalName);
-    }
-
-    const member: Member = {
-      name: canonicalName,
-      role: input.role ?? existing?.role,
-      provider: input.provider ?? existing?.provider,
-      model: input.model ?? existing?.model,
-      threadId: input.threadId ?? existing?.threadId,
-      threadLink: input.threadLink ?? existing?.threadLink,
-      workspace: input.workspace ?? existing?.workspace,
-      brief: input.brief ?? existing?.brief,
-      state: input.state ?? existing?.state ?? "working",
-      channels: uniqueChannels,
-      joinedAt: existing?.joinedAt ?? timestamp,
-      updatedAt: timestamp,
-      lastPostSeq: existing?.lastPostSeq ?? 0,
-      ...(existing?.lastPostTime ? { lastPostTime: existing.lastPostTime } : {}),
-      lastReadSeq: existing?.lastReadSeq ?? 0,
-    };
-
-    if (member.role === undefined) delete member.role;
-    if (member.provider === undefined) delete member.provider;
-    if (member.model === undefined) delete member.model;
-    if (member.threadId === undefined) delete member.threadId;
-    if (member.threadLink === undefined) delete member.threadLink;
-    if (member.workspace === undefined) delete member.workspace;
-    if (member.brief === undefined) delete member.brief;
-
+    const canonicalName = existing?.name ?? name;
+    const channels = [...new Set([DEFAULT_CHANNEL, ...(existing?.channels ?? []), ...(input.channels ?? []).map(normalizeChannelName)])];
+    const creator = input.postedBy ? normalizeMemberName(input.postedBy) : canonicalName;
+    for (const ch of channels) addUnique(ensureChannel(session, ch, creator, ts).subscribers, canonicalName);
+    const member: Member = existing
+      ? { ...existing, channels, updatedAt: ts }
+      : { name: canonicalName, state: "working", channels, joinedAt: ts, updatedAt: ts, lastPostSeq: 0, lastReadSeq: 0 };
+    applyMemberPatch(member, input);
     session.members[canonicalName] = member;
-    session.updatedAt = timestamp;
-
-    let briefPost: Post | undefined;
-    if (input.brief && input.brief.trim() !== "") {
-      const postedBy = input.postedBy ? normalizeMemberName(input.postedBy) : "coordinator";
-      const parsed = parsePostText(input.brief, postedBy, Object.keys(session.members));
-      const mentions = Array.from(new Set([canonicalName, ...parsed.mentions]));
-      const seq = session.head + 1;
-      session.head = seq;
-
-      briefPost = {
-        seq,
-        agent: postedBy,
-        channel: DEFAULT_CHANNEL,
-        text: input.brief,
-        time: timestamp,
-        kind: "brief",
-        mentions,
-        channelMentions: parsed.channelMentions,
-        broadcast: parsed.broadcast,
-        ...(parsed.screenshot ? { screenshot: parsed.screenshot } : {}),
-      };
-      session.posts.push(briefPost);
-
-      const senderKey = this.findMemberKey(session, postedBy);
-      if (senderKey) {
-        const sender = session.members[senderKey];
-        sender.lastPostSeq = seq;
-        sender.lastPostTime = timestamp;
-        sender.lastReadSeq = Math.max(sender.lastReadSeq, seq);
-        sender.updatedAt = timestamp;
-      }
-    }
-
+    const briefPost = input.brief?.trim()
+      ? this.appendPost(session, input.postedBy ? normalizeMemberName(input.postedBy) : DEFAULT_LEAD, DEFAULT_CHANNEL, input.brief, ts, { kind: "brief", extraMentions: [canonicalName] }).post
+      : undefined;
+    session.updatedAt = ts;
     this.saveSession(session);
-    return {
-      member,
-      ...(briefPost ? { briefPost } : {}),
-      head: session.head,
-    };
+    return { member, ...(briefPost ? { briefPost } : {}), head: session.head };
   }
 
-  updateMember(
-    sessionId: string | undefined,
-    name: string,
-    patch: UpdateMemberInput,
-  ): Member {
+  updateMember(sessionId: string | undefined, name: string, patch: UpdateMemberInput): Member {
     const session = this.getSession(sessionId);
-    const normalizedName = normalizeMemberName(name);
-    const key = this.findMemberKey(session, normalizedName);
-    if (!key) {
-      throw new PackStoreError(`Member not found: ${normalizedName}`, 404);
-    }
-
+    const key = this.findMemberKey(session, normalizeMemberName(name));
+    if (!key) throw new PackStoreError(`Member not found: ${normalizeMemberName(name)}`, 404);
     const member = session.members[key];
-    const timestamp = nowIso();
-
-    if (patch.role !== undefined) member.role = patch.role;
-    if (patch.provider !== undefined) member.provider = patch.provider;
-    if (patch.model !== undefined) member.model = patch.model;
-    if (patch.threadId !== undefined) member.threadId = patch.threadId;
-    if (patch.threadLink !== undefined) member.threadLink = patch.threadLink;
-    if (patch.workspace !== undefined) member.workspace = patch.workspace;
-    if (patch.brief !== undefined) member.brief = patch.brief;
-    if (patch.state !== undefined) member.state = patch.state;
-    if (patch.lastReadSeq !== undefined) {
-      member.lastReadSeq = Math.max(0, patch.lastReadSeq);
-    }
-
+    const ts = nowIso();
+    applyMemberPatch(member, patch);
     if (patch.channels !== undefined) {
-      const nextChannels = Array.from(
-        new Set([DEFAULT_CHANNEL, ...patch.channels.map(normalizeChannelName)]),
-      );
-      for (const ch of Object.values(session.channels)) {
-        ch.subscribers = ch.subscribers.filter((s) => s !== member.name);
-      }
-      for (const chName of nextChannels) {
-        if (!session.channels[chName]) {
-          session.channels[chName] = {
-            name: chName,
-            topic: "",
-            createdBy: member.name,
-            createdAt: timestamp,
-            archived: false,
-            subscribers: [],
-          };
-        }
-        addUnique(session.channels[chName].subscribers, member.name);
-      }
-      member.channels = nextChannels;
+      const next = [...new Set([DEFAULT_CHANNEL, ...patch.channels.map(normalizeChannelName)])];
+      for (const ch of Object.values(session.channels)) ch.subscribers = ch.subscribers.filter((s) => s !== member.name);
+      for (const ch of next) addUnique(ensureChannel(session, ch, member.name, ts).subscribers, member.name);
+      member.channels = next;
     }
-
-    member.updatedAt = timestamp;
-    session.updatedAt = timestamp;
+    member.updatedAt = ts;
+    session.updatedAt = ts;
     this.saveSession(session);
     return member;
   }
 
   createPost(sessionId: string | undefined, input: CreatePostInput): CreatePostResult {
     const session = this.getSession(sessionId);
-    const timestamp = nowIso();
-
-    if (!input.text || input.text.trim() === "") {
-      throw new PackStoreError("Post text cannot be empty", 400);
+    const ts = nowIso();
+    if (!input.text?.trim()) throw new PackStoreError("Post text cannot be empty", 400);
+    if (input.kind !== undefined && !POST_KINDS.has(input.kind)) throw new PackStoreError(`Invalid post kind: "${String(input.kind)}"`, 400);
+    const agent = normalizeMemberName(input.agent);
+    const senderKey = this.findMemberKey(session, agent);
+    const canonicalAgent = senderKey ? session.members[senderKey].name : agent;
+    ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
+    const chName = input.channel ? normalizeChannelName(input.channel) : DEFAULT_CHANNEL;
+    if (session.channels[chName]?.archived) throw new PackStoreError(`Channel #${chName} is archived`, 400);
+    if (!session.channels[chName]) {
+      const ch = ensureChannel(session, chName, canonicalAgent, ts);
+      if (senderKey) { addUnique(ch.subscribers, canonicalAgent); addUnique(session.members[senderKey].channels, chName); }
     }
-
-    const agentName = normalizeMemberName(input.agent);
-    const senderKey = this.findMemberKey(session, agentName);
-    const canonicalAgent = senderKey ? session.members[senderKey].name : agentName;
-
-    this.ensureMainChannel(session, timestamp);
-    const channelName = input.channel
-      ? normalizeChannelName(input.channel)
-      : DEFAULT_CHANNEL;
-
-    const existingChannel = session.channels[channelName];
-    if (existingChannel?.archived) {
-      throw new PackStoreError(`Channel #${channelName} is archived`, 400);
-    }
-    if (!existingChannel) {
-      session.channels[channelName] = {
-        name: channelName,
-        topic: "",
-        createdBy: canonicalAgent,
-        createdAt: timestamp,
-        archived: false,
-        subscribers: senderKey ? [canonicalAgent] : [],
-      };
-      if (senderKey) {
-        addUnique(session.members[senderKey].channels, channelName);
-      }
-    }
-
-    const parsed = parsePostText(input.text, canonicalAgent, Object.keys(session.members));
-    const kind: PostKind = input.kind ?? parsed.inferredKind;
-
-    let screenshot: PostScreenshot | undefined;
-    if (input.screenshot && input.screenshot.path.trim() !== "") {
-      screenshot = {
-        path: input.screenshot.path.trim(),
-        caption: (input.screenshot.caption ?? "").trim(),
-      };
-    } else if (parsed.screenshot) {
-      screenshot = parsed.screenshot;
-    }
-
-    const seq = session.head + 1;
-    session.head = seq;
-
-    const post: Post = {
-      seq,
-      agent: canonicalAgent,
-      channel: channelName,
-      text: input.text,
-      time: timestamp,
-      kind,
-      mentions: parsed.mentions,
-      channelMentions: parsed.channelMentions,
-      broadcast: parsed.broadcast,
-      ...(screenshot ? { screenshot } : {}),
-    };
-
-    session.posts.push(post);
-
-    if (senderKey) {
-      const sender = session.members[senderKey];
-      sender.lastPostSeq = seq;
-      sender.lastPostTime = timestamp;
-      sender.lastReadSeq = Math.max(sender.lastReadSeq, seq);
-      sender.updatedAt = timestamp;
-    }
-
-    const mentionLowerSet = new Set(parsed.mentions.map((m) => m.toLowerCase()));
-    const channelMentionSet = new Set(parsed.channelMentions);
-
-    const wakeTargets: WakeTarget[] = [];
-    for (const member of Object.values(session.members)) {
-      if (member.state === "dismissed") {
-        continue;
-      }
-      if (member.name.toLowerCase() === canonicalAgent.toLowerCase()) {
-        continue;
-      }
-
-      let reason: string | undefined;
-      if (mentionLowerSet.has(member.name.toLowerCase())) {
-        reason = `mentioned directly (@${member.name})`;
-      } else {
-        const matchedChannel = Array.from(channelMentionSet).find(
-          (chName) =>
-            member.channels.includes(chName) ||
-            Boolean(session.channels[chName]?.subscribers.includes(member.name)),
-        );
-        if (matchedChannel) {
-          reason = `channel mention (@#${matchedChannel})`;
-        } else if (parsed.broadcast) {
-          reason = "broadcast (@all)";
-        }
-      }
-
-      if (reason) {
-        wakeTargets.push({
-          name: member.name,
-          ...(member.threadId ? { threadId: member.threadId } : {}),
-          ...(member.threadLink ? { threadLink: member.threadLink } : {}),
-          ...(member.provider ? { provider: member.provider } : {}),
-          ...(member.model ? { model: member.model } : {}),
-          reason,
-        });
-      }
-    }
-
-    session.updatedAt = timestamp;
+    const { post, parsed } = this.appendPost(session, canonicalAgent, chName, input.text, ts, { kind: input.kind, screenshot: input.screenshot });
+    const wakeTargets = computeWakeTargets(session, canonicalAgent, parsed);
+    session.updatedAt = ts;
     this.saveSession(session);
-
-    return {
-      post,
-      head: session.head,
-      wakeTargets,
-    };
+    return { post, head: session.head, wakeTargets };
   }
 
-  readPosts(
-    sessionId: string | undefined,
-    opts: ReadPostsOptions = {},
-  ): ReadPostsResult {
+  readPosts(sessionId: string | undefined, opts: ReadPostsOptions = {}): ReadPostsResult {
     const session = this.getSession(sessionId);
-    let posts: Post[];
-
-    const hasSeqsFilter = Array.isArray(opts.seqs) && opts.seqs.length > 0;
-    const normalizedChannel =
-      opts.channel &&
-      opts.channel.trim() !== "" &&
-      opts.channel.trim().replace(/^#+/, "").toLowerCase() !== "all"
-        ? normalizeChannelName(opts.channel)
-        : undefined;
-
-    if (hasSeqsFilter) {
-      const seqSet = new Set(opts.seqs);
-      posts = session.posts.filter((p) => seqSet.has(p.seq));
-    } else {
-      posts = session.posts;
-      if (normalizedChannel) {
-        posts = posts.filter((p) => p.channel === normalizedChannel);
-      }
-      if (typeof opts.since === "number" && Number.isFinite(opts.since)) {
-        const since = opts.since;
-        posts = posts.filter((p) => p.seq > since);
-      }
-      if (typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
-        const limit = Math.floor(opts.limit);
-        if (typeof opts.since === "number" && Number.isFinite(opts.since)) {
-          posts = posts.slice(0, limit);
-        } else {
-          posts = posts.slice(-limit);
-        }
+    const hasSeqs = Array.isArray(opts.seqs) && opts.seqs.length > 0;
+    const chFilter = opts.channel?.trim() && opts.channel.trim().replace(/^#+/, "").toLowerCase() !== "all"
+      ? normalizeChannelName(opts.channel) : undefined;
+    let posts = hasSeqs
+      ? session.posts.filter((p) => new Set(opts.seqs).has(p.seq))
+      : session.posts.filter((p) => (!chFilter || p.channel === chFilter) && (typeof opts.since !== "number" || !Number.isFinite(opts.since) || p.seq > opts.since));
+    if (!hasSeqs && typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
+      const limit = Math.floor(opts.limit);
+      posts = typeof opts.since === "number" && Number.isFinite(opts.since) ? posts.slice(0, limit) : posts.slice(-limit);
+    }
+    if (opts.agent?.trim()) {
+      const key = this.findMemberKey(session, normalizeMemberName(opts.agent));
+      if (key) {
+        const m = session.members[key];
+        const next = posts.length > 0 ? Math.max(m.lastReadSeq, posts[posts.length - 1].seq)
+          : !hasSeqs && !chFilter ? Math.max(m.lastReadSeq, session.head) : m.lastReadSeq;
+        if (next !== m.lastReadSeq) { m.lastReadSeq = next; m.updatedAt = nowIso(); this.saveSession(session); }
       }
     }
-
-    if (opts.agent && opts.agent.trim() !== "") {
-      const agentKey = this.findMemberKey(session, normalizeMemberName(opts.agent));
-      if (agentKey) {
-        const member = session.members[agentKey];
-        let nextReadSeq = member.lastReadSeq;
-        if (posts.length > 0) {
-          nextReadSeq = Math.max(nextReadSeq, posts[posts.length - 1].seq);
-        } else if (!hasSeqsFilter && !normalizedChannel) {
-          nextReadSeq = Math.max(nextReadSeq, session.head);
-        }
-        if (nextReadSeq !== member.lastReadSeq) {
-          member.lastReadSeq = nextReadSeq;
-          member.updatedAt = nowIso();
-          this.saveSession(session);
-        }
-      }
-    }
-
-    return {
-      posts,
-      head: session.head,
-    };
+    return { posts, head: session.head };
   }
 
-  manageChannel(
-    sessionId: string | undefined,
-    input: ManageChannelInput,
-  ): ManageChannelResult {
+  manageChannel(sessionId: string | undefined, input: ManageChannelInput): ManageChannelResult {
     const session = this.getSession(sessionId);
-    const timestamp = nowIso();
-    this.ensureMainChannel(session, timestamp);
-
-    if (input.op === "list") {
-      return {
-        channels: Object.values(session.channels),
-      };
-    }
-
-    if (!input.channel || input.channel.trim() === "") {
-      throw new PackStoreError(`Channel name is required for "${input.op}"`, 400);
-    }
-
+    const ts = nowIso();
+    ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
+    if (input.op === "list") return { channels: Object.values(session.channels) };
+    if (!input.channel?.trim()) throw new PackStoreError(`Channel name is required for "${input.op}"`, 400);
     const chName = normalizeChannelName(input.channel);
+    let channel: Channel;
 
     if (input.op === "create") {
-      const existing = session.channels[chName];
-      if (existing) {
-        if (input.topic !== undefined) {
-          existing.topic = input.topic;
+      if (session.channels[chName]) {
+        channel = session.channels[chName];
+        if (input.topic !== undefined) channel.topic = input.topic;
+        channel.archived = false;
+      } else {
+        const creator = input.creator ? normalizeMemberName(input.creator) : DEFAULT_LEAD;
+        const cKey = this.findMemberKey(session, creator);
+        channel = ensureChannel(session, chName, cKey ? session.members[cKey].name : creator, ts, input.topic ?? "");
+        if (cKey) { addUnique(channel.subscribers, session.members[cKey].name); addUnique(session.members[cKey].channels, chName); }
+      }
+    } else {
+      channel = session.channels[chName];
+      if (!channel) throw new PackStoreError(`Channel not found: #${chName}`, 404);
+      if (input.op === "subscribe" || input.op === "unsubscribe") {
+        if (!input.member?.trim()) throw new PackStoreError(`Member name is required for ${input.op}`, 400);
+        const mName = normalizeMemberName(input.member);
+        const mKey = this.findMemberKey(session, mName);
+        const canonical = mKey ? session.members[mKey].name : mName;
+        if (input.op === "subscribe") {
+          addUnique(channel.subscribers, canonical);
+          if (mKey) addUnique(session.members[mKey].channels, chName);
+        } else {
+          channel.subscribers = channel.subscribers.filter((s) => s.toLowerCase() !== canonical.toLowerCase());
+          if (mKey) session.members[mKey].channels = session.members[mKey].channels.filter((c) => c !== chName);
         }
-        if (existing.archived) {
-          existing.archived = false;
-        }
-        session.updatedAt = timestamp;
-        this.saveSession(session);
-        return {
-          channels: Object.values(session.channels),
-          channel: existing,
-        };
+        if (mKey) session.members[mKey].updatedAt = ts;
+      } else if (input.op === "archive") {
+        if (chName === DEFAULT_CHANNEL) throw new PackStoreError("Cannot archive the #main channel", 400);
+        channel.archived = true;
+      } else {
+        throw new PackStoreError(`Unsupported channel op: ${String(input.op)}`, 400);
       }
-
-      const creator = input.creator ? normalizeMemberName(input.creator) : "coordinator";
-      const creatorKey = this.findMemberKey(session, creator);
-      const subscribers: string[] = [];
-      if (creatorKey) {
-        const canonicalCreator = session.members[creatorKey].name;
-        subscribers.push(canonicalCreator);
-        addUnique(session.members[creatorKey].channels, chName);
-      }
-
-      const created: Channel = {
-        name: chName,
-        topic: input.topic ?? "",
-        createdBy: creatorKey ? session.members[creatorKey].name : creator,
-        createdAt: timestamp,
-        archived: false,
-        subscribers,
-      };
-      session.channels[chName] = created;
-      session.updatedAt = timestamp;
-      this.saveSession(session);
-
-      return {
-        channels: Object.values(session.channels),
-        channel: created,
-      };
     }
-
-    const target = session.channels[chName];
-    if (!target) {
-      throw new PackStoreError(`Channel not found: #${chName}`, 404);
-    }
-
-    if (input.op === "subscribe") {
-      if (!input.member || input.member.trim() === "") {
-        throw new PackStoreError("Member name is required for subscribe", 400);
-      }
-      const memberName = normalizeMemberName(input.member);
-      const memberKey = this.findMemberKey(session, memberName);
-      const canonical = memberKey ? session.members[memberKey].name : memberName;
-
-      addUnique(target.subscribers, canonical);
-      if (memberKey) {
-        addUnique(session.members[memberKey].channels, chName);
-        session.members[memberKey].updatedAt = timestamp;
-      }
-      session.updatedAt = timestamp;
-      this.saveSession(session);
-
-      return {
-        channels: Object.values(session.channels),
-        channel: target,
-      };
-    }
-
-    if (input.op === "unsubscribe") {
-      if (!input.member || input.member.trim() === "") {
-        throw new PackStoreError("Member name is required for unsubscribe", 400);
-      }
-      const memberName = normalizeMemberName(input.member);
-      const memberKey = this.findMemberKey(session, memberName);
-      const canonical = memberKey ? session.members[memberKey].name : memberName;
-
-      target.subscribers = target.subscribers.filter(
-        (s) => s.toLowerCase() !== canonical.toLowerCase(),
-      );
-      if (memberKey) {
-        session.members[memberKey].channels = session.members[memberKey].channels.filter(
-          (c) => c !== chName,
-        );
-        session.members[memberKey].updatedAt = timestamp;
-      }
-      session.updatedAt = timestamp;
-      this.saveSession(session);
-
-      return {
-        channels: Object.values(session.channels),
-        channel: target,
-      };
-    }
-
-    if (input.op === "archive") {
-      if (chName === DEFAULT_CHANNEL) {
-        throw new PackStoreError("Cannot archive the #main channel", 400);
-      }
-      target.archived = true;
-      session.updatedAt = timestamp;
-      this.saveSession(session);
-
-      return {
-        channels: Object.values(session.channels),
-        channel: target,
-      };
-    }
-
-    throw new PackStoreError(`Unsupported channel op: ${String(input.op)}`, 400);
+    session.updatedAt = ts;
+    this.saveSession(session);
+    return { channels: Object.values(session.channels), channel };
   }
 
   getUnreadCount(session: Session, memberName: string): number {
     const key = this.findMemberKey(session, normalizeMemberName(memberName));
-    if (!key) {
-      return 0;
-    }
-    const member = session.members[key];
-    return session.posts.filter(
-      (p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== member.name.toLowerCase(),
-    ).length;
+    if (!key) return 0;
+    const m = session.members[key];
+    return session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== m.name.toLowerCase()).length;
   }
 }

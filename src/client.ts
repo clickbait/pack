@@ -2,295 +2,105 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-import {
-  DEFAULT_HUB_PORT,
-  HUB_HOST,
-  formatBoardUrl,
-  getHubFilePath,
-  resolveDataDir,
-} from "./hub.js";
+import { DEFAULT_HUB_PORT, HUB_HOST, formatBoardUrl, getHubFilePath, resolveDataDir } from "./hub.js";
 import type {
-  CreatePostInput,
-  CreatePostResponse,
-  CreateSessionInput,
-  CreateSessionResponse,
-  ErrorResponse,
-  GetSessionResponse,
-  HealthResponse,
-  HubInfo,
-  JoinMemberInput,
-  JoinMemberResponse,
-  ListSessionsResponse,
-  ManageChannelInput,
-  ManageChannelResponse,
-  ReadPostsOptions,
-  ReadPostsResponse,
-  UpdateMemberInput,
-  UpdateMemberResponse,
-  UpdateSessionInput,
-  UpdateSessionResponse,
+  CreatePostInput, CreatePostResult, CreateSessionInput, HealthResponse, HubInfo,
+  JoinMemberInput, JoinMemberResult, ListSessionsResponse, ManageChannelInput, ManageChannelResult,
+  Member, ReadPostsOptions, ReadPostsResult, Session, SessionResponse, UpdateMemberInput, UpdateSessionInput,
 } from "./types.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const DEFAULT_START_TIMEOUT_MS = 5_000;
-const HEALTH_CHECK_TIMEOUT_MS = 1_500;
-const POLL_INTERVAL_MS = 100;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_TIMEOUT_MS = 5_000;
 
 export class PackHubError extends Error {
-  readonly statusCode: number;
-  readonly body?: unknown;
-
-  constructor(message: string, statusCode = 500, body?: unknown) {
+  constructor(message: string, readonly statusCode = 500, readonly body?: unknown) {
     super(message);
     this.name = "PackHubError";
-    this.statusCode = statusCode;
-    this.body = body;
   }
 }
 
-export interface EnsureHubOptions {
-  port?: number;
-  dataDir?: string;
-  timeoutMs?: number;
-  hubUrl?: string;
-  cliPath?: string;
-}
+export interface EnsureHubOptions { port?: number; dataDir?: string; timeoutMs?: number; hubUrl?: string; cliPath?: string; }
+export interface PackHubClientOptions { baseUrl?: string; dataDir?: string; port?: number; autoStart?: boolean; timeoutMs?: number; }
 
-export interface PackHubClientOptions {
-  baseUrl?: string;
-  dataDir?: string;
-  port?: number;
-  autoStart?: boolean;
-  timeoutMs?: number;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
-}
-
-function resolveRequestedPort(port?: number): number {
-  if (port !== undefined && Number.isFinite(port)) {
-    return port;
-  }
-  const envPort = process.env.T3_PACK_PORT;
-  if (envPort && envPort.trim() !== "") {
-    const parsed = Number(envPort);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return DEFAULT_HUB_PORT;
-}
+const cleanUrl = (url: string): string => url.trim().replace(/\/+$/, "");
+const resolvePort = (port?: number): number => {
+  if (port !== undefined && Number.isFinite(port)) return port;
+  const env = Number(process.env.T3_PACK_PORT);
+  return process.env.T3_PACK_PORT && Number.isFinite(env) ? env : DEFAULT_HUB_PORT;
+};
 
 export function readHubInfo(dataDir?: string): HubInfo | null {
-  const hubFilePath = getHubFilePath(dataDir);
-  if (!fs.existsSync(hubFilePath)) {
-    return null;
-  }
+  const file = getHubFilePath(dataDir);
+  if (!fs.existsSync(file)) return null;
   try {
-    const raw = fs.readFileSync(hubFilePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<HubInfo>;
-    if (
-      typeof parsed.url === "string" &&
-      typeof parsed.port === "number" &&
-      typeof parsed.pid === "number"
-    ) {
-      return {
-        pid: parsed.pid,
-        port: parsed.port,
-        url: normalizeBaseUrl(parsed.url),
-        startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
-      };
+    const p = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<HubInfo>;
+    if (typeof p.url === "string" && typeof p.port === "number" && typeof p.pid === "number") {
+      return { pid: p.pid, port: p.port, url: cleanUrl(p.url), startedAt: typeof p.startedAt === "string" ? p.startedAt : "" };
     }
-    return null;
-  } catch {
-    return null;
-  }
+  } catch { /* ignore */ }
+  return null;
 }
 
-export async function checkHubHealth(
-  baseUrl: string,
-  timeoutMs = HEALTH_CHECK_TIMEOUT_MS,
-): Promise<HealthResponse | null> {
-  const cleanUrl = normalizeBaseUrl(baseUrl);
+export async function checkHubHealth(baseUrl: string, timeoutMs = 1_500): Promise<HealthResponse | null> {
   try {
-    const res = await fetch(`${cleanUrl}/health`, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      return null;
-    }
+    const res = await fetch(`${cleanUrl(baseUrl)}/health`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
     const data = (await res.json()) as Partial<HealthResponse>;
-    if (data && data.ok === true && typeof data.port === "number") {
-      return data as HealthResponse;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+    return data?.ok === true && typeof data.port === "number" ? (data as HealthResponse) : null;
+  } catch { return null; }
 }
 
-function resolveCliLaunch(customCliPath?: string): {
-  command: string;
-  args: string[];
-} {
-  if (customCliPath) {
-    return {
-      command: process.execPath,
-      args: [path.resolve(customCliPath), "hub"],
-    };
+function resolveCliArgs(customCliPath?: string): string[] {
+  if (customCliPath) return [path.resolve(customCliPath), "hub"];
+  for (const p of [path.resolve(__dirname, "cli.js"), path.resolve(__dirname, "..", "dist", "cli.js")]) {
+    if (fs.existsSync(p)) return [p, "hub"];
   }
-
-  // Prefer sibling compiled cli.js (when running from dist/)
-  const siblingJs = path.resolve(__dirname, "cli.js");
-  if (fs.existsSync(siblingJs)) {
-    return {
-      command: process.execPath,
-      args: [siblingJs, "hub"],
-    };
-  }
-
-  // Check ../dist/cli.js (when running from src/ via tsx or vitest)
-  const distCli = path.resolve(__dirname, "..", "dist", "cli.js");
-  if (fs.existsSync(distCli)) {
-    return {
-      command: process.execPath,
-      args: [distCli, "hub"],
-    };
-  }
-
-  // Fallback for dev execution directly from src/ before build
-  const siblingTs = path.resolve(__dirname, "cli.ts");
-  if (fs.existsSync(siblingTs)) {
-    return {
-      command: process.execPath,
-      args: ["--import", "tsx", siblingTs, "hub"],
-    };
-  }
-
-  throw new Error(
-    "Unable to locate t3-pack CLI entrypoint (dist/cli.js). Run `npm run build` first.",
-  );
+  const tsEntry = path.resolve(__dirname, "cli.ts");
+  if (fs.existsSync(tsEntry)) return ["--import", "tsx", tsEntry, "hub"];
+  throw new Error("Unable to locate t3-pack CLI entrypoint. Run `npm run build` first.");
 }
 
-export async function ensureHubRunning(
-  opts: EnsureHubOptions = {},
-): Promise<HubInfo> {
+export async function ensureHubRunning(opts: EnsureHubOptions = {}): Promise<HubInfo> {
   if (opts.hubUrl) {
-    const cleanUrl = normalizeBaseUrl(opts.hubUrl);
-    const health = await checkHubHealth(cleanUrl);
-    if (health) {
-      return {
-        pid: health.pid,
-        port: health.port,
-        url: cleanUrl,
-        startedAt: new Date().toISOString(),
-      };
-    }
-    throw new PackHubError(
-      `Configured Pack Hub at ${cleanUrl} is not reachable`,
-      503,
-    );
+    const url = cleanUrl(opts.hubUrl);
+    const health = await checkHubHealth(url);
+    if (health) return { pid: health.pid, port: health.port, url, startedAt: new Date().toISOString() };
+    throw new PackHubError(`Configured Pack Hub at ${url} is not reachable`, 503);
   }
-
   const dataDir = resolveDataDir(opts.dataDir);
-  const explicitPort = opts.port;
-  const targetPort = resolveRequestedPort(explicitPort);
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
+  const targetPort = resolvePort(opts.port);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  // 1. Check existing hub.json
-  const existingInfo = readHubInfo(dataDir);
-  if (
-    existingInfo &&
-    (explicitPort === undefined || existingInfo.port === explicitPort)
-  ) {
-    const health = await checkHubHealth(existingInfo.url);
-    if (health) {
-      return {
-        ...existingInfo,
-        pid: health.pid,
-        port: health.port,
-      };
+  const probe = async (ms = 1_500): Promise<HubInfo | null> => {
+    const info = readHubInfo(dataDir);
+    if (info && (opts.port === undefined || opts.port === 0 || info.port === opts.port)) {
+      const h = await checkHubHealth(info.url, ms);
+      if (h) return { ...info, pid: h.pid, port: h.port };
     }
-  }
-
-  // 2. Check target port directly (in case hub is running without hub.json)
-  if (targetPort > 0) {
-    const directUrl = `http://${HUB_HOST}:${targetPort}`;
-    const directHealth = await checkHubHealth(directUrl);
-    if (directHealth) {
-      return {
-        pid: directHealth.pid,
-        port: directHealth.port,
-        url: directUrl,
-        startedAt: new Date().toISOString(),
-      };
+    if (targetPort > 0) {
+      const url = `http://${HUB_HOST}:${targetPort}`;
+      const h = await checkHubHealth(url, ms);
+      if (h) return { pid: h.pid, port: h.port, url, startedAt: new Date().toISOString() };
     }
-  }
+    return null;
+  };
 
-  // 3. Spawn detached Hub daemon
-  const { command, args } = resolveCliLaunch(opts.cliPath);
-  const child = spawn(command, args, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: {
-      ...process.env,
-      T3_PACK_DATA_DIR: dataDir,
-      T3_PACK_PORT: String(targetPort),
-    },
+  const existing = await probe();
+  if (existing) return existing;
+
+  const child = spawn(process.execPath, resolveCliArgs(opts.cliPath), {
+    detached: true, stdio: "ignore", windowsHide: true,
+    env: { ...process.env, T3_PACK_DATA_DIR: dataDir, T3_PACK_PORT: String(targetPort) },
   });
   child.unref();
 
-  // 4. Poll /health up to timeoutMs
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const fileInfo = readHubInfo(dataDir);
-    if (
-      fileInfo &&
-      (explicitPort === undefined ||
-        explicitPort === 0 ||
-        fileInfo.port === explicitPort)
-    ) {
-      const health = await checkHubHealth(fileInfo.url, 500);
-      if (health) {
-        return {
-          ...fileInfo,
-          pid: health.pid,
-          port: health.port,
-        };
-      }
-    }
-
-    if (targetPort > 0) {
-      const directUrl = `http://${HUB_HOST}:${targetPort}`;
-      const health = await checkHubHealth(directUrl, 500);
-      if (health) {
-        return {
-          pid: health.pid,
-          port: health.port,
-          url: directUrl,
-          startedAt: new Date().toISOString(),
-        };
-      }
-    }
-
-    await sleep(POLL_INTERVAL_MS);
+    const live = await probe(500);
+    if (live) return live;
+    await new Promise((r) => setTimeout(r, 100));
   }
-
-  throw new PackHubError(
-    `Timed out after ${timeoutMs}ms waiting for Pack Hub to start on port ${targetPort}`,
-    503,
-  );
+  throw new PackHubError(`Timed out after ${timeoutMs}ms waiting for Pack Hub on port ${targetPort}`, 503);
 }
 
 export class PackHubClient {
@@ -301,224 +111,92 @@ export class PackHubClient {
   private readonly timeoutMs: number;
 
   constructor(baseUrlOrOpts?: string | PackHubClientOptions) {
-    if (typeof baseUrlOrOpts === "string") {
-      this.resolvedBaseUrl = normalizeBaseUrl(baseUrlOrOpts);
-      this.autoStart = false;
-      this.timeoutMs = DEFAULT_START_TIMEOUT_MS;
-    } else {
-      const opts = baseUrlOrOpts ?? {};
-      this.resolvedBaseUrl = opts.baseUrl
-        ? normalizeBaseUrl(opts.baseUrl)
-        : undefined;
-      this.dataDir = opts.dataDir;
-      this.port = opts.port;
-      this.autoStart = opts.autoStart ?? !opts.baseUrl;
-      this.timeoutMs = opts.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-    }
+    const o = typeof baseUrlOrOpts === "string" ? { baseUrl: baseUrlOrOpts, autoStart: false } : (baseUrlOrOpts ?? {});
+    this.resolvedBaseUrl = o.baseUrl ? cleanUrl(o.baseUrl) : undefined;
+    this.dataDir = o.dataDir;
+    this.port = o.port;
+    this.autoStart = o.autoStart ?? !o.baseUrl;
+    this.timeoutMs = o.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  get baseUrl(): string | undefined {
-    return this.resolvedBaseUrl;
-  }
-
+  get baseUrl(): string | undefined { return this.resolvedBaseUrl; }
   boardUrl(sessionId?: string): string {
-    const base =
-      this.resolvedBaseUrl ??
-      `http://${HUB_HOST}:${resolveRequestedPort(this.port)}`;
-    return formatBoardUrl(base, sessionId);
+    return formatBoardUrl(this.resolvedBaseUrl ?? `http://${HUB_HOST}:${resolvePort(this.port)}`, sessionId);
   }
 
   async getBaseUrl(): Promise<string> {
-    if (this.resolvedBaseUrl) {
+    if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
+    if (this.autoStart) {
+      this.resolvedBaseUrl = (await ensureHubRunning({ dataDir: this.dataDir, port: this.port, timeoutMs: this.timeoutMs })).url;
       return this.resolvedBaseUrl;
     }
-    if (this.autoStart) {
-      const info = await ensureHubRunning({
-        dataDir: this.dataDir,
-        port: this.port,
-        timeoutMs: this.timeoutMs,
-      });
-      this.resolvedBaseUrl = info.url;
-      return info.url;
-    }
-    const info = readHubInfo(this.dataDir);
-    if (info) {
-      this.resolvedBaseUrl = info.url;
-      return info.url;
-    }
-    const fallback = `http://${HUB_HOST}:${resolveRequestedPort(this.port)}`;
-    this.resolvedBaseUrl = fallback;
-    return fallback;
+    this.resolvedBaseUrl = readHubInfo(this.dataDir)?.url ?? `http://${HUB_HOST}:${resolvePort(this.port)}`;
+    return this.resolvedBaseUrl;
   }
 
-  async getBoardUrl(sessionId?: string): Promise<string> {
-    const base = await this.getBaseUrl();
-    return formatBoardUrl(base, sessionId);
-  }
+  async getBoardUrl(sessionId?: string): Promise<string> { return formatBoardUrl(await this.getBaseUrl(), sessionId); }
 
-  private async request<T>(
-    method: "GET" | "POST" | "PATCH",
-    routePath: string,
-    body?: unknown,
-    allowRetry = true,
-  ): Promise<T> {
+  private async request<T>(method: "GET" | "POST" | "PATCH", route: string, body?: unknown, retry = true): Promise<T> {
     const base = await this.getBaseUrl();
-    const url = `${base}${routePath}`;
-
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await fetch(`${base}${route}`, {
         method,
-        headers: {
-          Accept: "application/json",
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        },
+        headers: { Accept: "application/json", ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     } catch (err) {
-      if (this.autoStart && allowRetry) {
-        this.resolvedBaseUrl = undefined;
-        await this.getBaseUrl();
-        return this.request<T>(method, routePath, body, false);
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      throw new PackHubError(
-        `Failed to connect to Pack Hub at ${base}: ${message}`,
-        503,
-      );
+      if (this.autoStart && retry) { this.resolvedBaseUrl = undefined; await this.getBaseUrl(); return this.request<T>(method, route, body, false); }
+      throw new PackHubError(`Failed to connect to Pack Hub at ${base}: ${err instanceof Error ? err.message : String(err)}`, 503);
     }
 
-    const rawText = await res.text();
-    let parsed: unknown = undefined;
-    if (rawText) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = rawText;
-      }
-    }
-
+    const raw = await res.text();
+    let parsed: unknown;
+    if (raw) { try { parsed = JSON.parse(raw); } catch { parsed = raw; } }
     if (!res.ok) {
-      const errObj =
-        parsed && typeof parsed === "object"
-          ? (parsed as Partial<ErrorResponse>)
-          : undefined;
-      const message =
-        errObj?.error ||
-        (typeof parsed === "string" && parsed.trim() !== ""
-          ? parsed
-          : `Pack Hub HTTP ${res.status}`);
-      throw new PackHubError(message, res.status, parsed);
+      const errField = parsed && typeof parsed === "object" ? (parsed as { error?: unknown }).error : undefined;
+      const msg = (typeof errField === "string" && errField) || (typeof parsed === "string" && parsed.trim()) || `Pack Hub HTTP ${res.status}`;
+      throw new PackHubError(msg, res.status, parsed);
     }
-
     return parsed as T;
   }
 
-  private encodeSessionId(sessionId?: string): string {
-    const id = sessionId && sessionId.trim() !== "" ? sessionId.trim() : "active";
-    return encodeURIComponent(id);
-  }
+  private sid = (sessionId?: string): string => encodeURIComponent(sessionId?.trim() || "active");
 
-  health(): Promise<HealthResponse> {
-    return this.request<HealthResponse>("GET", "/health");
-  }
+  health = (): Promise<HealthResponse> => this.request("GET", "/health");
+  listSessions = (): Promise<ListSessionsResponse> => this.request("GET", "/api/sessions");
+  createSession = (input: CreateSessionInput = {}): Promise<SessionResponse> => this.request("POST", "/api/sessions", input);
+  getSession = (sessionId?: string): Promise<SessionResponse> => this.request("GET", `/api/sessions/${this.sid(sessionId)}`);
+  updateSession = (sessionId: string | undefined, patch: UpdateSessionInput): Promise<{ session: Session }> =>
+    this.request("PATCH", `/api/sessions/${this.sid(sessionId)}`, patch);
+  joinMember = (sessionId: string | undefined, input: JoinMemberInput): Promise<JoinMemberResult & { boardUrl: string }> =>
+    this.request("POST", `/api/sessions/${this.sid(sessionId)}/members`, input);
+  updateMember = (sessionId: string | undefined, name: string, patch: UpdateMemberInput): Promise<{ member: Member }> =>
+    this.request("PATCH", `/api/sessions/${this.sid(sessionId)}/members/${encodeURIComponent(name)}`, patch);
+  createPost = (sessionId: string | undefined, input: CreatePostInput): Promise<CreatePostResult> =>
+    this.request("POST", `/api/sessions/${this.sid(sessionId)}/posts`, input);
+  manageChannel = (sessionId: string | undefined, input: ManageChannelInput): Promise<ManageChannelResult> =>
+    this.request("POST", `/api/sessions/${this.sid(sessionId)}/channels`, input);
 
-  listSessions(): Promise<ListSessionsResponse> {
-    return this.request<ListSessionsResponse>("GET", "/api/sessions");
-  }
-
-  createSession(input: CreateSessionInput = {}): Promise<CreateSessionResponse> {
-    return this.request<CreateSessionResponse>("POST", "/api/sessions", input);
-  }
-
-  getSession(sessionId?: string): Promise<GetSessionResponse> {
-    return this.request<GetSessionResponse>(
-      "GET",
-      `/api/sessions/${this.encodeSessionId(sessionId)}`,
-    );
-  }
-
-  updateSession(
-    sessionId: string | undefined,
-    patch: UpdateSessionInput,
-  ): Promise<UpdateSessionResponse> {
-    return this.request<UpdateSessionResponse>(
-      "PATCH",
-      `/api/sessions/${this.encodeSessionId(sessionId)}`,
-      patch,
-    );
-  }
-
-  joinMember(
-    sessionId: string | undefined,
-    input: JoinMemberInput,
-  ): Promise<JoinMemberResponse> {
-    return this.request<JoinMemberResponse>(
-      "POST",
-      `/api/sessions/${this.encodeSessionId(sessionId)}/members`,
-      input,
-    );
-  }
-
-  updateMember(
-    sessionId: string | undefined,
-    name: string,
-    patch: UpdateMemberInput,
-  ): Promise<UpdateMemberResponse> {
-    return this.request<UpdateMemberResponse>(
-      "PATCH",
-      `/api/sessions/${this.encodeSessionId(sessionId)}/members/${encodeURIComponent(name)}`,
-      patch,
-    );
-  }
-
-  readPosts(
-    sessionId?: string,
-    opts: ReadPostsOptions = {},
-  ): Promise<ReadPostsResponse> {
+  async readPosts(sessionId?: string, opts: ReadPostsOptions = {}): Promise<ReadPostsResult> {
     const params = new URLSearchParams();
-    if (opts.since !== undefined) {
-      params.set("since", String(opts.since));
-    }
-    if (opts.limit !== undefined) {
-      params.set("limit", String(opts.limit));
-    }
-    if (opts.channel !== undefined && opts.channel.trim() !== "") {
-      params.set("channel", opts.channel);
-    }
-    if (opts.agent !== undefined && opts.agent.trim() !== "") {
-      params.set("agent", opts.agent);
-    }
-    if (opts.seqs && opts.seqs.length > 0) {
-      params.set("seqs", opts.seqs.join(","));
-    }
+    if (opts.since !== undefined) params.set("since", String(opts.since));
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.channel?.trim()) params.set("channel", opts.channel);
+    if (opts.seqs?.length) params.set("seqs", opts.seqs.join(","));
     const qs = params.toString();
-    const suffix = qs ? `?${qs}` : "";
-    return this.request<ReadPostsResponse>(
-      "GET",
-      `/api/sessions/${this.encodeSessionId(sessionId)}/posts${suffix}`,
-    );
-  }
+    const res = await this.request<ReadPostsResult>("GET", `/api/sessions/${this.sid(sessionId)}/posts${qs ? `?${qs}` : ""}`);
 
-  createPost(
-    sessionId: string | undefined,
-    input: CreatePostInput,
-  ): Promise<CreatePostResponse> {
-    return this.request<CreatePostResponse>(
-      "POST",
-      `/api/sessions/${this.encodeSessionId(sessionId)}/posts`,
-      input,
-    );
-  }
-
-  manageChannel(
-    sessionId: string | undefined,
-    input: ManageChannelInput,
-  ): Promise<ManageChannelResponse> {
-    return this.request<ManageChannelResponse>(
-      "POST",
-      `/api/sessions/${this.encodeSessionId(sessionId)}/channels`,
-      input,
-    );
+    // Advance lastReadSeq via PATCH instead of mutating on GET.
+    if (opts.agent?.trim()) {
+      const nextSeq = res.posts.length
+        ? res.posts[res.posts.length - 1].seq
+        : (!opts.seqs?.length && (!opts.channel || opts.channel.replace(/^#+/, "").toLowerCase() === "all") ? res.head : 0);
+      if (nextSeq > 0) {
+        try { await this.updateMember(sessionId, opts.agent.trim().replace(/^@+/, ""), { lastReadSeq: nextSeq }); }
+        catch (err) { if (!(err instanceof PackHubError && err.statusCode === 404)) throw err; }
+      }
+    }
+    return res;
   }
 }

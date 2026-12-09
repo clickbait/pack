@@ -1,10 +1,8 @@
 export type MemberState = "working" | "waiting" | "done" | "dismissed";
-
 export type SessionStatus = "active" | "closed";
-
 export type PostKind = "brief" | "message" | "done" | "blocker" | "stall" | "user";
-
 export type ChannelOp = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
+export type HubEventType = "snapshot" | "session_updated" | "member_updated" | "post_created" | "channel_updated";
 
 export interface Channel {
   name: string;
@@ -33,10 +31,7 @@ export interface Member {
   lastReadSeq: number;
 }
 
-export interface PostScreenshot {
-  path: string;
-  caption: string;
-}
+export interface PostScreenshot { path: string; caption: string; }
 
 export interface Post {
   seq: number;
@@ -98,180 +93,29 @@ export interface SessionSummary {
   goalLine?: string;
 }
 
-export interface PackIndex {
-  activeSessionId: string | null;
-  sessions: SessionSummary[];
-  updatedAt: string;
-}
+export interface PackIndex { activeSessionId: string | null; sessions: SessionSummary[]; updatedAt: string; }
+export interface WakeTarget { name: string; threadId?: string; threadLink?: string; provider?: string; model?: string; reason: string; }
+export interface HubInfo { pid: number; port: number; url: string; startedAt: string; }
+export interface HubEvent<T = unknown> { type: HubEventType; sessionId?: string; timestamp: string; data: T; }
+export interface HealthResponse { ok: true; pid: number; port: number; version: string; }
+export interface ListSessionsResponse { sessions: SessionSummary[]; activeSessionId: string | null; }
+export interface SessionResponse { session: Session; boardUrl: string; }
 
-export interface WakeTarget {
-  name: string;
-  threadId?: string;
-  threadLink?: string;
-  provider?: string;
-  model?: string;
-  reason: string;
-}
-
-export interface HubInfo {
-  pid: number;
-  port: number;
-  url: string;
-  startedAt: string;
-}
-
-export type HubEventType =
-  | "snapshot"
-  | "session_updated"
-  | "member_updated"
-  | "post_created"
-  | "channel_updated";
-
-export interface HubEvent<T = unknown> {
-  type: HubEventType;
-  sessionId?: string;
-  timestamp: string;
-  data: T;
-}
-
-// --- Store & Hub REST DTOs ---
-
-export interface HealthResponse {
-  ok: true;
-  pid: number;
-  port: number;
-  version: string;
-}
-
-export interface ErrorResponse {
-  error: string;
-  statusCode?: number;
-}
-
-export interface ListSessionsResponse {
-  sessions: SessionSummary[];
-  activeSessionId: string | null;
-}
-
-export interface CreateSessionInput {
+export interface CreateSessionInput extends Partial<Omit<SessionPlan, "updatedAt">> {
   id?: string;
   title?: string;
-  goalTitle?: string;
-  goalLine?: string;
   plan?: SessionPlan;
-  tasks?: Record<string, string[]> | string[];
-  threads?: PlanThread[];
   setActive?: boolean;
 }
-
-export interface CreateSessionResponse {
-  session: Session;
-  boardUrl: string;
-}
-
-export interface GetSessionResponse {
-  session: Session;
-  boardUrl: string;
-}
-
-export interface UpdateSessionInput {
-  title?: string;
-  status?: SessionStatus;
-  plan?: SessionPlan;
-  goalTitle?: string;
-  goalLine?: string;
-  tasks?: Record<string, string[]> | string[];
-  threads?: PlanThread[];
-  setActive?: boolean;
-}
-
-export interface UpdateSessionResponse {
-  session: Session;
-}
-
-export interface JoinMemberInput {
-  name: string;
-  role?: string;
-  provider?: string;
-  model?: string;
-  threadId?: string;
-  threadLink?: string;
-  workspace?: string;
-  brief?: string;
-  state?: MemberState;
-  channels?: string[];
-  postedBy?: string;
-}
-
-export interface JoinMemberResult {
-  member: Member;
-  briefPost?: Post;
-  head: number;
-}
-
-export interface JoinMemberResponse extends JoinMemberResult {
-  boardUrl: string;
-}
-
-export interface UpdateMemberInput {
-  role?: string;
-  provider?: string;
-  model?: string;
-  threadId?: string;
-  threadLink?: string;
-  workspace?: string;
-  brief?: string;
-  state?: MemberState;
-  channels?: string[];
-  lastReadSeq?: number;
-}
-
-export interface UpdateMemberResponse {
-  member: Member;
-}
-
-export interface CreatePostInput {
-  agent: string;
-  text: string;
-  channel?: string;
-  kind?: PostKind;
-  screenshot?: PostScreenshot;
-}
-
-export interface CreatePostResult {
-  post: Post;
-  head: number;
-  wakeTargets: WakeTarget[];
-}
-
-export type CreatePostResponse = CreatePostResult;
-
-export interface ReadPostsOptions {
-  since?: number;
-  seqs?: number[];
-  channel?: string;
-  limit?: number;
-  agent?: string;
-}
-
-export interface ReadPostsResult {
-  posts: Post[];
-  head: number;
-}
-
-export type ReadPostsResponse = ReadPostsResult;
-
-export interface ManageChannelInput {
-  op: ChannelOp;
-  channel?: string;
-  topic?: string;
-  member?: string;
-  creator?: string;
-}
-
-export interface ManageChannelResult {
-  channels: Channel[];
-  channel?: Channel;
-}
-
-export type ManageChannelResponse = ManageChannelResult;
+export type UpdateSessionInput = Omit<CreateSessionInput, "id"> & { status?: SessionStatus };
+export type UpdateMemberInput = Partial<
+  Pick<Member, "role" | "provider" | "model" | "threadId" | "threadLink" | "workspace" | "brief" | "state" | "channels" | "lastReadSeq">
+>;
+export type JoinMemberInput = Omit<UpdateMemberInput, "lastReadSeq"> & { name: string; postedBy?: string };
+export interface JoinMemberResult { member: Member; briefPost?: Post; head: number; boardUrl?: string; }
+export interface CreatePostInput { agent: string; text: string; channel?: string; kind?: PostKind; screenshot?: PostScreenshot; }
+export interface CreatePostResult { post: Post; head: number; wakeTargets: WakeTarget[]; }
+export interface ReadPostsOptions { since?: number; seqs?: number[]; channel?: string; limit?: number; agent?: string; }
+export interface ReadPostsResult { posts: Post[]; head: number; }
+export interface ManageChannelInput { op: ChannelOp; channel?: string; topic?: string; member?: string; creator?: string; }
+export interface ManageChannelResult { channels: Channel[]; channel?: Channel; }
