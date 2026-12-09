@@ -472,6 +472,92 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(wolvesText, `wolves.js should support pose ${pose}`).toContain(pose);
     }
 
+    // Execute wolves.js in VM to verify pose mapping (working=howling, waiting=standing, done=sleeping, dismissed=greyed sleeping) and emblem head
+    type SvgStub = {
+      tag: string;
+      attrs: Record<string, string>;
+      children: SvgStub[];
+      textContent: string;
+      firstChild: SvgStub | null;
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | undefined;
+      removeAttribute: (k: string) => void;
+      appendChild: (c: SvgStub) => SvgStub;
+      append: (...cs: SvgStub[]) => void;
+      insertBefore: (c: SvgStub, ref: SvgStub | null) => SvgStub;
+      cloneNode: (deep?: boolean) => SvgStub;
+    };
+    const makeSvgStub = (tag: string): SvgStub => {
+      const node: SvgStub = {
+        tag,
+        attrs: {},
+        children: [],
+        textContent: "",
+        get firstChild() { return this.children[0] ?? null; },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k]; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        appendChild(c) { this.children.push(c); return c; },
+        append(...cs) { this.children.push(...cs); },
+        insertBefore(c, ref) {
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, c); else this.children.unshift(c);
+          return c;
+        },
+        cloneNode(deep = false) {
+          const copy = makeSvgStub(this.tag);
+          copy.attrs = { ...this.attrs };
+          copy.textContent = this.textContent;
+          if (deep) copy.children = this.children.map((ch) => ch.cloneNode(true));
+          return copy;
+        },
+      };
+      return node;
+    };
+    const wolvesSandbox: Record<string, unknown> = {
+      window: { matchMedia: () => ({ matches: false }) },
+      document: { createElementNS: (_ns: string, tag: string) => makeSvgStub(tag) },
+    };
+    vm.runInNewContext(wolvesText, wolvesSandbox);
+    const packWolves = (wolvesSandbox.window as {
+      PackWolves: {
+        createWolfSvg: (n: string, r: string, s: string, w?: number, h?: number) => SvgStub;
+        createEmblemSvg: (size?: number) => SvgStub;
+      };
+    }).PackWolves;
+    const minRectY = (g: SvgStub) => Math.min(...g.children.filter((c) => c.tag === "rect").map((c) => Number(c.attrs.y)));
+    const groupByClass = (svg: SvgStub, cls: string) => svg.children.find((c) => c.tag === "g" && (c.attrs.class || "").includes(cls));
+
+    const workingSvg = packWolves.createWolfSvg("scout", "author", "working");
+    expect(groupByClass(workingSvg, "wolf-frame-a")).toBeDefined();
+    expect(groupByClass(workingSvg, "wave-1")).toBeDefined();
+
+    const waitingSvg = packWolves.createWolfSvg("scout", "author", "waiting");
+    const waitingBody = groupByClass(waitingSvg, "wolf-waiting-body")!;
+    expect(waitingBody).toBeDefined();
+    expect(minRectY(waitingBody)).toBe(1); // standing wolf ears start at row 1
+    expect(groupByClass(waitingSvg, "wolf-breath-a")).toBeUndefined();
+
+    const doneSvg = packWolves.createWolfSvg("scout", "author", "done");
+    const doneBody = groupByClass(doneSvg, "wolf-breath-a")!;
+    expect(doneBody).toBeDefined();
+    expect(minRectY(doneBody)).toBe(8); // sleeping wolf starts at row 8
+    expect(groupByClass(doneSvg, "wolf-crest-glint")).toBeDefined();
+
+    const dismissedSvg = packWolves.createWolfSvg("scout", "author", "dismissed");
+    const dismissedBody = groupByClass(dismissedSvg, "wolf-dismissed-body")!;
+    expect(dismissedBody).toBeDefined();
+    expect(dismissedSvg.attrs.class).toContain("wolf-dismissed");
+    expect(minRectY(dismissedBody)).toBe(8); // same sleeping silhouette as done
+    const rectGeom = (g: SvgStub) => g.children.filter((c) => c.tag === "rect").map((r) => `${r.attrs.x},${r.attrs.y},${r.attrs.width}`);
+    const rectFills = (g: SvgStub) => new Set(g.children.filter((c) => c.tag === "rect").map((r) => r.attrs.fill));
+    expect(rectGeom(dismissedBody)).toEqual(rectGeom(doneBody));
+    expect(rectFills(dismissedBody)).not.toEqual(rectFills(doneBody));
+
+    const emblemSvg = packWolves.createEmblemSvg(22);
+    const emblemHead = emblemSvg.children.find((c) => c.tag === "g");
+    expect(emblemHead?.children.length).toBeGreaterThan(20);
+
     const graphRes = await fetch(`${hub.url}/graph.js`);
     expect(graphRes.status).toBe(200);
     expect(graphRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");

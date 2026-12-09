@@ -266,7 +266,7 @@
     if (linked.length === 0) activity.appendChild(el("p", "drawer-empty", `No board posts linked to ${task.id} yet.`));
     for (const p of linked) {
       const m = ctx.membersMap.get(p.agent);
-      const st = m ? memberState(ctx, p.agent) : "done";
+      const st = m ? memberState(ctx, p.agent) : "waiting";
       const item = el("article", `drawer-post is-kind-${p.kind || "message"}`);
       const ph = el("div", "drawer-post-head");
       ph.append(ctx.createWolfSvg(p.agent, m?.role, st, 28, 21), el("span", "drawer-post-agent", `@${ctx.displayName(p.agent, m?.role)}`));

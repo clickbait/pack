@@ -59,7 +59,33 @@
       "................................",
       "................................",
     ],
-    waiting_a: [
+    waiting: [
+      "................................",
+      ".....................O...O......",
+      "....................OLO.OWO.....",
+      "....................OLMOMWMO....",
+      "...................OMMMMMMMMO...",
+      "...OO.............OMMMMMMEMMMOO.",
+      "..OWWO............ODMMMMMMMMMMNO",
+      "..OWLMO...........ODMMMMMLLLLOO.",
+      "...OLMMO.........OLDMMMMLWWSO...",
+      "....OMMMO........OLWDMMMWWO.....",
+      ".....OMMDOOOOOOOOOLWWDMMWO......",
+      "......ODDSSSSSSDDDLWWWLMMO......",
+      "......ODDDDDDDDDDMMLWWWLMMO.....",
+      "......OMMMMMMMMMMMMMLWWWLMO.....",
+      ".......OMMMMMMMMMMMMLLWWLMO.....",
+      ".......OMMLLLLLLLLMMMLLLMO......",
+      "......OSDOOODMOOOOSDOOOMMO......",
+      "......OSDO.ODMO...OSDO.OMMO.....",
+      "......OSDO.ODMO...OSDO.ODMO.....",
+      "......OSDO.ODMO...OSDO.ODMO.....",
+      "......OSDO.ODMO...OSDO.ODMO.....",
+      "......OOOOOOOOOO..OOOOOOOOOO....",
+      "................................",
+      "................................",
+    ],
+    done_a: [
       "................................",
       "................................",
       "................................",
@@ -85,7 +111,7 @@
       "................................",
       "................................",
     ],
-    waiting_b: [
+    done_b: [
       "................................",
       "................................",
       "................................",
@@ -108,32 +134,6 @@
       ".OWLODMMMDDMMMLLLLMMMMLLMMOOOOO.",
       ".OWLLODDDDDLLLLLLLLLLLLLLLLLLLLO",
       "..OOOOOOOOOOOOOOOOOOOOOOOOOOOOO.",
-      "................................",
-      "................................",
-    ],
-    done: [
-      "................................",
-      ".....................O...O......",
-      "....................OLO.OWO.....",
-      "....................OLMOMWMO....",
-      "...................OMMMMMMMMO...",
-      "...OO.............OMMMMMMEMMMOO.",
-      "..OWWO............ODMMMMMMMMMMNO",
-      "..OWLMO...........ODMMMMMLLLLOO.",
-      "...OLMMO.........OLDMMMMLWWSO...",
-      "....OMMMO........OLWDMMMWWO.....",
-      ".....OMMDOOOOOOOOOLWWDMMWO......",
-      "......ODDSSSSSSDDDLWWWLMMO......",
-      "......ODDDDDDDDDDMMLWWWLMMO.....",
-      "......OMMMMMMMMMMMMMLWWWLMO.....",
-      ".......OMMMMMMMMMMMMLLWWLMO.....",
-      ".......OMMLLLLLLLLMMMLLLMO......",
-      "......OSDOOODMOOOOSDOOOMMO......",
-      "......OSDO.ODMO...OSDO.OMMO.....",
-      "......OSDO.ODMO...OSDO.ODMO.....",
-      "......OSDO.ODMO...OSDO.ODMO.....",
-      "......OSDO.ODMO...OSDO.ODMO.....",
-      "......OOOOOOOOOO..OOOOOOOOOO....",
       "................................",
       "................................",
     ],
@@ -163,41 +163,17 @@
       "................................",
       "................................",
     ],
-    dismissed: [
-      "................................",
-      "................................",
-      "................................",
-      ".....................O...O......",
-      "....................OLO.OWO.....",
-      "....................OLMOMWMO....",
-      "...................OMMMMMMMMO...",
-      "..................OMMMMMMEMMMOO.",
-      "..................ODMMMMMMMMMMNO",
-      "..................ODMMMMMLLLLOO.",
-      ".................OLDMMMMLWWSO...",
-      ".................OLWDMMMWWO.....",
-      "...............OOOLWWDMMWWO.....",
-      ".............OODDDLWWWLMMMO.....",
-      "............ODDDDDLWWWLMMO......",
-      "...........ODMMMMMDLWWLMMO......",
-      "..........ODMMMMMMMDLLLMMO......",
-      "..........ODMMMMMMMMDOOMMO......",
-      ".........ODMMMMLLMMMMDOSMO......",
-      "..OOO....ODMMMLLLLMMMDOSMO......",
-      ".OWLLOOOOODDMLLLLLMMDDOSMO......",
-      "..OOOOOOOOOOOOOOOOOOOOOOOOO.....",
-      "................................",
-      "................................",
-    ],
   };
+  // Dismissed reuses the sleeping silhouette in the muted grey coat.
+  POSES.dismissed = POSES.done_a;
 
   // Overlay pixels per pose: alpha gold collar, done glint, blocked beacon, working signal arcs.
   const ALPHA_COLLAR = {
     working: [[18, 9], [19, 10], [20, 11], [21, 11]],
-    waiting: [[20, 15], [21, 16], [22, 16]],
-    done: [[18, 9], [19, 10], [20, 11], [21, 11]],
+    waiting: [[18, 9], [19, 10], [20, 11], [21, 11]],
+    done: [[20, 15], [21, 16], [22, 16]],
     blocked: [[17, 11], [17, 12], [18, 13], [19, 13]],
-    dismissed: [[18, 11], [19, 12], [20, 13], [21, 13]],
+    dismissed: [[20, 15], [21, 16], [22, 16]],
   };
   const PEDESTAL = [
     [22, ".....PPPPPPPPPPPPPPPPPPPPPP....."],
@@ -208,8 +184,8 @@
     ["wave-2", [[30, 2], [30, 3], [30, 4]], "0;0.85;0", "0;0.25;0.55"],
     ["wave-3", [[31, 1], [31, 2], [31, 3], [31, 4]], "0;0.7;0", "0;0.55;0.85"],
   ];
-  const GLINT = [[29, 1], [28, 2], [30, 2], [29, 3]];
-  const GLINT_CORE = [29, 2];
+  const GLINT = [[29, 7], [28, 8], [30, 8], [29, 9]];
+  const GLINT_CORE = [29, 8];
   const ALERT = [[21, 0], [22, 0], [21, 1], [22, 1], [21, 2], [22, 2], [21, 4], [22, 4]];
 
   const coat = (O, S, D, M, L, W, N, E, V, A) => ({ O, S, D, M, L, W, N, E, V, A });
@@ -288,7 +264,7 @@
 
   function buildWolf(pose, palette, alpha, motion) {
     const svg = svgEl("svg", {
-      class: `pixel-wolf wolf-${pose}${alpha ? " is-alpha" : ""}${pose === "dismissed" ? " wolf-dismissed" : ""}`,
+      class: `pixel-wolf wolf-${pose}${alpha ? " is-alpha" : ""}`,
       viewBox: "0 0 32 24",
       "shape-rendering": "crispEdges",
       "aria-hidden": "true",
@@ -297,7 +273,7 @@
     if (alpha) for (const [y, row] of PEDESTAL) appendRows(svg, [row], y, palette);
     else svg.appendChild(svgEl("rect", { class: "wolf-shadow", x: 6, y: 22, width: 21, height: 1, fill: "#000", "fill-opacity": 0.35 }));
 
-    if (pose === "working" || pose === "waiting") {
+    if (pose === "working" || pose === "done") {
       const pair = pose === "working" ? ["wolf-frame-a", "wolf-frame-b", "1.2s"] : ["wolf-breath-a", "wolf-breath-b", "3.2s"];
       const a = poseGroup(POSES[`${pose}_a`], pair[0], palette);
       const b = poseGroup(POSES[`${pose}_b`], pair[1], palette);
@@ -365,7 +341,7 @@
     return svg;
   }
 
-  // Topbar brand crest: obsidian badge, silver wolf head profile cropped from the proud pose, amber eye.
+  // Topbar brand crest: obsidian badge, silver wolf head profile cropped from the standing pose, amber eye.
   function createEmblemSvg(size = 24) {
     const svg = svgEl("svg", { class: "pack-emblem", viewBox: "0 0 20 20", width: size, height: size, "aria-hidden": "true", focusable: "false" });
     svg.append(
@@ -373,7 +349,7 @@
       svgEl("path", { d: "M2.5 16.5 L10 9 L17.5 16.5 Z", fill: "#161a21" }),
     );
     const head = svgEl("g", { "shape-rendering": "crispEdges", transform: "translate(2 4)" });
-    appendRows(head, POSES.done.slice(1, 13).map((r) => r.slice(15, 31)), 0, { ...ALPHA_COAT, E: "#f5b942" });
+    appendRows(head, POSES.waiting.slice(1, 13).map((r) => r.slice(15, 31)), 0, { ...ALPHA_COAT, E: "#f5b942" });
     svg.appendChild(head);
     return svg;
   }

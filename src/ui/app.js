@@ -17,19 +17,19 @@
       rows: ".................MO.....|.............O..MML.....|............OM.MMLL.....|............OMMEML......|...........OMMMMMLL.....|..........ODMMMMMLL.....|.........ODMMMMMMLL.....|........ODMMMMMMML......|.......ODMMMMMMMMD......|.L....ODMMMMMMMMD.......|.LM..ODMMMMMMMMD........|..MMOODMMMMD.MMMD.......|..DMMODMMMMD..MMD.......|...DDDDMMMD...MMD.......|......ODDDMM..MML.......".split("|"),
     },
     waiting: {
-      y0: 8,
-      rows: "...............O.O......|........OOOOO..OMM......|......OMMMMMMOOMMMEM....|....OMMMMMMMMMMMMMMMMO..|..OMMMMDMMMMMMMDMMMMLL..|.LLMMMDMMMMMMMMDLLLLLLL.|.LLDDDDDDDDDDDDDMMMMMMO.".split("|"),
-    },
-    done: {
       y0: 2,
       rows: "...............O.O......|...............OMM......|..............OMMMEMM...|.............ODMMMMMMMO.|............ODMMMMMMLL..|......OO...OODMMMMMLL...|....OMMMOOOOMMMMMMML....|..OMMMMMMMMMMMMMMMML....|.LLMMMD.ODMMDLLLLMMMD...|.LLM....ODMMD....MDMD...|........OD.MD...MD.MD...|.......OD..MD...MD.MD...|.......MO..MO...MO.MO...".split("|"),
+    },
+    done: {
+      y0: 8,
+      rows: "...............O.O......|........OOOOO..OMM......|......OMMMMMMOOMMMEM....|....OMMMMMMMMMMMMMMMMO..|..OMMMMDMMMMMMMDMMMMLL..|.LLMMMDMMMMMMMMDLLLLLLL.|.LLDDDDDDDDDDDDDMMMMMMO.".split("|"),
     },
   };
 
   const ALPHA_RIDGE = {
     working: ".....SHHHHHHHHHHHHS.....",
-    waiting: ".SHHHHHHHHHHHHHHHHHHHHS.",
-    done: ".....SHHHHHHHHHHHHHHHS..",
+    waiting: ".....SHHHHHHHHHHHHHHHS..",
+    done: ".SHHHHHHHHHHHHHHHHHHHHS.",
   };
 
   const WAVE_GROUPS = [
@@ -40,6 +40,7 @@
 
   const ALPHA_COAT = { M: "#aeb4bc", L: "#d8dde3", D: "#7b828c", O: "#2e333c", E: "#d9a452", V: "#d9a452", S: "#394252", H: "#556176" };
   const USER_COAT = { M: "#b8c0c8", L: "#e2e7ec", D: "#828a94", O: "#31363f", E: "#d9a452", V: "#b8c0c8" };
+  const DISMISSED_COAT = { M: "#4c535e", L: "#6f7782", D: "#3d434d", O: "#22262d", E: "#8a929c", V: "#5d6570", S: "#30353e", H: "#4c535e" };
   const WORKER_COATS = [
     { M: "#8f959c", L: "#c4c9cf", D: "#636970", O: "#2b2f36", E: "#d4c39a", V: "#c4c9cf" },
     { M: "#9e7e78", L: "#cbb6b1", D: "#6f5550", O: "#302423", E: "#dec49b", V: "#cbb6b1" },
@@ -217,15 +218,16 @@
     if (api && typeof api.createEmblemSvg === "function") {
       try { return api.createEmblemSvg(size); } catch {}
     }
-    const svg = fallbackWolfSvg("alpha", "alpha", "done", size, Math.round(size * 0.67));
+    const svg = fallbackWolfSvg("alpha", "alpha", "waiting", size, Math.round(size * 0.67));
     svg.classList.add("wolf-emblem");
     return svg;
   }
 
   function fallbackWolfSvg(name, role, memberState, width, height) {
-    const { coat, alpha } = getCoat(name, role);
+    const { coat: baseCoat, alpha } = getCoat(name, role);
     const st = normState(memberState);
-    const poseKey = st === "working" ? "working" : st === "done" ? "done" : "waiting";
+    const coat = st === "dismissed" ? DISMISSED_COAT : baseCoat;
+    const poseKey = st === "working" ? "working" : (st === "done" || st === "dismissed") ? "done" : "waiting";
     const svg = svgEl("svg", {
       class: st === "dismissed" ? "pixel-wolf wolf-dismissed" : "pixel-wolf",
       viewBox: "0 0 24 16",
@@ -1325,7 +1327,7 @@
         const m = membersMap.get(p.agent);
         const alpha = isAlpha(p.agent, m?.role);
         const isBlockPost = p.kind === "blocker" || p.kind === "stall";
-        const st = isBlockPost || (m && blockedSet.has(p.agent) && !isRetired(normState(m.state))) ? "blocked" : m ? normState(m.state) : "done";
+        const st = isBlockPost || (m && blockedSet.has(p.agent) && !isRetired(normState(m.state))) ? "blocked" : m ? normState(m.state) : "waiting";
         const chName = p.channel || "main";
         const isFlash = state.flashSeq === p.seq;
         const row = el("article", `msg-row is-kind-${p.kind || "message"}${isFlash ? " is-flash" : ""}`, null, { id: `post-${p.seq}` });
