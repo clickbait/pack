@@ -588,6 +588,10 @@ span.seq-token { cursor: default; }
 .territory-wolf-card.is-active { stroke: rgba(234, 179, 8, 0.4); }
 .territory-wolf-card.is-selected { stroke: var(--text); fill: rgba(255, 255, 255, 0.06); }
 .territory-wolf-card.is-blocked { stroke: rgba(239, 68, 68, 0.6); }
+.territory-more { cursor: pointer; outline: none; }
+.territory-more-hit { fill: transparent; transition: fill 0.15s var(--ease); }
+.territory-more:hover .territory-more-hit, .territory-more:focus-visible .territory-more-hit { fill: rgba(255, 255, 255, 0.06); }
+.territory-more:hover .territory-sub, .territory-more:focus-visible .territory-sub { fill: var(--text); }
 .territory-wolf-label { fill: var(--muted); font: 500 10px var(--sans); text-anchor: middle; }
 .territory-wolf-label.is-active { fill: var(--text); }
 .territory-wolf-model { fill: var(--faint); font: 8.5px var(--mono); text-anchor: middle; }
@@ -758,3 +762,8 @@ span.seq-token { cursor: default; }
   .member-actions { padding-left: 0; }
   .wolf-pill { max-width: 128px; }
 }
+
+.board-more-bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; margin-bottom: 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius); background: var(--surface); color: var(--muted); }
+.board-more-bar .meta-mono { flex: 1; }
+.board-more-bar .more-btn { display: inline-block; width: auto; padding: 4px 10px; border: 1px solid var(--border); border-radius: var(--radius-ctl); }
+.board-more-bar .more-btn:hover { border-color: var(--border-strong); }

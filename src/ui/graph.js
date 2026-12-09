@@ -238,19 +238,17 @@
     }
     controls.appendChild(seg);
 
+    const toggle = (label, on, flip) => {
+      const b = h("button", `toggle-btn${on ? " is-on" : ""}`, null, { type: "button", "aria-pressed": String(on) });
+      const track = h("span", "toggle-track");
+      track.appendChild(h("span", "toggle-thumb"));
+      b.append(track, document.createTextNode(label));
+      b.addEventListener("click", () => { flip(); ctx.actions.renderView(); });
+      return b;
+    };
+    controls.appendChild(toggle("Hide inactive", Boolean(st.hideInactive), () => { st.hideInactive = !st.hideInactive; }));
     if (st.graphView === "mentions") {
-      const toggle = (label, on, flip) => {
-        const b = h("button", `toggle-btn${on ? " is-on" : ""}`, null, { type: "button", "aria-pressed": String(on) });
-        const track = h("span", "toggle-track");
-        track.appendChild(h("span", "toggle-thumb"));
-        b.append(track, document.createTextNode(label));
-        b.addEventListener("click", () => { flip(); ctx.actions.renderView(); });
-        return b;
-      };
-      controls.append(
-        toggle("Hide inactive", Boolean(st.hideInactive), () => { st.hideInactive = !st.hideInactive; }),
-        toggle("Expand @all", Boolean(st.expandAll), () => { st.expandAll = !st.expandAll; }),
-      );
+      controls.appendChild(toggle("Expand @all", Boolean(st.expandAll), () => { st.expandAll = !st.expandAll; }));
       const pills = h("div", "filter-pills", null, { role: "group", "aria-label": "Edge filter" });
       for (const [id, lbl, cls] of [["all", "All", ""], ["handoffs", "Handoffs", " is-done"], ["blockers", "Blockers", " is-blocker"]]) {
         const on = (st.graphFilter || "all") === id;
@@ -390,9 +388,9 @@
   const BAND = 74;
   const PAD = 32;
 
-  const cardHeight = (n) => {
+  const cardHeight = (n, expanded) => {
     if (n === 0) return HEAD_H + 30;
-    const rows = Math.ceil(Math.min(n, MAX_SHOWN) / 2);
+    const rows = Math.ceil((expanded ? n : Math.min(n, MAX_SHOWN)) / 2);
     return HEAD_H + rows * (SUB_H + SUB_GAP) - SUB_GAP + 14 + (n > MAX_SHOWN ? 18 : 0);
   };
 
@@ -419,7 +417,7 @@
         row.boxes.push(b);
         row.bottom = y + ALPHA_H;
       } else {
-        const hgt = Math.max(...rs.items.map((t) => cardHeight(t.items.length)));
+        const hgt = Math.max(...rs.items.map((t) => cardHeight(t.items.length, t.expanded)));
         let x = cx - rowW(rs.items.length) / 2;
         for (const t of rs.items) {
           const b = { id: t.id, x, y, w: CARD_W, h: hgt, row: idx, thread: t };
@@ -489,10 +487,12 @@
     const poseOf = (name, base) => (blocked.has(name) ? "blocked" : base);
 
     const threads = model.threads.map((t) => {
-      const items = t.items.map((it) => ({ ...it, pose: poseOf(it.name, it.state) }));
-      const anyBlocked = items.some((i) => i.pose === "blocked");
+      const allItems = t.items.map((it) => ({ ...it, pose: poseOf(it.name, it.state) }));
+      const anyBlocked = allItems.some((i) => i.pose === "blocked");
       const status = t.allDone ? "done" : anyBlocked ? "blocked" : t.anyWorking ? "active" : "idle";
-      return { ...t, items, status };
+      // items = visible cards; allItems keeps counters and edge routing complete.
+      const items = st.hideInactive ? allItems.filter((i) => !H.isRetired(i.pose)) : allItems;
+      return { ...t, allItems, items, status, expanded: Boolean(st.expandedTerritories?.has(t.id)) };
     });
     const lay = layoutPack(threads);
     const canvas = buildCanvas(lay.vbW, lay.vbH, "Pack topology: alpha and workstream territories", zoomUi);
@@ -504,7 +504,7 @@
 
     const alphaMember = model.alpha || { name: "alpha", role: "alpha", state: "working" };
     const memberBox = new Map([[alphaMember.name, "__alpha__"]]);
-    for (const t of threads) for (const it of t.items) memberBox.set(it.name, t.id);
+    for (const t of threads) for (const it of t.allItems) memberBox.set(it.name, t.id);
 
     // Edges
     const edgeSpecs = [];
@@ -593,7 +593,7 @@
       );
       // Live counters
       const count = { working: 0, waiting: 0, done: 0, blocked: 0 };
-      for (const t of threads) for (const it of t.items) {
+      for (const t of threads) for (const it of t.allItems) {
         if (it.pose === "blocked") count.blocked += 1;
         else if (it.pose === "working") count.working += 1;
         else if (it.pose === "done" || it.pose === "dismissed") count.done += 1;
@@ -646,8 +646,8 @@
         s("line", { x1: b.x + 14, y1: b.y + HEAD_H - 6, x2: b.x + b.w - 14, y2: b.y + HEAD_H - 6, stroke: "rgba(255,255,255,0.05)" }),
       );
 
-      const shown = t.items.slice(0, MAX_SHOWN);
-      if (!shown.length) g.appendChild(s("text", { class: "territory-sub", x: b.cx, y: b.y + HEAD_H + 14, "text-anchor": "middle", fill: C.faint, "font-size": 11 }, "No members yet"));
+      const shown = t.expanded ? t.items : t.items.slice(0, MAX_SHOWN);
+      if (!shown.length) g.appendChild(s("text", { class: "territory-sub", x: b.cx, y: b.y + HEAD_H + 14, "text-anchor": "middle", fill: C.faint, "font-size": 11 }, t.allItems.length ? "All retired" : "No members yet"));
       shown.forEach((it, idx) => {
         const rowI = Math.floor(idx / 2);
         const inRow = Math.min(2, shown.length - rowI * 2);
@@ -682,7 +682,21 @@
         g.appendChild(mg);
       });
       if (t.items.length > MAX_SHOWN) {
-        g.appendChild(s("text", { class: "territory-sub", x: b.cx, y: b.y + b.h - 10, "text-anchor": "middle", fill: C.muted, "font-family": MONO, "font-size": 10 }, `+${t.items.length - MAX_SHOWN} more`));
+        const label = t.expanded ? "Show fewer" : `+${t.items.length - MAX_SHOWN} more`;
+        const more = s("g", { class: "territory-more", role: "button", tabindex: 0, cursor: "pointer", "aria-expanded": String(t.expanded), "aria-label": `${label} in ${t.title}` });
+        more.append(
+          s("rect", { class: "territory-more-hit", x: b.cx - 60, y: b.y + b.h - 24, width: 120, height: 20, rx: 6, fill: "transparent" }),
+          s("text", { class: "territory-sub", x: b.cx, y: b.y + b.h - 10, "text-anchor": "middle", fill: C.muted, "font-family": MONO, "font-size": 10 }, label),
+        );
+        const flip = (e) => {
+          e.stopPropagation();
+          const set = st.expandedTerritories || (st.expandedTerritories = new Set());
+          if (set.has(t.id)) set.delete(t.id); else set.add(t.id);
+          ctx.actions.renderView();
+        };
+        more.addEventListener("click", flip);
+        more.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(e); } });
+        g.appendChild(more);
       }
       g.addEventListener("mouseenter", () => applyFocus(t.id));
       nodes.set(t.id, g);
@@ -709,7 +723,6 @@
   const ALPHA_PILL_W = 196;
   const ALPHA_PILL_H = 44;
   const NODE_STEP = 212;
-  const TIER_CAP = 5;
   const TIER_GAP = 132;
   const ARC_DEPTH = 56;
 
@@ -723,6 +736,7 @@
 
   function layoutMentions(focal, workers) {
     const n = workers.length;
+    const TIER_CAP = n > 15 ? 8 : n > 10 ? 6 : 5;
     const tiers = Math.max(1, Math.ceil(n / TIER_CAP));
     const counts = Array.from({ length: tiers }, (_, k) => Math.floor(n / tiers) + (k < n % tiers ? 1 : 0));
     const widest = Math.max(1, ...counts);

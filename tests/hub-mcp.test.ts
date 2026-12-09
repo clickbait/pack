@@ -1861,4 +1861,211 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       await mcpServer.close();
     }
   });
+
+  it("keeps MCP payloads lean for 30 workers and 30 tasks and rejects unknown or negative options", async () => {
+    const mcpServer = createPackMcpServer(client);
+    const mcpClient = new Client({ name: "t3-pack-scale-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    const call = (name: string, args: Record<string, unknown>) => mcpClient.callTool({ name, arguments: args });
+    const json = async <T = Record<string, any>>(name: string, args: Record<string, unknown>): Promise<T> => {
+      const res = await call(name, args);
+      expect(res.isError, `${name} ${JSON.stringify(args)}`).toBeFalsy();
+      return parseToolJson<T>(res);
+    };
+
+    try {
+      const sessionId: string = (await json("pack_session", { action: "create", title: "Scale MCP" })).session.id;
+      await json("pack_join", { sessionId, name: "alpha", role: "alpha" });
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const workers = Array.from({ length: 30 }, (_, i) => `worker-${pad(i + 1)}`);
+      for (const [i, name] of workers.entries()) {
+        await json("pack_join", { sessionId, name, brief: `Own src/w${pad(i + 1)}/`, owns: [`src/w${pad(i + 1)}/`] });
+      }
+      for (let d = 1; d <= 22; d++) {
+        await json("pack_post", { sessionId, agent: "alpha", text: `[decision] Contract ${d}` });
+      }
+
+      // batch_create: lean, no full tasks echo
+      const batch = await json("pack_task", {
+        op: "batch_create",
+        sessionId,
+        items: Array.from({ length: 30 }, (_, k) => ({
+          id: `S${pad(k + 1)}`,
+          title: `Step ${k + 1}`,
+          description: `Details for step ${k + 1}`,
+          assignees: [workers[k]],
+          ...(k > 0 ? { blockedBy: [`S${pad(k)}`] } : {}),
+        })),
+      });
+      expect(batch.tasks).toBeUndefined();
+      expect(batch.created).toHaveLength(30);
+      expect(batch.summary.total).toBe(30);
+
+      const created = await json("pack_task", { op: "create", sessionId, id: "EXTRA", title: "Extra", description: "x" });
+      expect(created.tasks).toBeUndefined();
+      expect(created.task.id).toBe("EXTRA");
+      expect(created.summary.total).toBe(31);
+
+      const claimed = await json("pack_task", { op: "claim", sessionId, taskId: "S01", member: "worker-02" });
+      expect(claimed.tasks).toBeUndefined();
+      expect(claimed.task.assignees).toEqual(["worker-01", "worker-02"]);
+      expect(claimed.summary).toBeDefined();
+
+      const unclaimed = await json("pack_task", { op: "unclaim", sessionId, taskId: "S01", member: "worker-02" });
+      expect(unclaimed.tasks).toBeUndefined();
+      expect(unclaimed.task.assignees).toEqual(["worker-01"]);
+
+      const updated = await json("pack_task", { op: "update", sessionId, taskId: "S01", status: "done" });
+      expect(updated.tasks).toBeUndefined();
+      expect(updated.task.status).toBe("done");
+      expect(updated.unblockedTasks.map((t: { id: string }) => t.id)).toEqual(["S02"]);
+      expect(updated.summary.counts.done).toBe(1);
+
+      const deleted = await json("pack_task", { op: "delete", sessionId, taskId: "EXTRA" });
+      expect(deleted.tasks).toBeUndefined();
+      expect(deleted.deletedId).toBe("EXTRA");
+      expect(deleted.summary.total).toBe(30);
+
+      const fullList = await json("pack_task", { op: "list", sessionId });
+      expect(fullList.tasks).toHaveLength(30);
+      expect(fullList.tasks[0].description).toBeDefined();
+      const compactList = await json("pack_task", { op: "list", sessionId, compact: true });
+      expect(compactList.tasks).toHaveLength(30);
+      for (const t of compactList.tasks) {
+        expect(t.description).toBeUndefined();
+        expect(t.title).toBeDefined();
+      }
+
+      // set_state / dismiss lean delta
+      const leanKeys = ["roster", "tasks", "channels", "decisions", "ownershipMap"];
+      for (let i = 0; i < 10; i++) {
+        const delta = await json("pack_status", { sessionId, action: "dismiss", name: workers[i] });
+        expect(delta.updatedMember.state).toBe("dismissed");
+        expect(delta.states[workers[i]]).toBe("dismissed");
+        expect(delta.taskSummary.total).toBe(30);
+        expect(typeof delta.activeBlockersCount).toBe("number");
+        for (const k of leanKeys) expect(delta[k], `dismiss omits ${k}`).toBeUndefined();
+      }
+      const setState = await json("pack_status", { sessionId, action: "set_state", name: workers[10], state: "done" });
+      expect(setState.updatedMember).toMatchObject({ name: workers[10], state: "done" });
+      expect(Object.keys(setState.states)).toHaveLength(31);
+      expect(setState.taskSummary.total).toBe(30);
+      expect(typeof setState.activeBlockersCount).toBe("number");
+      expect(setState.sessionId).toBe(sessionId);
+      for (const k of leanKeys) expect(setState[k], `set_state omits ${k}`).toBeUndefined();
+      await json("pack_status", { sessionId, action: "set_state", name: workers[11], state: "waiting" });
+
+      // get with compact + activeOnly + decisionsLimit
+      const lean = await json("pack_status", { sessionId, compact: true, activeOnly: true, decisionsLimit: 5 });
+      expect(lean.tasks).toBeUndefined();
+      expect(lean.taskSummary.total).toBe(30);
+      expect(Object.keys(lean.states)).toHaveLength(31);
+      const activeNames = lean.roster.map((m: { name: string }) => m.name);
+      expect(activeNames).toHaveLength(31 - 11); // alpha + 19 working + 1 waiting
+      expect(activeNames).not.toContain(workers[0]);
+      expect(activeNames).not.toContain(workers[10]);
+      expect(activeNames).toContain(workers[11]);
+      for (const m of lean.roster) {
+        expect(m.brief).toBeUndefined();
+        expect(["working", "waiting"]).toContain(m.state);
+      }
+      expect(lean.decisions).toHaveLength(5);
+      expect(lean.decisionsTotal).toBe(22);
+
+      const full = await json("pack_status", { sessionId });
+      expect(full.roster).toHaveLength(31);
+      expect(full.roster.find((m: { name: string }) => m.name === workers[20]).brief).toContain("src/w21/");
+      expect(full.tasks).toHaveLength(30);
+      expect(full.decisions).toHaveLength(20); // default limit
+      expect(full.decisionsTotal).toBe(22);
+      const all = await json("pack_status", { sessionId, decisionsLimit: 0 });
+      expect(all.decisions).toHaveLength(22);
+
+      // Hub REST stays backward compatible: mutations still return the full tasks array.
+      const rest = await client.updateTask(sessionId, "S02", { status: "in_progress" });
+      expect(rest.tasks).toHaveLength(30);
+
+      // $vibesec strict schemas
+      for (const [name, args] of [
+        ["pack_status", { sessionId, decisionsLimit: -1 }],
+        ["pack_status", { sessionId, decisionsLimit: 1.5 }],
+        ["pack_status", { sessionId, unknownKey: true }],
+        ["pack_status", { sessionId, includeTasks: true }],
+        ["pack_task", { op: "list", sessionId, unknownKey: true }],
+        ["pack_task", { op: "batch_create", sessionId, items: [{ title: "x", sneaky: 1 }] }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const res = await call(name, args);
+        expect(res.isError, `${name} must reject ${JSON.stringify(args)}`).toBe(true);
+      }
+      expect((await json("pack_task", { op: "list", sessionId })).tasks).toHaveLength(30);
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
+    }
+  });
+
+  it("scales the Pack Board UI to 30+ members (16 coats, Pack view expansion, adaptive tiers, board paging)", () => {
+    const uiDir = path.join(REPO_ROOT, "src", "ui");
+    const wolvesText = fs.readFileSync(path.join(uiDir, "wolves.js"), "utf8");
+    const sandbox: Record<string, unknown> = { window: {} };
+    vm.runInNewContext(wolvesText, sandbox);
+    const wolves = (sandbox.window as { PackWolves: { getCoat: (n: string, r?: string) => { paletteName: string; alpha: boolean } } }).PackWolves;
+    const coats = new Set<string>();
+    for (let i = 1; i <= 400; i++) {
+      const c = wolves.getCoat(`worker-${i}`);
+      expect(c.alpha).toBe(false);
+      coats.add(c.paletteName);
+    }
+    expect(coats.size).toBe(16);
+    expect(wolves.getCoat("alpha").paletteName).toBe("Timber Silver");
+    const thirty = new Set(Array.from({ length: 30 }, (_, i) => wolves.getCoat(`worker-${i + 1}`).paletteName));
+    expect(thirty.size).toBeGreaterThanOrEqual(10);
+
+    const graphText = fs.readFileSync(path.join(uiDir, "graph.js"), "utf8");
+    // Hide inactive is built before the Mentions-only branch so the Pack view gets it too.
+    const hideIdx = graphText.indexOf('toggle("Hide inactive"');
+    const mentionsIdx = graphText.indexOf('if (st.graphView === "mentions")', graphText.indexOf("const toggle ="));
+    expect(hideIdx).toBeGreaterThan(0);
+    expect(mentionsIdx).toBeGreaterThan(hideIdx);
+    expect(graphText).toContain("territory-more");
+    expect(graphText).toContain('"Show fewer"');
+    expect(graphText).toContain("more`");
+    expect(graphText).toContain("expandedTerritories");
+    expect(graphText).toContain("aria-expanded");
+    expect(graphText).toContain("All retired");
+    const tierLine = graphText.match(/const TIER_CAP = [^;]+;/);
+    expect(tierLine).toBeTruthy();
+    const tierCap = (n: number) => vm.runInNewContext(`${tierLine![0]} TIER_CAP;`, { n }) as number;
+    expect([tierCap(5), tierCap(10), tierCap(11), tierCap(15), tierCap(16), tierCap(31)]).toEqual([5, 5, 6, 6, 8, 8]);
+
+    const appText = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+    expect(appText).toContain("function scheduleRender()");
+    expect(appText).toContain("requestAnimationFrame");
+    expect(appText).toContain("boardVisibleLimit: 80");
+    expect(appText).toContain("expandedTerritories: new Set()");
+    expect(appText).toContain("Load earlier");
+    expect(appText).toContain("Show all");
+    expect(appText).not.toContain("threads.slice(0, 6)");
+    // SSE handler routes every live render through the rAF coalescer.
+    const sseFn = appText.match(/function handleSse\(eventType, raw\) \{[\s\S]*?\n  \}/);
+    expect(sseFn).toBeTruthy();
+    expect(sseFn![0]).not.toContain("renderView()");
+    expect(sseFn![0]).toContain("scheduleRender()");
+    for (const uiFile of ["app.js", "graph.js", "wolves.js", "styles.css"]) {
+      const text = fs.readFileSync(path.join(uiDir, uiFile), "utf8");
+      expect(text, `${uiFile} innerHTML`).not.toContain("innerHTML");
+      expect(text, `${uiFile} dashes/curly`).not.toMatch(DASH_OR_CURLY_RE);
+      expect(text, `${uiFile} banned words`).not.toMatch(BANNED_UNSLOP_WORDS_RE);
+      expect(text, `${uiFile} legacy jargon`).not.toMatch(LEGACY_JARGON_RE);
+      if (uiFile.endsWith(".js")) {
+        expect(text).not.toContain(".style.");
+        expect(text).not.toMatch(/\beval\s*\(/);
+      }
+    }
+    expect(appText).not.toMatch(/\b(POST|PATCH|DELETE)\b/);
+    const kanbanText = fs.readFileSync(path.join(uiDir, "kanban.js"), "utf8");
+    expect(kanbanText).not.toMatch(/\b(POST|PATCH|DELETE)\b/);
+    for (const assign of appText.match(/href\s*:\s*[^,}\n]+/g) ?? []) expect(assign).toBe("href: deepLink");
+  });
 });

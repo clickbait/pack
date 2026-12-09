@@ -1159,4 +1159,129 @@ describe("PackStore & security sanitization", () => {
     expect(reloaded.task.status).toBe("done");
     expect(reloaded.task.lastPostSeq).toBe(1);
   });
+
+  it("scales to 30 workers and 30 chained/diamond tasks with DAG unblocking and retirement exclusion", () => {
+    const session = store.createSession({ id: "scale-30", title: "Scale 30" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const workers = Array.from({ length: 30 }, (_, i) => `worker-${pad(i + 1)}`);
+    for (const [i, name] of workers.entries()) {
+      store.joinMember(session.id, { name, threadId: `t-${name}`, owns: [`src/w${pad(i + 1)}/`] });
+    }
+    expect(Object.keys(store.getSession(session.id).members)).toHaveLength(31);
+
+    // S01 root; S02-S15 fan out from S01; S16-S29 each join two fan-out cards (diamonds); S30 joins all of S16-S29.
+    const id = (n: number) => `S${pad(n)}`;
+    const items = Array.from({ length: 30 }, (_, k) => {
+      const n = k + 1;
+      const blockedBy = n === 1 ? undefined
+        : n <= 15 ? [id(1)]
+        : n <= 29 ? [id(n - 14), id(n === 29 ? 2 : n - 13)]
+        : Array.from({ length: 14 }, (_, j) => id(16 + j));
+      return { id: id(n), title: `Step ${n}`, assignees: [workers[k]], ...(blockedBy ? { blockedBy } : {}) };
+    }).reverse(); // forward refs inside one batch must resolve
+    const batch = store.batchCreateTasks(session.id, { items });
+    expect(batch.created).toHaveLength(30);
+    expect(batch.summary.total).toBe(30);
+    expect(batch.summary.readyIds).toEqual([id(1)]);
+    expect(batch.summary.blockedIds).toHaveLength(29);
+
+    expect(() => store.updateTask(session.id, id(1), { blockedBy: [id(30)] })).toThrowError(/cycle/i);
+
+    const done1 = store.updateTask(session.id, id(1), { status: "done" });
+    expect(done1.unblockedTasks?.map((t) => t.id).sort()).toEqual(Array.from({ length: 14 }, (_, j) => id(j + 2)));
+
+    // S16 needs S02 + S03: finishing S02 alone must not unblock it.
+    const done2 = store.updateTask(session.id, id(2), { status: "done" });
+    expect(done2.unblockedTasks ?? []).toEqual([]);
+    const done3 = store.updateTask(session.id, id(3), { status: "done" });
+    expect(done3.unblockedTasks?.map((t) => t.id).sort()).toEqual([id(16)]); // S29 still waits on S15
+    for (let n = 4; n <= 15; n++) store.updateTask(session.id, id(n), { status: "done" });
+    for (let n = 16; n <= 28; n++) {
+      expect(store.updateTask(session.id, id(n), { status: "done" }).unblockedTasks ?? []).toEqual([]);
+    }
+    const done29 = store.updateTask(session.id, id(29), { status: "done" });
+    expect(done29.unblockedTasks?.map((t) => t.id)).toEqual([id(30)]);
+    expect(done29.summary.readyIds).toEqual([id(30)]);
+    expect(done29.summary.counts.done).toBe(29);
+
+    // Retire workers 1-10 (dismissed) and 11-15 (done).
+    for (let i = 0; i < 10; i++) store.updateMember(session.id, workers[i], { state: "dismissed" });
+    for (let i = 10; i < 15; i++) store.updateMember(session.id, workers[i], { state: "done" });
+    const ownership = getOwnershipMap(store.getSession(session.id));
+    expect(Object.keys(ownership).sort()).toEqual(workers.slice(15));
+
+    const all = store.createPost(session.id, { agent: "alpha", text: "@all wave 3 starts" });
+    const woken = all.wakeTargets.map((t) => t.name).sort();
+    expect(woken).toEqual(workers.slice(10)); // dismissed excluded, done still reachable
+    expect(woken).not.toContain("alpha");
+  });
+
+  it("serves cached sessions as isolated clones and reloads after external edit or deletion", () => {
+    const session = store.createSession({ id: "cache-test", title: "Cache Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+
+    const first = store.getSession(session.id);
+    first.title = "mutated in caller";
+    first.members.alpha.state = "dismissed";
+    first.posts.push({ seq: 999 } as never);
+    const second = store.getSession(session.id);
+    expect(second.title).toBe("Cache Test");
+    expect(second.members.alpha.state).toBe("working");
+    expect(second.posts).toHaveLength(0);
+    expect(second).not.toBe(store.getSession(session.id));
+
+    // External edit (different size) must invalidate the stat-keyed cache.
+    const sessionFile = path.join(tempDir, "sessions", `${session.id}.json`);
+    const raw = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+    raw.title = "Edited outside the store";
+    fs.writeFileSync(sessionFile, JSON.stringify(raw, null, 2));
+    expect(store.getSession(session.id).title).toBe("Edited outside the store");
+
+    // Same size, newer mtime also invalidates.
+    raw.title = "Edited outside the storE";
+    fs.writeFileSync(sessionFile, JSON.stringify(raw, null, 2));
+    const future = new Date(Date.now() + 5_000);
+    fs.utimesSync(sessionFile, future, future);
+    expect(store.getSession(session.id).title).toBe("Edited outside the storE");
+
+    // Externally deleted index.json is rebuilt from session files.
+    const indexFile = path.join(tempDir, "index.json");
+    expect(store.listSessions().sessions.map((s) => s.id)).toContain(session.id);
+    fs.unlinkSync(indexFile);
+    expect(store.listSessions().sessions.map((s) => s.id)).toContain(session.id);
+    expect(fs.existsSync(indexFile)).toBe(true);
+
+    // Externally deleted session file is reported as missing, not served from cache.
+    fs.unlinkSync(sessionFile);
+    expect(() => store.getSession(session.id)).toThrowError(/not found/i);
+  });
+
+  it("skips index.json rewrites on lastReadSeq-only updates while still saving the session", () => {
+    const session = store.createSession({ id: "idx-skip", title: "Index Skip" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "reader" });
+    store.createPost(session.id, { agent: "alpha", text: "one" });
+    store.createPost(session.id, { agent: "alpha", text: "two" });
+
+    const indexFile = path.join(tempDir, "index.json");
+    const sessionFile = path.join(tempDir, "sessions", `${session.id}.json`);
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(indexFile, past, past);
+    const before = { text: fs.readFileSync(indexFile, "utf8"), mtimeMs: fs.statSync(indexFile).mtimeMs };
+
+    store.readPosts(session.id, { agent: "reader" });
+    expect(JSON.parse(fs.readFileSync(sessionFile, "utf8")).members.reader.lastReadSeq).toBe(2);
+    expect(fs.readFileSync(indexFile, "utf8")).toBe(before.text);
+    expect(fs.statSync(indexFile).mtimeMs).toBe(before.mtimeMs);
+
+    store.updateMember(session.id, "reader", { lastReadSeq: 1 });
+    expect(JSON.parse(fs.readFileSync(sessionFile, "utf8")).members.reader.lastReadSeq).toBe(1);
+    expect(fs.readFileSync(indexFile, "utf8")).toBe(before.text);
+    expect(fs.statSync(indexFile).mtimeMs).toBe(before.mtimeMs);
+
+    // Any other field still refreshes the index.
+    store.updateMember(session.id, "reader", { lastReadSeq: 2, state: "done" });
+    expect(fs.statSync(indexFile).mtimeMs).not.toBe(before.mtimeMs);
+  });
 });

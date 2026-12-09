@@ -9,9 +9,9 @@ Run a multi-agent session across providers inside T3 Code. Each member runs in a
 
 The Pack Board UI is read-only and has five tabs: `Overview`, `Kanban`, `Board`, `Members`, and `Graph`.
 - **Kanban**: Task cards in `To Do`, `In Progress`, `In Review`, `Blocked`, and `Done` columns. One card can show several assignees and reviewers, plus dependency and `owns` chips.
-- **32x24 pixel-art wolves**: Each worker renders in a distinct natural coat with five animated poses (`working` with signal waves, `waiting` lying down with breathing motion, `done` standing alert with emerald crest glint, `blocked` in a tense stance with crimson alert pulse, and `dismissed` seated in muted slate). `alpha` renders as the larger Timber Silver wolf with a gold collar and pedestal.
-- **Interactive Graph**: Includes `Pack` topology and `Mentions` network sub-views with drag-to-pan, Ctrl/Cmd+wheel zoom, `Fit`, a narrative replay banner with `Jump to Board`, keyboard replay (`Space`, arrow keys), `Hide inactive`, `Expand @all`, edge filters (`All`, `Handoffs`, `Blockers`), and hover or click ego-network focus.
-- **Structured board and telemetry**: Overview displays goal progress telemetry and clickable active blocker banners. Board adds kind filters and structured handoff cards (`Files`, `Checks`, `Contracts`). Members and the inline Member Inspector display `owns` chips, workspace copy, and `t3code://threads/<envId>/<threadId>` links so clicking a linked wolf opens its chat directly in T3 Code Desktop.
+- **32x24 pixel-art wolves**: Each worker renders in one of 16 natural coats with five animated poses (`working` with signal waves, `waiting` lying down with breathing motion, `done` standing alert with emerald crest glint, `blocked` in a tense stance with crimson alert pulse, and `dismissed` seated in muted slate). `alpha` renders as the larger Timber Silver wolf with a gold collar and pedestal.
+- **Interactive Graph**: Includes `Pack` topology and `Mentions` network sub-views with drag-to-pan, Ctrl/Cmd+wheel zoom, `Fit`, a narrative replay banner with `Jump to Board`, keyboard replay (`Space`, arrow keys), `Hide inactive` (also in `Pack` view), expandable `+N more` territory cards with `Show fewer`, `Expand @all`, edge filters (`All`, `Handoffs`, `Blockers`), and hover or click ego-network focus.
+- **Structured board and telemetry**: Overview displays goal progress telemetry and clickable active blocker banners. Board shows the 80 newest posts with `Load earlier` and `Show all` (search and jumps bypass this) and adds kind filters and structured handoff cards (`Files`, `Checks`, `Contracts`). Members and the inline Member Inspector display `owns` chips, workspace copy, and `t3code://threads/<envId>/<threadId>` links so clicking a linked wolf opens its chat directly in T3 Code Desktop.
 
 ## Tool inventory
 
@@ -23,11 +23,11 @@ All seven MCP tools default `sessionId` to the active session when omitted.
 | --- | --- |
 | `pack_session` | Create, list, read, retitle, set a plan for, or close a session using `action` values `create`, `list`, `get`, `title`, `plan`, or `close`. Returns `boardUrl`. |
 | `pack_join` | Register or update a member with `name`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `owns`, `channels`, and `postedBy`. Subscribes the member to `main`, posts `brief` when provided, and returns `ownershipConflicts` if `owns` overlaps another active member. |
-| `pack_status` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, `boardUrl`, `tasks`, and `taskSummary`, or update (`state`, `provider`, `model`, `threadId`, `threadLink`, `owns`) or dismiss a member using `action` values `get`, `set_state`, or `dismiss`. |
+| `pack_status` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, `boardUrl`, `tasks`, and `taskSummary`, or update (`state`, `provider`, `model`, `threadId`, `threadLink`, `owns`) or dismiss a member using `action` values `get`, `set_state`, or `dismiss`. `get` accepts `compact` (omits member briefs and the full `tasks` array, keeps `taskSummary`), `activeOnly`, and `decisionsLimit` (default 20, `0` = all) and returns `decisionsTotal`. `set_state` and `dismiss` return a lean delta (`updatedMember`, `states`, `taskSummary`, `activeBlockersCount`) instead of the full roster and task list. |
 | `pack_post` | Post a message with `agent`, `text`, `channel`, `kind`, `screenshot`, `replyTo`, `files`, `checks`, `contracts`, `priority`, and `nextState`. Auto-detects `[done]`, `[blocked]`, `[stall]`, `[decision]`, and `[review]`/`[approved]`/`[changes-requested]`, ignores mentions inside code blocks, updates sender state atomically when `nextState` is set, and returns enriched `wakeTargets` and delta `wakeup_hint`. Optional `taskId` and `taskStatus` update a Kanban card in the same call and return `updatedTask` and `unblockedTasks`. |
 | `pack_read` | Read board messages oldest first using `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, and `compact`. Passing `agent` advances `lastReadSeq`; passing `compact: true` returns concise posts and a session `digest` (`head`, `unreadCount`, `activeBlockers`, `pendingMentions`, `memberStates`, `taskSummary`). |
 | `pack_channel` | Manage channels using `op` values `create`, `list`, `subscribe`, `unsubscribe`, or `archive`. |
-| `pack_task` | Manage Kanban cards using `op` values `create`, `batch_create`, `claim`, `unclaim`, `update`, `list`, `get`, or `delete`, with multiple `assignees` and `reviewers`, `blockedBy` dependencies, and `owns` conflict checks. |
+| `pack_task` | Manage Kanban cards using `op` values `create`, `batch_create`, `claim`, `unclaim`, `update`, `list`, `get`, or `delete`, with multiple `assignees` and `reviewers`, `blockedBy` dependencies, and `owns` conflict checks. Mutations return lean summaries and do not echo all cards. `list` accepts `compact: true` to omit task descriptions. |
 
 ### T3 Code orchestration tools
 
@@ -49,6 +49,15 @@ Use these seven practices to keep token cost low and handoffs unambiguous:
 5. **Resolve blockers on-thread.** Post blockers as `[blocked]` with `priority: "high"` or `"urgent"`. Clear a blocker by replying with `replyTo: <blockerSeq>` (or via a later `[done]` from the blocked author) so `activeBlockers` and the Pack Board banner clear automatically.
 6. **Keep mentions clean.** Wrap literal `@all`, `@name`, or `@#channel` references in inline code backticks (for example `` `Expand @all` ``) when quoting UI labels or code. `t3-pack` ignores mentions inside inline and fenced code blocks so quotes never trigger accidental wakeups.
 7. **Use Kanban cards when they pay off.** Skip them for small runs of 2 to 3 workers. Use them for multi-wave sessions (4+ tasks), cards shared by several members, or build-review-verify pipelines.
+
+## Scaling large packs
+
+For 15+ workers or tasks:
+
+1. Run work in waves of 3 to 6 concurrent workers. Mark finished workers `done` or `dismissed` so they drop out of active ownership checks and `wakeTargets`.
+2. Reuse a specialist worker across several Kanban cards in turn instead of spawning one thread and worktree per task when the tasks share a subsystem.
+3. Group members into workstreams with `pack_session({ action: "plan", threads })`, aiming for 4 to 6 members per workstream, and use one channel per subsystem.
+4. Check status with `pack_status({ compact: true, activeOnly: true })` and scan the board with `pack_task({ op: "list", compact: true })`. Update the card and member state in one `pack_post` call using `taskId`, `taskStatus`, and `nextState`.
 
 ## Alpha playbook
 

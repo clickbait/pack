@@ -339,17 +339,33 @@ const nowIso = (): string => new Date().toISOString();
 const readJson = <T>(p: string): T | null => (fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, "utf8")) as T) : null);
 const addUnique = (list: string[], value: string): void => { if (!list.includes(value)) list.push(value); };
 
+const ATOMIC_RENAME_RETRIES = 10;
+
+interface FileStatKey {
+  mtimeMs: number;
+  size: number;
+}
+
+function statFile(filePath: string): FileStatKey | null {
+  try {
+    const st = fs.statSync(filePath);
+    return { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return null;
+  }
+}
+
 function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < ATOMIC_RENAME_RETRIES; i++) {
       try { fs.renameSync(tmp, filePath); return; } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if ((code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") || i === 4) throw err;
-        // Brief sync retry for transient Windows file locks.
-        const until = Date.now() + 10 * (i + 1);
+        if ((code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") || i === ATOMIC_RENAME_RETRIES - 1) throw err;
+        // Brief sync retry with capped backoff for transient Windows file locks.
+        const until = Date.now() + Math.min(25, 5 * (i + 1));
         while (Date.now() < until) { /* wait */ }
       }
     }
@@ -444,6 +460,8 @@ export class PackStore {
   readonly dataDir: string;
   readonly sessionsDir: string;
   readonly indexPath: string;
+  private readonly sessionCache = new Map<string, { mtimeMs: number; size: number; session: Session }>();
+  private indexCache: { mtimeMs: number; size: number; index: PackIndex } | null = null;
 
   constructor(dataDir?: string) {
     this.dataDir = path.resolve(dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"));
@@ -460,24 +478,70 @@ export class PackStore {
     return target;
   }
 
+  private readSessionCached(id: string): Session | null {
+    const filePath = this.sessionPath(id);
+    const st = statFile(filePath);
+    if (!st) {
+      this.sessionCache.delete(id);
+      return null;
+    }
+    const cached = this.sessionCache.get(id);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return structuredClone(cached.session);
+    }
+    const session = readJson<Session>(filePath);
+    if (!session) {
+      this.sessionCache.delete(id);
+      return null;
+    }
+    if (!Array.isArray(session.tasks)) session.tasks = [];
+    if (typeof session.taskSeq !== "number" || !Number.isInteger(session.taskSeq) || session.taskSeq < 0) {
+      session.taskSeq = 0;
+    }
+    this.sessionCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, session: structuredClone(session) });
+    return session;
+  }
+
   private loadIndex(): PackIndex {
-    const existing = readJson<PackIndex>(this.indexPath);
-    if (existing && Array.isArray(existing.sessions)) return existing;
+    const st = statFile(this.indexPath);
+    if (st && this.indexCache && this.indexCache.mtimeMs === st.mtimeMs && this.indexCache.size === st.size) {
+      return structuredClone(this.indexCache.index);
+    }
+    if (!st) {
+      this.indexCache = null;
+    } else {
+      const existing = readJson<PackIndex>(this.indexPath);
+      if (existing && Array.isArray(existing.sessions)) {
+        this.indexCache = { mtimeMs: st.mtimeMs, size: st.size, index: structuredClone(existing) };
+        return existing;
+      }
+      this.indexCache = null;
+    }
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     const sessions = fs.readdirSync(this.sessionsDir)
       .filter((f) => f.endsWith(".json") && SESSION_ID_RE.test(f.slice(0, -5)))
-      .map((f) => readJson<Session>(this.sessionPath(f.slice(0, -5))))
+      .map((f) => this.readSessionCached(f.slice(0, -5)))
       .filter((s): s is Session => Boolean(s?.id))
       .map(buildSummary)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const activeSessionId = sessions.find((s) => s.status === "active")?.id ?? sessions[0]?.id ?? null;
     const index: PackIndex = { activeSessionId, sessions, updatedAt: nowIso() };
     writeJsonAtomic(this.indexPath, index);
+    const writtenStat = statFile(this.indexPath);
+    this.indexCache = writtenStat ? { mtimeMs: writtenStat.mtimeMs, size: writtenStat.size, index: structuredClone(index) } : null;
     return index;
   }
 
-  private saveSession(session: Session, setActive?: boolean): void {
-    writeJsonAtomic(this.sessionPath(session.id), session);
+  private saveSession(session: Session, setActive?: boolean, updateIndex = true): void {
+    const filePath = this.sessionPath(session.id);
+    writeJsonAtomic(filePath, session);
+    const st = statFile(filePath);
+    if (st) {
+      this.sessionCache.set(session.id, { mtimeMs: st.mtimeMs, size: st.size, session: structuredClone(session) });
+    } else {
+      this.sessionCache.delete(session.id);
+    }
+    if (!updateIndex && fs.existsSync(this.indexPath)) return;
     const index = this.loadIndex();
     const summary = buildSummary(session);
     const idx = index.sessions.findIndex((s) => s.id === session.id);
@@ -486,6 +550,8 @@ export class PackStore {
     if (setActive === true || index.activeSessionId === null) index.activeSessionId = session.id;
     index.updatedAt = nowIso();
     writeJsonAtomic(this.indexPath, index);
+    const idxStat = statFile(this.indexPath);
+    this.indexCache = idxStat ? { mtimeMs: idxStat.mtimeMs, size: idxStat.size, index: structuredClone(index) } : null;
   }
 
   private findMemberKey(s: Session, name: string): string | undefined {
@@ -537,7 +603,10 @@ export class PackStore {
   resolveSessionId(id?: string): string {
     if (id?.trim() && id.trim() !== "active") {
       const safeId = sanitizeSessionId(id);
-      if (!fs.existsSync(this.sessionPath(safeId))) throw new PackStoreError(`Session not found: ${safeId}`, 404);
+      if (!fs.existsSync(this.sessionPath(safeId))) {
+        this.sessionCache.delete(safeId);
+        throw new PackStoreError(`Session not found: ${safeId}`, 404);
+      }
       return safeId;
     }
     const index = this.loadIndex();
@@ -550,12 +619,8 @@ export class PackStore {
 
   getSession(id?: string): Session {
     const resolvedId = this.resolveSessionId(id);
-    const session = readJson<Session>(this.sessionPath(resolvedId));
+    const session = this.readSessionCached(resolvedId);
     if (!session) throw new PackStoreError(`Session not found: ${resolvedId}`, 404);
-    if (!Array.isArray(session.tasks)) session.tasks = [];
-    if (typeof session.taskSeq !== "number" || !Number.isInteger(session.taskSeq) || session.taskSeq < 0) {
-      session.taskSeq = 0;
-    }
     return session;
   }
 
@@ -642,9 +707,15 @@ export class PackStore {
       for (const ch of next) addUnique(ensureChannel(session, ch, member.name, ts).subscribers, member.name);
       member.channels = next;
     }
+    const lastReadOnly = patch.lastReadSeq !== undefined &&
+      patch.state === undefined &&
+      patch.threadLink === undefined &&
+      patch.owns === undefined &&
+      patch.channels === undefined &&
+      MEMBER_STRING_KEYS.every((k) => patch[k] === undefined);
     member.updatedAt = ts;
-    session.updatedAt = ts;
-    this.saveSession(session);
+    if (!lastReadOnly) session.updatedAt = ts;
+    this.saveSession(session, undefined, !lastReadOnly);
     return member;
   }
 
@@ -743,7 +814,7 @@ export class PackStore {
       const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly;
       const next = posts.length > 0 ? Math.max(reader.lastReadSeq, posts[posts.length - 1].seq)
         : isUnfiltered ? Math.max(reader.lastReadSeq, session.head) : reader.lastReadSeq;
-      if (next !== reader.lastReadSeq) { reader.lastReadSeq = next; reader.updatedAt = nowIso(); this.saveSession(session); }
+      if (next !== reader.lastReadSeq) { reader.lastReadSeq = next; reader.updatedAt = nowIso(); this.saveSession(session, undefined, false); }
     }
     return { posts, head: session.head };
   }

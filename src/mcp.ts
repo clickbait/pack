@@ -6,7 +6,9 @@ import { z } from "zod";
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
 import { getActiveBlockers, getOwnershipMap, getRecentDecisions, getTaskBoardSummary, postMentionsMember } from "./store.js";
-import type { CompactPost, MemberState, Post, ReadDigest, Session, UpdateMemberInput, UpdateTaskInput, WakeTarget } from "./types.js";
+import type {
+  CompactPost, Member, MemberState, OwnershipConflict, Post, ReadDigest, Session, UpdateMemberInput, UpdateTaskInput, WakeTarget,
+} from "./types.js";
 
 const sessionIdField = z.string().optional().describe("Session ID. Defaults to the active session.");
 const memberStateSchema = z.enum(["working", "waiting", "done", "dismissed"]);
@@ -95,28 +97,67 @@ function buildReadDigest(session: Session, agent?: string): ReadDigest {
   };
 }
 
-function buildStatusPayload(session: Session, boardUrl: string) {
+interface StatusPayloadOptions {
+  compact?: boolean;
+  activeOnly?: boolean;
+  decisionsLimit?: number;
+}
+
+function buildStatusPayload(session: Session, boardUrl: string, opts: StatusPayloadOptions = {}) {
   const states: Record<string, MemberState> = {};
   const unreadCounts: Record<string, number> = {};
-  const roster = Object.values(session.members).map((member) => {
+  const roster = [];
+  for (const member of Object.values(session.members)) {
     const lower = member.name.toLowerCase();
     const unreadCount = session.posts.filter(
       (p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== lower,
     ).length;
     states[member.name] = member.state;
     unreadCounts[member.name] = unreadCount;
-    return { ...member, unreadCount };
-  });
+    if (opts.activeOnly && member.state !== "working" && member.state !== "waiting") continue;
+    if (opts.compact) {
+      const { brief: _brief, ...rest } = member;
+      roster.push({ ...rest, unreadCount });
+    } else {
+      roster.push({ ...member, unreadCount });
+    }
+  }
+
+  const decisionsTotal = session.posts.reduce((n, p) => n + (p.kind === "decision" ? 1 : 0), 0);
+  const decisions = getRecentDecisions(session, opts.decisionsLimit ?? 20);
 
   return {
     sessionId: session.id, title: session.title, status: session.status, head: session.head,
     boardUrl, roster, states, unreadCounts, channels: Object.values(session.channels),
     activeBlockers: getActiveBlockers(session),
-    decisions: getRecentDecisions(session),
+    decisions,
+    decisionsTotal,
     ownershipMap: getOwnershipMap(session),
     taskSummary: getTaskBoardSummary(session),
-    tasks: session.tasks ?? [],
+    ...(opts.compact ? {} : { tasks: session.tasks ?? [] }),
   };
+}
+
+function buildStatusDelta(session: Session, boardUrl: string, updatedMember: Member, ownershipConflicts?: OwnershipConflict[]) {
+  const states: Record<string, MemberState> = {};
+  for (const member of Object.values(session.members)) {
+    states[member.name] = member.state;
+  }
+  return {
+    sessionId: session.id,
+    head: session.head,
+    boardUrl,
+    updatedMember,
+    ...(ownershipConflicts?.length ? { ownershipConflicts } : {}),
+    states,
+    taskSummary: getTaskBoardSummary(session),
+    activeBlockersCount: getActiveBlockers(session).length,
+  };
+}
+
+function stripTasksList<T extends { tasks?: unknown }>(res: T): Omit<T, "tasks"> {
+  const { tasks: _tasks, ...rest } = res;
+  return rest;
 }
 
 function buildPostPreview(post: Post, maxLen = 100): string {
@@ -239,7 +280,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Inspect or update pack status",
       description:
-        "Read the pack roster, member states, unread counts, active blockers, recent decisions, ownership map, channels, head, and boardUrl, or update or dismiss a member.",
+        "Read the pack roster, member states, unread counts, active blockers, recent decisions, ownership map, channels, head, and boardUrl, or update or dismiss a member. Pass compact, activeOnly, or decisionsLimit on get to keep responses small; set_state and dismiss return a lean delta.",
       inputSchema: z.object({
         action: z.enum(["get", "set_state", "dismiss"]).optional().describe('Action to run. Defaults to "get".'),
         sessionId: sessionIdField,
@@ -250,6 +291,9 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         threadId: z.string().optional().describe("Updated T3 Code thread ID."),
         threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
         owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
+        compact: z.boolean().optional().describe('When true on "get", omit member briefs and the full tasks array (keeps taskSummary).'),
+        activeOnly: z.boolean().optional().describe('When true on "get", filter roster to active members (working or waiting).'),
+        decisionsLimit: z.number().int().min(0).optional().describe('Max recent decisions to return on "get". Defaults to 20; pass 0 for all.'),
       }).strict(),
     },
     (args) =>
@@ -257,7 +301,11 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         const action = args.action ?? "get";
         if (action === "get") {
           const res = await hubClient.getSession(args.sessionId);
-          return buildStatusPayload(res.session, res.boardUrl);
+          return buildStatusPayload(res.session, res.boardUrl, {
+            compact: args.compact,
+            activeOnly: args.activeOnly,
+            decisionsLimit: args.decisionsLimit,
+          });
         }
         const name = args.name?.trim();
         if (!name) throw new ToolInputError(`"name" is required for pack_status action "${action}".`);
@@ -276,11 +324,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
 
         const { member, ownershipConflicts } = await hubClient.updateMember(args.sessionId, name, patch);
         const sessionRes = await hubClient.getSession(args.sessionId);
-        return {
-          updatedMember: member,
-          ...(ownershipConflicts?.length ? { ownershipConflicts } : {}),
-          ...buildStatusPayload(sessionRes.session, sessionRes.boardUrl),
-        };
+        return buildStatusDelta(sessionRes.session, sessionRes.boardUrl, member, ownershipConflicts);
       }),
   );
 
@@ -372,7 +416,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Manage Kanban tasks",
       description:
-        "Create, batch create, claim, unclaim, update, list, inspect, or delete Kanban task cards with multi-assignee support, ownership conflict checks, and dependency tracking.",
+        "Create, batch create, claim, unclaim, update, list, inspect, or delete Kanban task cards with multi-assignee support, ownership conflict checks, and dependency tracking. Mutations return lean results without the full tasks array; pass compact on list to omit descriptions.",
       inputSchema: z.object({
         op: taskOpSchema.describe("Task operation: create, batch_create, claim, unclaim, update, list, get, or delete."),
         sessionId: sessionIdField,
@@ -395,23 +439,29 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         moveToInProgress: z.boolean().optional().describe("When claiming a ready todo task, move it to in_progress. Defaults to true."),
         assignee: z.string().min(1).optional().describe("Filter tasks by assigned member on list."),
         readyOnly: z.boolean().optional().describe("When true on list, return only todo tasks with zero unresolved dependencies."),
+        compact: z.boolean().optional().describe('When true on "list", omit task descriptions from returned cards.'),
         items: z.array(batchTaskItemSchema).optional().describe("Task definitions for batch_create."),
       }).strict(),
     },
     (args) =>
       runTool(async () => {
         if (args.op === "list") {
-          return hubClient.listTasks(args.sessionId, {
+          const res = await hubClient.listTasks(args.sessionId, {
             status: args.status,
             assignee: args.assignee ?? args.member,
             workstream: args.workstream,
             readyOnly: args.readyOnly,
           });
+          if (!args.compact) return res;
+          return {
+            ...res,
+            tasks: res.tasks.map(({ description: _description, ...card }) => card),
+          };
         }
         if (args.op === "create") {
           const title = args.title?.trim();
           if (!title) throw new ToolInputError('A non-empty "title" is required for pack_task op "create".');
-          return hubClient.createTask(args.sessionId, {
+          return stripTasksList(await hubClient.createTask(args.sessionId, {
             ...(args.id ?? args.taskId ? { id: args.id ?? args.taskId } : {}),
             title,
             ...(args.description !== undefined ? { description: args.description } : {}),
@@ -423,23 +473,23 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
             ...(args.workstream !== undefined ? { workstream: args.workstream } : {}),
             ...(args.priority !== undefined ? { priority: args.priority } : {}),
             createdBy: args.createdBy ?? "alpha",
-          });
+          }));
         }
         if (args.op === "batch_create") {
           if (!args.items?.length) {
             throw new ToolInputError('A non-empty "items" array is required for pack_task op "batch_create".');
           }
-          return hubClient.batchCreateTasks(args.sessionId, {
+          return stripTasksList(await hubClient.batchCreateTasks(args.sessionId, {
             items: args.items,
             createdBy: args.createdBy ?? "alpha",
-          });
+          }));
         }
 
         const targetId = (args.taskId ?? args.id)?.trim();
         if (!targetId) throw new ToolInputError(`"taskId" is required for pack_task op "${args.op}".`);
 
         if (args.op === "get") return hubClient.getTask(args.sessionId, targetId);
-        if (args.op === "delete") return hubClient.deleteTask(args.sessionId, targetId);
+        if (args.op === "delete") return stripTasksList(await hubClient.deleteTask(args.sessionId, targetId));
 
         if (args.op === "claim" || args.op === "unclaim") {
           const combined = [
@@ -454,7 +504,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           const patch: UpdateTaskInput = args.op === "claim"
             ? { claimBy: value, ...(args.moveToInProgress !== undefined ? { moveToInProgress: args.moveToInProgress } : {}) }
             : { unclaimBy: value };
-          return hubClient.updateTask(args.sessionId, targetId, patch);
+          return stripTasksList(await hubClient.updateTask(args.sessionId, targetId, patch));
         }
 
         const patch: UpdateTaskInput = {
@@ -473,7 +523,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         if (Object.keys(patch).length === 0) {
           throw new ToolInputError('Provide at least one updatable field for pack_task op "update".');
         }
-        return hubClient.updateTask(args.sessionId, targetId, patch);
+        return stripTasksList(await hubClient.updateTask(args.sessionId, targetId, patch));
       }),
   );
 

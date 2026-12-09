@@ -63,6 +63,8 @@
     playTimer: null,
     playSpeed: 1,
     hideInactive: false,
+    expandedTerritories: new Set(),
+    boardVisibleLimit: 80,
     expandAll: false,
     tasksOpen: true,
     showAllTasks: false,
@@ -732,9 +734,13 @@
     const sub = session.plan?.goalLine || (session.title && session.title !== title ? session.title : "");
     if (sub) goalCard.appendChild(el("p", "goal-sub", sub));
 
-    const pct = model.totalTasks > 0 ? Math.round((model.doneTasks / model.totalTasks) * 100) : 0;
+    const taskSummary = getTaskSummary(session);
+    // Kanban cards are the real unit of progress when they exist; members otherwise.
+    const progDone = taskSummary ? taskSummary.counts.done : model.doneTasks;
+    const progTotal = taskSummary ? taskSummary.total : model.totalTasks;
+    const pct = progTotal > 0 ? Math.round((progDone / progTotal) * 100) : 0;
     const progress = el("div", "goal-progress");
-    progress.append(createBarSvg(model.doneTasks, model.totalTasks), el("span", "goal-pct", `${pct}%`));
+    progress.append(createBarSvg(progDone, progTotal), el("span", "goal-pct", `${pct}%`));
     goalCard.appendChild(progress);
 
     const counts = { working: 0, waiting: 0, done: 0 };
@@ -748,7 +754,6 @@
     stats.append(statCell("Working", counts.working, "is-working"), statCell("Waiting", counts.waiting, "is-waiting"), statCell("Done", counts.done, "is-done"));
     if (blockers.length > 0) stats.appendChild(statCell("Blocked", blockers.length, "is-blocked"));
     stats.append(statCell("Posts", posts.length), statCell("Elapsed", formatDuration(sessionElapsedMs(session))));
-    const taskSummary = getTaskSummary(session);
     if (taskSummary) stats.appendChild(statCell("Tasks", `${taskSummary.counts.done}/${taskSummary.total}`, `is-tasks${taskSummary.blockedIds.length > 0 ? " is-blocked" : ""}`, () => setTab("kanban")));
     goalCard.appendChild(stats);
     container.appendChild(goalCard);
@@ -782,7 +787,7 @@
       const allDone = model.doneTasks === model.totalTasks;
       const anyWork = model.taskItems.some((t) => t.state === "working");
       const headText = el("span", "collapse-label-group");
-      headText.append(el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", "tasks done"));
+      headText.append(el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", taskSummary ? "workers done" : "tasks done"));
       left.append(createStatusSlot(blockers.length > 0 ? "blocked" : allDone ? "done" : anyWork ? "working" : "waiting"), headText);
       head.append(left, el("span", "chevron", state.tasksOpen ? "⌃" : "⌄"));
       head.addEventListener("click", () => { state.tasksOpen = !state.tasksOpen; renderView(); });
@@ -941,8 +946,21 @@
       });
       if (posts.length === 0) { listHost.appendChild(el("div", "empty", "No matching messages.")); return; }
 
+      // Search and #seq jumps see every match; plain browsing shows the newest page.
+      const paged = !q && !state.flashSeq && posts.length > state.boardVisibleLimit;
+      const visible = paged ? posts.slice(-state.boardVisibleLimit) : posts;
+      if (paged) {
+        const moreBar = el("div", "board-more-bar");
+        const earlier = el("button", "more-btn", "Load earlier", { type: "button" });
+        earlier.addEventListener("click", () => { state.boardVisibleLimit += 80; fillList(); });
+        const all = el("button", "more-btn", "Show all", { type: "button" });
+        all.addEventListener("click", () => { state.boardVisibleLimit = Infinity; fillList(); });
+        moreBar.append(el("span", "meta-mono", `Showing ${visible.length} of ${posts.length} messages`), earlier, all);
+        listHost.appendChild(moreBar);
+      }
+
       let flashNode = null;
-      for (const p of posts) {
+      for (const p of visible) {
         const m = membersMap.get(p.agent);
         const alpha = isAlpha(p.agent, m?.role);
         const isBlockPost = p.kind === "blocker" || p.kind === "stall";
@@ -1143,7 +1161,7 @@
 
   function renderPackSubView(stage, session, postsUpTo, isAtHead) {
     const model = buildThreadsModel(session, postsUpTo, isAtHead);
-    const threads = model.threads.slice(0, 6);
+    const threads = model.threads;
     const svgW = 760;
     const cardW = 316;
     const gapX = 68;
@@ -1727,6 +1745,7 @@
     stopPlayback();
     state.scrubSeq = null;
     state.selectedMember = null;
+    if (id !== state.selectedSessionId) { state.expandedTerritories = new Set(); state.boardVisibleLimit = 80; }
     state.selectedSessionId = id || null;
     if (!id) { state.session = null; renderView(); return; }
     const data = await apiGet(`/api/sessions/${encodeURIComponent(id)}`);
@@ -1743,6 +1762,14 @@
     dom.sseLabel.textContent = live ? "Live" : "Reconnecting";
   };
 
+  // Coalesce SSE bursts into at most one render per frame.
+  let renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; renderView(); });
+  }
+
   function handleSse(eventType, raw) {
     setSseState(true);
     let parsed;
@@ -1757,7 +1784,7 @@
       if (data.session?.id && (!state.selectedSessionId || state.selectedSessionId === data.session.id)) {
         state.selectedSessionId = data.session.id;
         state.session = data.session;
-        renderView();
+        scheduleRender();
       } else renderHeader();
       return;
     }
@@ -1770,7 +1797,7 @@
         if (!state.selectedSessionId || state.selectedSessionId === summary.id) {
           state.selectedSessionId = summary.id;
           state.session = data.session;
-          renderView();
+          scheduleRender();
         } else renderHeader();
       }
       return;
@@ -1779,13 +1806,13 @@
     if (type === "member_updated" && data.member?.name) {
       if (!state.session.members || Array.isArray(state.session.members)) state.session.members = {};
       state.session.members[data.member.name] = data.member;
-      renderView();
+      scheduleRender();
     } else if (type === "post_created" && data.post && typeof data.post.seq === "number") {
       if (!Array.isArray(state.session.posts)) state.session.posts = [];
       const idx = state.session.posts.findIndex((p) => p.seq === data.post.seq);
       if (idx >= 0) state.session.posts[idx] = data.post; else state.session.posts.push(data.post);
       if (state.session.members?.[data.post.agent]) state.session.members[data.post.agent].lastPostSeq = data.post.seq;
-      renderView();
+      scheduleRender();
     } else if (type === "task_updated") {
       let tasks = Array.isArray(state.session.tasks) ? state.session.tasks.slice() : [];
       if (Array.isArray(data.tasks)) tasks = data.tasks.slice();
@@ -1797,12 +1824,12 @@
         if (typeof data.deletedId === "string") tasks = tasks.filter((t) => t.id !== data.deletedId);
       }
       state.session.tasks = tasks;
-      renderView();
+      scheduleRender();
     } else if (type === "channel_updated" && data.channels) {
       const next = {};
       for (const ch of Array.isArray(data.channels) ? data.channels : Object.values(data.channels)) if (ch?.name) next[ch.name] = ch;
       state.session.channels = next;
-      renderView();
+      scheduleRender();
     }
   }
 

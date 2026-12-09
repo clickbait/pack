@@ -225,6 +225,14 @@
     ["Birch Sand", coat("#2d2a22", "#4f4a3c", "#827a62", "#b1a688", "#d6ccb0", "#f3eedf", "#1c1a14", "#f59e0b", "#e7dcc0", "#d4a24c")],
     ["Twilight Indigo", coat("#1a1830", "#2b2850", "#433f75", "#615c9a", "#8f8ac2", "#cfccef", "#100e1f", "#fde047", "#a5b4fc", "#818cf8")],
     ["Moss Wolf", coat("#1c241c", "#2e3b2e", "#4a5c48", "#6c8268", "#9cb096", "#d6e2d0", "#111711", "#fbbf24", "#bbf7d0", "#86efac")],
+    ["Ember Fox", coat("#2b1410", "#4d2218", "#7a3522", "#a64d30", "#d07a55", "#f0c8b0", "#1a0c09", "#fde047", "#fca5a5", "#f87171")],
+    ["Storm Gray", coat("#1e2023", "#33363b", "#4f535a", "#71767e", "#9ca1a8", "#d3d6da", "#121416", "#e2e8f0", "#cbd5e1", "#94a3b8")],
+    ["Tundra Cream", coat("#2e2b26", "#524d44", "#8a8273", "#bab09d", "#ddd4c2", "#f7f3ea", "#1d1b17", "#84cc16", "#e9e2d0", "#bef264")],
+    ["Timber Brown", coat("#231a14", "#3b2c21", "#5e4634", "#83634a", "#ad8d72", "#dccab9", "#150f0b", "#facc15", "#d6b896", "#b45309")],
+    ["Dusk Plum", coat("#221624", "#3a253d", "#5a3c5e", "#7e5883", "#a886ac", "#dccbe0", "#140c15", "#fbbf24", "#e9d5ff", "#c084fc")],
+    ["Glacier Teal", coat("#13221f", "#223a35", "#365a53", "#4f7d74", "#7fa9a0", "#c6e0da", "#0b1513", "#fde68a", "#99f6e4", "#2dd4bf")],
+    ["Smoke Silver", coat("#26272a", "#404247", "#62656c", "#8a8d94", "#b5b8be", "#e8e9ec", "#18191b", "#38bdf8", "#e5e7eb", "#9ca3af")],
+    ["Rust Ridge", coat("#26150e", "#432519", "#6b3a26", "#955437", "#c07d5b", "#e8c3ad", "#170c08", "#a3e635", "#fdba74", "#ea580c")],
   ];
   const EMERALD = "#34d399";
   const CRIMSON = "#f87171";
