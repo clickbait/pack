@@ -3,36 +3,35 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>T3 Pack Board</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 16' shape-rendering='crispEdges'%3E%3Crect width='24' height='16' rx='3' fill='%230a0a0b'/%3E%3Crect x='17' y='1' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='13' y='2' width='1' height='1' fill='%237b828c'/%3E%3Crect x='16' y='2' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='15' y='4' width='1' height='1' fill='%23d9a452'/%3E%3Crect x='10' y='5' width='7' height='4' fill='%23aeb4bc'/%3E%3Crect x='7' y='9' width='10' height='3' fill='%23aeb4bc'/%3E%3Crect x='1' y='10' width='2' height='2' fill='%23d8dde3'/%3E%3Crect x='3' y='11' width='9' height='3' fill='%237b828c'/%3E%3Crect x='14' y='12' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='5' y='15' width='14' height='1' fill='%23556176'/%3E%3C/svg%3E" />
+  <title>T3 Pack</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 16' shape-rendering='crispEdges'%3E%3Crect width='24' height='16' rx='3' fill='%2309090b'/%3E%3Crect x='17' y='1' width='2' height='1' fill='%23aeb4bc'/%3E%3Crect x='13' y='2' width='1' height='1' fill='%237b828c'/%3E%3Crect x='16' y='2' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='15' y='4' width='1' height='1' fill='%23d9a452'/%3E%3Crect x='10' y='5' width='7' height='4' fill='%23aeb4bc'/%3E%3Crect x='7' y='9' width='10' height='3' fill='%23aeb4bc'/%3E%3Crect x='1' y='10' width='2' height='2' fill='%23d8dde3'/%3E%3Crect x='3' y='11' width='9' height='3' fill='%237b828c'/%3E%3Crect x='14' y='12' width='3' height='2' fill='%23aeb4bc'/%3E%3Crect x='5' y='15' width='14' height='1' fill='%23556176'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div id="app" class="app">
     <header class="topbar" role="banner">
       <div class="topbar-main">
-        <div class="brand">
-          <span id="brand-wolf" class="brand-wolf" aria-hidden="true"></span>
-          <span class="brand-name">T3 Pack</span>
+        <div class="title-group">
+          <h1 id="session-title" class="session-title">T3 Pack</h1>
+          <label class="sr-only" for="session-select">Switch session</label>
+          <select id="session-select" class="session-select" aria-label="Switch session" hidden></select>
         </div>
 
-        <div class="topbar-right">
-          <label class="sr-only" for="session-select">Select session</label>
-          <select id="session-select" class="session-select" aria-label="Select session" disabled>
-            <option value="">No sessions</option>
-          </select>
-          <span id="sse-status" class="sse-status is-reconnecting" role="status" aria-live="polite">
-            <span class="sse-dot" aria-hidden="true"></span>
-            <span id="sse-label">connecting</span>
-          </span>
-        </div>
+        <span id="sse-status" class="sse-status is-reconnecting" role="status" aria-live="polite">
+          <span class="sse-dot" aria-hidden="true"></span>
+          <span id="sse-label">Connecting</span>
+        </span>
       </div>
 
       <nav class="tabbar" role="tablist" aria-label="Board views">
         <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="pack">Pack</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="mentions">Mentions</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="board">Board</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="board">
+          <span>Board</span><span id="tab-board-count" class="tab-count"></span>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="members">
+          <span>Members</span><span id="tab-members-count" class="tab-count"></span>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="graph">Graph</button>
       </nav>
     </header>
 

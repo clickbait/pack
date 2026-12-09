@@ -4,7 +4,7 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const THREAD_LINK_RE = /^t3-thread:\/\/v2\/[A-Za-z0-9:._/-]+$/;
 
-  // 24x16 side-profile pixel-art wolf frames (O=outline, D=shadow, M=coat, L=light, E=eye, S/H=alpha ridge)
+  // 24x16 side-profile pixel-art wolf poses (O=outline, D=shadow, M=coat, L=light, E=eye, S/H=alpha ridge)
   const POSES = {
     workingA: {
       y0: 1,
@@ -38,8 +38,6 @@
 
   const ALPHA_COAT = { M: "#aeb4bc", L: "#d8dde3", D: "#7b828c", O: "#2e333c", E: "#d9a452", V: "#d9a452", S: "#394252", H: "#556176" };
   const USER_COAT = { M: "#b8c0c8", L: "#e2e7ec", D: "#828a94", O: "#31363f", E: "#d9a452", V: "#b8c0c8" };
-
-  // 8 desaturated natural-grey coats with earthy/mineral tints
   const WORKER_COATS = [
     { M: "#8f959c", L: "#c4c9cf", D: "#636970", O: "#2b2f36", E: "#d4c39a", V: "#c4c9cf" },
     { M: "#9e7e78", L: "#cbb6b1", D: "#6f5550", O: "#302423", E: "#dec49b", V: "#cbb6b1" },
@@ -57,8 +55,21 @@
     selectedSessionId: null,
     session: null,
     tab: "overview",
-    channel: "all",
-    mentionFilter: "all",
+    graphView: "pack",
+    scrubSeq: null,
+    playing: false,
+    playTimer: null,
+    playSpeed: 1,
+    hideInactive: false,
+    expandAll: false,
+    tasksOpen: true,
+    showAllTasks: false,
+    openThreads: new Set(),
+    threadsInitFor: null,
+    retiredOpen: true,
+    boardQuery: "",
+    boardChannel: "all",
+    memberQuery: "",
     selectedMember: null,
     flashSeq: null,
     sseConnected: false,
@@ -66,14 +77,17 @@
   };
 
   const dom = {
-    brandWolf: document.getElementById("brand-wolf"),
+    sessionTitle: document.getElementById("session-title"),
     sessionSelect: document.getElementById("session-select"),
     sseStatus: document.getElementById("sse-status"),
     sseLabel: document.getElementById("sse-label"),
+    boardCount: document.getElementById("tab-board-count"),
+    membersCount: document.getElementById("tab-members-count"),
     tabs: Array.from(document.querySelectorAll(".tab")),
     view: document.getElementById("view"),
   };
 
+  // DOM & formatting utilities
   const el = (tag, cls, text, attrs) => {
     const n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -97,7 +111,20 @@
     return n.toLowerCase() === "coordinator" ? "alpha" : (n || (isAlpha(name, role) ? "alpha" : "member"));
   };
   const validateThreadLink = (raw) => (typeof raw === "string" && THREAD_LINK_RE.test(raw.trim()) ? raw.trim() : null);
-  const copyText = (text, btn) => {
+  const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
+  const normState = (raw) => (/^(working|waiting|done|dismissed)$/.test(String(raw || "").toLowerCase()) ? String(raw).toLowerCase() : "waiting");
+  const isRetired = (st) => st === "done" || st === "dismissed";
+  const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}...` : s);
+
+  const getCoat = (name, role) => {
+    if (isAlpha(name, role)) return { coat: ALPHA_COAT, alpha: true };
+    const clean = String(name || "").trim().toLowerCase();
+    return clean === "user" || clean === "human"
+      ? { coat: USER_COAT, alpha: false }
+      : { coat: WORKER_COATS[hashStr(clean || "pack") % WORKER_COATS.length], alpha: false };
+  };
+
+  function copyText(text, btn) {
     const done = () => {
       const prev = btn.textContent;
       btn.textContent = "Copied";
@@ -113,16 +140,7 @@
       try { document.execCommand("copy"); done(); } catch {}
       ta.remove();
     }
-  };
-  const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
-  const normState = (raw) => (/^(working|waiting|done|dismissed)$/.test(String(raw || "").toLowerCase()) ? String(raw).toLowerCase() : "waiting");
-  const getCoat = (name, role) => {
-    if (isAlpha(name, role)) return { coat: ALPHA_COAT, alpha: true };
-    const clean = String(name || "").trim().toLowerCase();
-    return clean === "user" || clean === "human"
-      ? { coat: USER_COAT, alpha: false }
-      : { coat: WORKER_COATS[hashStr(clean || "pack") % WORKER_COATS.length], alpha: false };
-  };
+  }
 
   function appendRows(parent, rows, y0, coat) {
     for (let i = 0; i < rows.length; i += 1) {
@@ -166,21 +184,60 @@
       const pose = poseKey === "done" ? POSES.done : POSES.waiting;
       appendRows(svg, pose.rows, pose.y0, coat);
     }
-
     if (alpha) appendRows(svg, [ALPHA_RIDGE[poseKey]], 15, coat);
     return svg;
   }
 
-  function formatTime(raw) {
-    if (!raw) return "";
-    const d = new Date(String(raw));
-    if (Number.isNaN(d.getTime())) {
-      const m = String(raw).match(/\b(\d{2}:\d{2}:\d{2})\b/);
-      return m ? m[1] : String(raw);
+  function createCheckSvg(st) {
+    if (st === "done" || st === "dismissed") {
+      const s = svgEl("svg", { class: "status-icon", viewBox: "0 0 16 16", "aria-hidden": "true" });
+      s.append(
+        svgEl("circle", { cx: 8, cy: 8, r: 6.5, fill: "rgba(110,168,110,0.16)", stroke: "#6ea86e", "stroke-width": 1.2 }),
+        svgEl("path", { d: "M5.2 8.2L7.1 10.1L11 6", fill: "none", stroke: "#6ea86e", "stroke-width": 1.4, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+      );
+      return s;
     }
-    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+    return el("span", `status-dot${st === "working" ? " is-working" : ""}`);
   }
 
+  function createSearchSvg() {
+    const s = svgEl("svg", { class: "search-icon", viewBox: "0 0 16 16", width: 14, height: 14, "aria-hidden": "true" });
+    s.append(
+      svgEl("circle", { cx: 7, cy: 7, r: 4.5, fill: "none", stroke: "currentColor", "stroke-width": 1.4 }),
+      svgEl("path", { d: "M10.5 10.5L13.5 13.5", stroke: "currentColor", "stroke-width": 1.4, "stroke-linecap": "round" }),
+    );
+    return s;
+  }
+
+  function createProgressSvg(done, total) {
+    const pct = total > 0 ? Math.round((done / total) * 44) : 0;
+    const s = svgEl("svg", { class: "progress-svg", viewBox: "0 0 44 4", width: 44, height: 4, "aria-hidden": "true" });
+    s.append(
+      svgEl("rect", { x: 0, y: 0, width: 44, height: 4, rx: 2, fill: "rgba(255,255,255,0.08)" }),
+      svgEl("rect", { x: 0, y: 0, width: pct, height: 4, rx: 2, fill: done === total && total > 0 ? "#6ea86e" : "#d9a452" }),
+    );
+    return s;
+  }
+
+  function formatClock(raw) {
+    if (!raw) return "";
+    const d = new Date(String(raw));
+    if (Number.isNaN(d.getTime())) return String(raw);
+    return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return "0m";
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m`;
+    const h = Math.floor(min / 60);
+    const rem = min % 60;
+    return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
+  }
+
+  // Session data helpers
   function getMembers(session) {
     if (!session?.members) return [];
     const list = Array.isArray(session.members) ? session.members.slice() : Object.values(session.members);
@@ -203,18 +260,116 @@
     for (const ch of raw) if (ch?.name) map.set(ch.name, ch);
     if (!map.has("main")) map.set("main", { name: "main", archived: false });
     for (const p of getPosts(session)) if (!map.has(p.channel || "main")) map.set(p.channel || "main", { name: p.channel || "main", archived: false });
-    return Array.from(map.values()).sort((a, b) => (a.name === "main" ? -1 : b.name === "main" ? 1 : Number(Boolean(a.archived)) - Number(Boolean(b.archived)) || a.name.localeCompare(b.name)));
+    return Array.from(map.values()).sort((a, b) => (a.name === "main" ? -1 : b.name === "main" ? 1 : a.name.localeCompare(b.name)));
   }
 
-  // Safe DOM text builder for post content
+  function getMemberTaskTitle(session, member) {
+    const tasks = session?.plan?.tasks;
+    if (tasks && !Array.isArray(tasks) && tasks[member.name]) {
+      const val = tasks[member.name];
+      return Array.isArray(val) ? String(val[0] || "Task") : String(val);
+    }
+    if (member.brief) {
+      const first = String(member.brief).split(/\r?\n/)[0].replace(/^@[a-z0-9_-]+\s+/i, "").trim();
+      if (first) return truncate(first, 84);
+    }
+    return member.role || "Task";
+  }
+
+  function getLatestPostBy(posts, agentName) {
+    for (let i = posts.length - 1; i >= 0; i -= 1) if (posts[i].agent === agentName) return posts[i];
+    return null;
+  }
+
+  function getStateAtSeq(member, postsUpTo, isAtHead) {
+    if (isAtHead) return normState(member.state);
+    let lastSelf = null;
+    let lastMention = 0;
+    for (const p of postsUpTo) {
+      if (p.agent === member.name) lastSelf = p;
+      if ((Array.isArray(p.mentions) && p.mentions.includes(member.name)) || p.broadcast) lastMention = p.seq;
+    }
+    if (lastSelf && (lastSelf.kind === "done" || /\[done\]/i.test(lastSelf.text || ""))) return "done";
+    if (lastMention > (lastSelf?.seq || 0)) return "working";
+    return lastSelf ? "waiting" : "waiting";
+  }
+
+  function buildThreadsModel(session, postsUpTo, isAtHead) {
+    const members = getMembers(session);
+    const membersMap = getMembersMap(session);
+    const workers = members.filter((m) => !isAlpha(m.name, m.role));
+
+    const taskItems = workers.map((m) => {
+      const st = getStateAtSeq(m, postsUpTo, isAtHead);
+      const last = getLatestPostBy(postsUpTo, m.name);
+      return {
+        member: m,
+        name: m.name,
+        title: getMemberTaskTitle(session, m),
+        preview: last ? truncate(String(last.text || "").replace(/\s+/g, " ").trim(), 110) : "",
+        state: st,
+        done: isRetired(st),
+      };
+    });
+    const itemByName = new Map(taskItems.map((t) => [t.name, t]));
+
+    const threads = [];
+    const assigned = new Set();
+    const rawThreads = Array.isArray(session?.plan?.threads) ? session.plan.threads : [];
+
+    for (const rt of rawThreads) {
+      const names = [...new Set([...(rt.members || []), ...(rt.tasks || [])])].filter((n) => itemByName.has(n));
+      names.forEach((n) => assigned.add(n));
+      const items = names.map((n) => itemByName.get(n));
+      const doneCount = items.filter((i) => i.done).length;
+      threads.push({
+        id: rt.id || rt.name || rt.title || `thread-${threads.length}`,
+        title: rt.title || rt.name || rt.id || "Thread",
+        goal: rt.goal || "",
+        items,
+        doneCount,
+        total: items.length,
+        allDone: items.length > 0 && doneCount === items.length,
+        anyWorking: items.some((i) => i.state === "working"),
+      });
+    }
+
+    const leftovers = taskItems.filter((t) => !assigned.has(t.name));
+    if (leftovers.length > 0) {
+      const doneCount = leftovers.filter((i) => i.done).length;
+      threads.push({
+        id: "__other__",
+        title: threads.length > 0 ? "Other" : "Tasks",
+        goal: "",
+        items: leftovers,
+        doneCount,
+        total: leftovers.length,
+        allDone: doneCount === leftovers.length,
+        anyWorking: leftovers.some((i) => i.state === "working"),
+      });
+    }
+
+    return {
+      alpha: members.find((m) => isAlpha(m.name, m.role)) || null,
+      members,
+      membersMap,
+      taskItems,
+      doneTasks: taskItems.filter((t) => t.done).length,
+      totalTasks: taskItems.length,
+      threads,
+    };
+  }
+
+  // Safe DOM markdown-lite renderer
   function appendInlineTokens(parent, text) {
-    const re = /(`[^`\n]+`|\[(?:done|blocked|stall)\]|@#[a-zA-Z0-9][a-zA-Z0-9_-]*|@[a-zA-Z0-9][a-zA-Z0-9_-]*)/gi;
+    const re = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\[(?:done|blocked|stall)\]|@#[a-zA-Z0-9][a-zA-Z0-9_-]*|@[a-zA-Z0-9][a-zA-Z0-9_-]*)/gi;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       const tok = m[0];
       if (tok.startsWith("`")) parent.appendChild(el("code", "inline-code", tok.slice(1, -1)));
+      else if (tok.startsWith("**")) parent.appendChild(el("strong", "", tok.slice(2, -2)));
       else if (tok.startsWith("[")) parent.appendChild(el("span", `status-token is-${tok.slice(1, -1).toLowerCase()}`, tok.toLowerCase()));
       else parent.appendChild(el("span", tok.startsWith("@#") ? "channel-token" : "mention-token", tok));
       last = re.lastIndex;
@@ -222,24 +377,37 @@
     if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
   }
 
-  function buildPostBody(rawText) {
-    const body = el("div", "post-body");
+  function buildMessageBody(rawText) {
+    const body = el("div", "msg-body");
     const text = String(rawText || "").replace(/\r\n/g, "\n");
     const fenceRe = /```[a-zA-Z0-9_+-]*\n?([\s\S]*?)```/g;
     let last = 0;
     let m;
+
     const addProse = (chunk) => {
       const trimmed = chunk.replace(/^\n+|\n+$/g, "");
       if (!trimmed) return;
-      for (const para of trimmed.split(/\n{2,}/)) {
-        const p = el("p");
-        para.split("\n").forEach((line, i, arr) => {
-          appendInlineTokens(p, line);
-          if (i < arr.length - 1) p.appendChild(document.createElement("br"));
-        });
-        body.appendChild(p);
+      for (const block of trimmed.split(/\n{2,}/)) {
+        const lines = block.split("\n");
+        if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
+          const ul = el("ul");
+          for (const l of lines) {
+            const li = el("li");
+            appendInlineTokens(li, l.replace(/^\s*[-*]\s+/, ""));
+            ul.appendChild(li);
+          }
+          body.appendChild(ul);
+        } else {
+          const p = el("p");
+          lines.forEach((line, idx) => {
+            appendInlineTokens(p, line);
+            if (idx < lines.length - 1) p.appendChild(document.createElement("br"));
+          });
+          body.appendChild(p);
+        }
       }
     };
+
     while ((m = fenceRe.exec(text)) !== null) {
       if (m.index > last) addProse(text.slice(last, m.index));
       body.appendChild(el("pre", "code-block", (m[1] || "").replace(/\n$/, "")));
@@ -249,101 +417,45 @@
     return body;
   }
 
-  function buildPostRow(p, membersMap, opts = {}) {
-    const m = membersMap.get(p.agent);
-    const alpha = isAlpha(p.agent, m?.role);
-    const row = el("article", `post-row${opts.flash ? " is-flash" : ""}`);
-    const head = el("div", "post-head");
-    const who = el("div", "post-who");
-
-    if (opts.onSeqClick) {
-      const seqBtn = el("button", "post-seq-btn", `#${p.seq}`, { type: "button", title: "View in Board" });
-      seqBtn.addEventListener("click", opts.onSeqClick);
-      who.appendChild(seqBtn);
-    } else {
-      who.appendChild(el("span", "seq-tag", `#${p.seq}`));
-    }
-
-    who.append(createWolfSvg(p.agent, m?.role, m?.state || "done", alpha ? 30 : 24, alpha ? 20 : 16), el("span", "post-author", displayName(p.agent, m?.role)));
-    if (opts.route) who.appendChild(el("span", "mention-route", `-> ${opts.route}`));
-
-    const meta = el("div", "post-meta");
-    const kindTag = opts.showOpenStatus
-      ? (p.kind === "done" || p.kind === "blocker" || p.kind === "stall" ? p.kind : "open")
-      : (p.kind && p.kind !== "message" ? p.kind : null);
-    if (kindTag) meta.appendChild(el("span", `kind-label is-${kindTag}`, kindTag));
-    meta.appendChild(el("span", "", `#${p.channel || "main"}`));
-    const tStr = formatTime(p.time);
-    if (tStr) meta.appendChild(el("span", "", tStr));
-
-    head.append(who, meta);
-    row.append(head, buildPostBody(p.text));
-
-    if (opts.showScreenshot && p.screenshot) {
-      const rawPath = typeof p.screenshot === "string" ? p.screenshot : p.screenshot.path || "";
-      const caption = typeof p.screenshot === "string" ? "" : p.screenshot.caption || "";
-      if (rawPath || caption) {
-        const box = el("div", "screenshot-box");
-        const src = safeImageSrc(rawPath);
-        if (src) {
-          const img = el("img", "screenshot-img", null, { src, alt: caption || "Screenshot", loading: "lazy" });
-          img.addEventListener("error", () => img.remove());
-          box.appendChild(img);
-        }
-        const sm = el("div", "screenshot-meta");
-        sm.appendChild(el("div", "", caption || "Screenshot"));
-        if (rawPath) sm.appendChild(el("div", "screenshot-path", rawPath));
-        box.appendChild(sm);
-        row.appendChild(box);
-      }
-    }
-    return row;
-  }
-
-  function buildMemberInspector(member, opts = {}) {
+  function buildMemberInspector(member) {
     const alpha = isAlpha(member.name, member.role);
     const st = normState(member.state);
     const label = displayName(member.name, member.role);
-    const box = el("section", `member-inspector${opts.embedded ? " is-embedded" : ""}`, null, { "aria-label": `${label} inspector` });
+    const box = el("section", "member-inspector", null, { "aria-label": `${label} inspector` });
 
     const top = el("div", "inspector-top");
     const ident = el("div", "inspector-ident");
     ident.appendChild(createWolfSvg(member.name, member.role, st, alpha ? 48 : 39, alpha ? 32 : 26));
-    const info = el("div", "roster-info");
-    const line = el("div", "roster-name-line");
-    line.appendChild(el("strong", "roster-name", label));
-    const roleText = alpha ? "alpha" : String(member.role || "").trim();
-    if (roleText && roleText !== label.toLowerCase()) line.appendChild(el("span", "roster-role", roleText));
-    const stateEl = el("span", `state-label is-${st}`);
-    stateEl.append(el("span", "state-dot"), document.createTextNode(st));
-    line.appendChild(stateEl);
+    const info = el("div", "inspector-info");
+    const line = el("div", "inspector-line");
+    line.appendChild(el("strong", "", `@${label}`));
+    line.appendChild(el("span", "collapse-sub", st));
     info.appendChild(line);
 
-    const sub = [];
+    const meta = [];
     const model = [member.provider, member.model].filter(Boolean).join(" / ");
-    if (model) sub.push(model);
-    if (Array.isArray(member.channels) && member.channels.length) sub.push(member.channels.map((c) => `#${c}`).join(" "));
-    if (member.lastPostSeq > 0) sub.push(`last #${member.lastPostSeq}`);
-    if (sub.length) info.appendChild(el("div", "roster-model", sub.join("  |  ")));
+    if (model) meta.push(model);
+    if (Array.isArray(member.channels) && member.channels.length) meta.push(member.channels.map((c) => `#${c}`).join(" "));
+    if (member.lastPostSeq > 0) meta.push(`#${member.lastPostSeq}`);
+    if (meta.length) info.appendChild(el("div", "inspector-sub", meta.join(" · ")));
     ident.appendChild(info);
 
-    const actions = el("div", "graph-inspector-actions");
+    const actions = el("div", "inspector-actions");
     const validLink = validateThreadLink(member.threadLink);
-    const copyValue = validLink || (typeof member.threadId === "string" && member.threadId.trim() ? member.threadId.trim() : null);
-    if (copyValue) {
-      const copyBtn = el("button", "btn-link", "Copy link", { type: "button", title: validLink ? "Copy t3-thread link" : "Copy thread ID" });
-      copyBtn.addEventListener("click", () => copyText(copyValue, copyBtn));
+    const copyVal = validLink || (typeof member.threadId === "string" && member.threadId.trim() ? member.threadId.trim() : null);
+    if (copyVal) {
+      const copyBtn = el("button", "btn-chip", "Copy link", { type: "button", title: validLink ? "Copy t3-thread link" : "Copy thread ID" });
+      copyBtn.addEventListener("click", () => copyText(copyVal, copyBtn));
       actions.appendChild(copyBtn);
     }
-    const mBtn = el("button", "btn-link", "View mentions", { type: "button" });
-    mBtn.addEventListener("click", () => { state.mentionFilter = member.name; setTab("mentions"); });
-    actions.appendChild(mBtn);
-    if (opts.closable) {
-      const closeBtn = el("button", "btn-link", "Close", { type: "button", "aria-label": "Close inspector" });
-      closeBtn.addEventListener("click", () => { state.selectedMember = null; renderView(); });
-      actions.appendChild(closeBtn);
-    }
-
+    const mentionsBtn = el("button", "btn-chip", "View mentions", { type: "button" });
+    mentionsBtn.addEventListener("click", () => {
+      state.graphView = "mentions";
+      setTab("graph");
+    });
+    const closeBtn = el("button", "btn-chip", "Close", { type: "button" });
+    closeBtn.addEventListener("click", () => { state.selectedMember = null; renderView(); });
+    actions.append(mentionsBtn, closeBtn);
     top.append(ident, actions);
     box.appendChild(top);
 
@@ -355,10 +467,9 @@
       const list = el("div", "inspector-recent");
       for (const p of recent) {
         const item = el("div", "inspector-item");
-        const seqBtn = el("button", "post-seq-btn", `#${p.seq}`, { type: "button", title: "View in Board" });
-        seqBtn.addEventListener("click", () => { state.channel = "all"; state.flashSeq = p.seq; setTab("board"); });
-        const snippet = String(p.text || "").replace(/\s+/g, " ").trim();
-        item.append(seqBtn, el("span", "inspector-snippet", snippet.length > 110 ? `${snippet.slice(0, 110)}...` : snippet));
+        const seqBtn = el("button", "seq-btn", `#${p.seq}`, { type: "button", title: "Jump to post in Board" });
+        seqBtn.addEventListener("click", () => { state.boardQuery = ""; state.boardChannel = "all"; state.flashSeq = p.seq; setTab("board"); });
+        item.append(seqBtn, el("span", "inspector-snippet", truncate(String(p.text || "").replace(/\s+/g, " ").trim(), 110)));
         list.appendChild(item);
       }
       box.appendChild(list);
@@ -366,282 +477,698 @@
     return box;
   }
 
-  function renderOverview(container) {
-    const session = state.session;
-    const members = getMembers(session);
-    const membersMap = getMembersMap(session);
-
-    const goal = el("section", "goal-block");
-    const head = el("div", "goal-head");
-    const title = session.plan?.goalTitle || session.title || session.id;
-    const status = session.status === "closed" ? "closed" : "active";
-    head.append(el("h1", "goal-title", title), el("span", `status-tag is-${status}`, status));
-    goal.appendChild(head);
-    const line = session.plan?.goalLine || (session.title && session.title !== title ? session.title : "");
-    if (line) goal.appendChild(el("p", "goal-line", line));
-    container.appendChild(goal);
-
-    const threads = Array.isArray(session.plan?.threads) ? session.plan.threads : [];
-    if (threads.length > 0) {
-      const sec = el("section", "section");
-      sec.appendChild(el("h2", "section-title", "Plan"));
-      const list = el("div", "card-list");
-      for (const t of threads) {
-        const row = el("div", "plan-row");
-        const rHead = el("div", "plan-row-head");
-        rHead.appendChild(el("span", "plan-row-title", t.title || t.name || t.id || "Thread"));
-        if (t.status) rHead.appendChild(el("span", "status-tag", t.status));
-        row.appendChild(rHead);
-        if (t.goal) row.appendChild(el("div", "plan-row-goal", t.goal));
-        const assigned = [...new Set([...(t.members || []), ...(t.tasks || [])])];
-        if (assigned.length > 0) {
-          const chips = el("div", "chip-row");
-          for (const mName of assigned) {
-            const m = membersMap.get(mName);
-            const label = displayName(mName, m?.role);
-            const selected = state.selectedMember === mName;
-            const chip = el("button", `member-chip is-clickable${selected ? " is-selected" : ""}`, null, { type: "button", title: `Inspect ${label}` });
-            chip.append(createWolfSvg(mName, m?.role, m?.state || "done", 21, 14), el("span", "", label));
-            chip.addEventListener("click", () => { state.selectedMember = state.selectedMember === mName ? null : mName; renderView(); });
-            chips.appendChild(chip);
-          }
-          row.appendChild(chips);
-        }
-        list.appendChild(row);
-      }
-      sec.appendChild(list);
-      container.appendChild(sec);
-    }
-
-    const rosterSec = el("section", "section");
-    rosterSec.appendChild(el("h2", "section-title", `Pack roster (${members.length})`));
-    if (members.length === 0) {
-      rosterSec.appendChild(el("div", "empty", "No members joined yet."));
-    } else {
-      const roster = el("div", "card-list");
-      for (const m of members) {
-        const alpha = isAlpha(m.name, m.role);
-        const st = normState(m.state);
-        const label = displayName(m.name, m.role);
-        const selected = state.selectedMember === m.name;
-        const cls = `roster-row is-clickable${selected ? " is-selected" : ""}${st === "dismissed" ? " is-dismissed" : ""}`;
-        const row = el("button", cls, null, { type: "button", title: `Inspect ${label}` });
-        row.addEventListener("click", () => { state.selectedMember = state.selectedMember === m.name ? null : m.name; renderView(); });
-
-        const left = el("div", "roster-left");
-        left.appendChild(createWolfSvg(m.name, m.role, st, alpha ? 54 : 42, alpha ? 36 : 28));
-        const info = el("div", "roster-info");
-        const nameLine = el("div", "roster-name-line");
-        nameLine.appendChild(el("span", "roster-name", label));
-        const roleText = alpha ? "alpha" : String(m.role || "").trim();
-        if (roleText && roleText !== label.toLowerCase()) nameLine.appendChild(el("span", "roster-role", roleText));
-        info.appendChild(nameLine);
-        const modelText = [m.provider, m.model].filter(Boolean).join(" / ");
-        if (modelText) info.appendChild(el("span", "roster-model", modelText));
-        left.appendChild(info);
-
-        const right = el("div", "roster-right");
-        if (m.lastPostSeq > 0) right.appendChild(el("span", "seq-tag", `#${m.lastPostSeq}`));
-        const stateEl = el("span", `state-label is-${st}`);
-        stateEl.append(el("span", "state-dot"), document.createTextNode(st));
-        right.appendChild(stateEl);
-        row.append(left, right);
-        roster.appendChild(row);
-      }
-      rosterSec.appendChild(roster);
-    }
-    container.appendChild(rosterSec);
-
-    const inspected = state.selectedMember ? membersMap.get(state.selectedMember) : null;
-    if (inspected) container.appendChild(buildMemberInspector(inspected, { closable: true }));
+  function makeWolfPill(member, st) {
+    const label = displayName(member.name, member.role);
+    const btn = el("button", `wolf-pill${state.selectedMember === member.name ? " is-selected" : ""}`, null, { type: "button", title: `Inspect ${label}` });
+    btn.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "", label));
+    btn.addEventListener("click", () => { state.selectedMember = state.selectedMember === member.name ? null : member.name; renderView(); });
+    return btn;
   }
 
-  function renderPackGraph(container) {
-    const members = getMembers(state.session);
-    if (members.length === 0) { container.appendChild(el("div", "empty", "No members in this session yet.")); return; }
+  // Tab 1: Overview
+  function renderOverview(container) {
+    const session = state.session;
+    const posts = getPosts(session);
+    const model = buildThreadsModel(session, posts, true);
 
-    const alphaMember = members.find((m) => isAlpha(m.name, m.role)) || members[0];
-    const workers = members.filter((m) => m !== alphaMember);
-    const cx = 320;
-    const cy = 188;
-    const ringR = workers.length > 6 ? 142 : 128;
-    const pos = new Map([[alphaMember.name, { x: cx, y: cy, r: 34, member: alphaMember, alpha: true }]]);
-    workers.forEach((w, idx) => {
-      const a = -Math.PI / 2 + (2 * Math.PI * idx) / Math.max(workers.length, 1);
-      pos.set(w.name, { x: Math.round(cx + ringR * Math.cos(a)), y: Math.round(cy + ringR * Math.sin(a)), r: 26, member: w, alpha: false });
+    if (state.threadsInitFor !== session.id) {
+      state.threadsInitFor = session.id;
+      state.openThreads.clear();
+      if (model.threads[0]) state.openThreads.add(model.threads[0].id);
+    }
+
+    // GOAL card
+    const goalCard = el("section", "card goal-card");
+    goalCard.appendChild(el("div", "goal-kicker", "GOAL"));
+    const title = session.plan?.goalTitle || session.title || session.id;
+    goalCard.appendChild(el("h2", "goal-title", title));
+    const sub = session.plan?.goalLine || (session.title && session.title !== title ? session.title : "");
+    if (sub) goalCard.appendChild(el("p", "goal-sub", sub));
+    container.appendChild(goalCard);
+
+    // N of M tasks done card
+    if (model.totalTasks > 0) {
+      const taskCard = el("section", "card");
+      const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(state.tasksOpen) });
+      const left = el("div", "collapse-left");
+      const allDone = model.doneTasks === model.totalTasks;
+      const anyWork = model.taskItems.some((t) => t.state === "working");
+      left.append(createCheckSvg(allDone ? "done" : anyWork ? "working" : "waiting"), el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", "tasks done"));
+      head.append(left, el("span", "chevron", state.tasksOpen ? "\u2303" : "\u2304"));
+      head.addEventListener("click", () => { state.tasksOpen = !state.tasksOpen; renderView(); });
+      taskCard.appendChild(head);
+
+      if (state.tasksOpen) {
+        const list = el("div", "task-list");
+        const limit = state.showAllTasks ? model.taskItems.length : 8;
+        for (const item of model.taskItems.slice(0, limit)) {
+          const row = el("div", "task-row");
+          const tLeft = el("div", "task-left");
+          const tText = el("div", "task-text");
+          tText.appendChild(el("div", "task-title", item.title));
+          if (item.preview) tText.appendChild(el("div", "task-preview", item.preview));
+          tLeft.append(createCheckSvg(item.state), tText);
+          row.append(tLeft, makeWolfPill(item.member, item.state));
+          list.appendChild(row);
+        }
+        if (model.taskItems.length > 8) {
+          const rem = model.taskItems.length - 8;
+          const more = el("button", "more-btn", state.showAllTasks ? "Show fewer" : `+${rem} more`, { type: "button" });
+          more.addEventListener("click", () => { state.showAllTasks = !state.showAllTasks; renderView(); });
+          list.appendChild(more);
+        }
+        taskCard.appendChild(list);
+      }
+      container.appendChild(taskCard);
+    }
+
+    // Threads section
+    if (model.threads.length > 0) {
+      container.appendChild(el("h3", "section-heading", "Threads"));
+      for (const th of model.threads) {
+        const isOpen = state.openThreads.has(th.id);
+        const card = el("section", "card");
+        const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(isOpen) });
+        const left = el("div", "collapse-left");
+        left.append(
+          el("span", `status-dot${th.allDone ? " is-done" : th.anyWorking ? " is-working" : ""}`),
+          el("span", "collapse-title", th.title),
+          el("span", "collapse-sub", th.allDone ? "Done" : "Active"),
+        );
+        const right = el("div", "collapse-right");
+        right.append(createProgressSvg(th.doneCount, th.total), el("span", "", `${th.doneCount}/${th.total}`), el("span", "chevron", isOpen ? "\u2303" : "\u2304"));
+        head.append(left, right);
+        head.addEventListener("click", () => {
+          if (state.openThreads.has(th.id)) state.openThreads.delete(th.id);
+          else state.openThreads.add(th.id);
+          renderView();
+        });
+        card.appendChild(head);
+
+        if (isOpen) {
+          if (th.goal) card.appendChild(el("div", "thread-goal", th.goal));
+          const list = el("div", "task-list");
+          for (const item of th.items) {
+            const row = el("div", "task-row");
+            const tLeft = el("div", "task-left");
+            tLeft.append(createCheckSvg(item.state), el("div", "task-title is-muted", item.title));
+            row.append(tLeft, makeWolfPill(item.member, item.state));
+            list.appendChild(row);
+          }
+          card.appendChild(list);
+        }
+        container.appendChild(card);
+      }
+    }
+
+    const inspected = state.selectedMember ? model.membersMap.get(state.selectedMember) : null;
+    if (inspected) container.appendChild(buildMemberInspector(inspected));
+  }
+
+  // Tab 2: Board
+  function renderBoard(container) {
+    const session = state.session;
+    const channels = getChannels(session);
+    const allPosts = getPosts(session);
+    const membersMap = getMembersMap(session);
+
+    const chCounts = new Map();
+    for (const p of allPosts) chCounts.set(p.channel || "main", (chCounts.get(p.channel || "main") || 0) + 1);
+    if (state.boardChannel !== "all" && !channels.some((c) => c.name === state.boardChannel)) state.boardChannel = "all";
+
+    const bar = el("div", "search-bar");
+    const wrap = el("div", "search-wrap");
+    const input = el("input", "search-input", null, { type: "search", placeholder: "Search", value: state.boardQuery, "aria-label": "Search messages" });
+    wrap.append(createSearchSvg(), input);
+    bar.appendChild(wrap);
+    container.appendChild(bar);
+
+    const pillsHost = el("div", "channel-pills", null, { role: "tablist", "aria-label": "Channels" });
+    container.appendChild(pillsHost);
+
+    const listHost = el("div", "board-list");
+    container.appendChild(listHost);
+
+    const renderPills = () => {
+      pillsHost.replaceChildren();
+      const defs = [
+        ["all", `all ${allPosts.length}`, false],
+        ...channels.map((c) => [c.name, `#${c.name} ${chCounts.get(c.name) || 0}${c.archived ? " archived" : ""}`, Boolean(c.archived)]),
+      ];
+      for (const [id, lbl, archived] of defs) {
+        const cls = `chan-pill${state.boardChannel === id ? " is-active" : ""}${archived ? " is-archived" : ""}`;
+        const b = el("button", cls, lbl, { type: "button", role: "tab", "aria-selected": String(state.boardChannel === id) });
+        b.addEventListener("click", () => { state.boardChannel = id; renderPills(); fillList(); });
+        pillsHost.appendChild(b);
+      }
+    };
+
+    const fillList = () => {
+      listHost.replaceChildren();
+      const q = state.boardQuery.trim().toLowerCase();
+      const posts = allPosts.filter((p) => {
+        if (state.boardChannel !== "all" && (p.channel || "main") !== state.boardChannel) return false;
+        if (!q) return true;
+        return String(p.text || "").toLowerCase().includes(q) || String(p.agent || "").toLowerCase().includes(q) || String(p.channel || "main").toLowerCase().includes(q);
+      });
+      if (posts.length === 0) { listHost.appendChild(el("div", "empty", "No matching messages.")); return; }
+
+      let flashNode = null;
+      for (const p of posts) {
+        const m = membersMap.get(p.agent);
+        const alpha = isAlpha(p.agent, m?.role);
+        const st = m ? normState(m.state) : "done";
+        const chName = p.channel || "main";
+        const isFlash = state.flashSeq === p.seq;
+        const row = el("article", `msg-row${isFlash ? " is-flash" : ""}`);
+        if (isFlash) flashNode = row;
+
+        const tile = el("div", `avatar-tile${alpha ? " is-alpha" : ""}`);
+        tile.appendChild(createWolfSvg(p.agent, m?.role, st, alpha ? 36 : 30, alpha ? 24 : 20));
+
+        const main = el("div", "msg-main");
+        const head = el("div", "msg-head");
+        const who = el("div", "msg-who");
+        who.appendChild(el("span", "msg-sender", `@${displayName(p.agent, m?.role)}`));
+        const targets = p.broadcast ? ["@all"] : (p.mentions || []).map((t) => `@${displayName(t, membersMap.get(t)?.role)}`);
+        if (targets.length > 0) who.appendChild(el("span", "msg-route", `-> ${targets.join(" ")}`));
+
+        const meta = el("div", "msg-meta-group");
+        const chTag = el("button", "msg-chan-pill", `#${chName}`, { type: "button", title: `Filter by #${chName}` });
+        chTag.addEventListener("click", () => { state.boardChannel = chName; renderPills(); fillList(); });
+        const metaParts = [`#${p.seq}`];
+        const tStr = formatClock(p.time);
+        if (tStr) metaParts.push(tStr);
+        meta.append(chTag, el("span", "msg-meta", metaParts.join(" · ")));
+        head.append(who, meta);
+
+        main.append(head, buildMessageBody(p.text));
+        if (p.screenshot) {
+          const rawPath = typeof p.screenshot === "string" ? p.screenshot : p.screenshot.path || "";
+          const caption = typeof p.screenshot === "string" ? "" : p.screenshot.caption || "";
+          if (rawPath || caption) {
+            const sBox = el("div", "screenshot-box");
+            const src = safeImageSrc(rawPath);
+            if (src) {
+              const img = el("img", "screenshot-img", null, { src, alt: caption || "Screenshot", loading: "lazy" });
+              img.addEventListener("error", () => img.remove());
+              sBox.appendChild(img);
+            }
+            const sm = el("div", "screenshot-meta");
+            sm.appendChild(el("div", "", caption || "Screenshot"));
+            if (rawPath) sm.appendChild(el("div", "screenshot-path", rawPath));
+            sBox.appendChild(sm);
+            main.appendChild(sBox);
+          }
+        }
+        row.append(tile, main);
+        listHost.appendChild(row);
+      }
+      if (flashNode) { flashNode.scrollIntoView({ behavior: "smooth", block: "center" }); state.flashSeq = null; }
+    };
+
+    input.addEventListener("input", () => { state.boardQuery = input.value; fillList(); });
+    renderPills();
+    fillList();
+  }
+
+  // Tab 3: Members
+  function renderMembers(container) {
+    const session = state.session;
+    const posts = getPosts(session);
+    const membersMap = getMembersMap(session);
+
+    const bar = el("div", "search-bar");
+    const wrap = el("div", "search-wrap");
+    const input = el("input", "search-input", null, { type: "search", placeholder: "Search members", value: state.memberQuery, "aria-label": "Search members" });
+    wrap.append(createSearchSvg(), input);
+    bar.appendChild(wrap);
+    container.appendChild(bar);
+
+    const host = el("div", "member-list");
+    container.appendChild(host);
+
+    const makeRow = (m, retired) => {
+      const alpha = isAlpha(m.name, m.role);
+      const st = normState(m.state);
+      const label = displayName(m.name, m.role);
+      const row = el("button", `member-row${retired ? " is-retired" : ""}${state.selectedMember === m.name ? " is-selected" : ""}`, null, { type: "button" });
+      row.addEventListener("click", () => { state.selectedMember = state.selectedMember === m.name ? null : m.name; renderView(); });
+
+      const tile = el("div", `avatar-tile${alpha ? " is-alpha" : ""}${retired ? " is-retired" : ""}`);
+      tile.appendChild(createWolfSvg(m.name, m.role, st, alpha ? 38 : 30, alpha ? 25 : 20));
+      if (st === "waiting") tile.appendChild(el("span", "zz-badge", "zZ"));
+
+      const body = el("div", "member-body");
+      const top = el("div", "member-top");
+      const ident = el("div", "member-ident");
+      ident.appendChild(el("span", "member-handle", `@${label}`));
+      const taskLabel = alpha ? "Alpha" : getMemberTaskTitle(session, m);
+      if (taskLabel) ident.appendChild(el("span", "member-task", taskLabel));
+      const rightWrap = el("div", "member-meta-right");
+      const chans = Array.isArray(m.channels) && m.channels.length ? m.channels : ["main"];
+      for (const ch of chans.slice(0, 4)) rightWrap.appendChild(el("span", "member-chan", `#${ch}`));
+      const rightParts = [];
+      const model = m.model || m.provider || "";
+      if (model) rightParts.push(model);
+      if (m.lastPostSeq > 0) rightParts.push(`#${m.lastPostSeq}`);
+      if (rightParts.length) rightWrap.appendChild(el("span", "member-right", rightParts.join(" · ")));
+      top.append(ident, rightWrap);
+
+      const last = getLatestPostBy(posts, m.name);
+      body.appendChild(top);
+      if (last) body.appendChild(el("div", "member-preview", String(last.text || "").replace(/\s+/g, " ").trim()));
+      row.append(tile, body);
+      return row;
+    };
+
+    const fillMembers = () => {
+      host.replaceChildren();
+      const q = state.memberQuery.trim().toLowerCase();
+      const all = getMembers(session).filter((m) => !q || String(m.name || "").toLowerCase().includes(q) || String(m.model || "").toLowerCase().includes(q) || String(m.role || "").toLowerCase().includes(q));
+      const active = all.filter((m) => !isRetired(normState(m.state)));
+      const retired = all.filter((m) => isRetired(normState(m.state)));
+
+      for (const m of active) host.appendChild(makeRow(m, false));
+      if (retired.length > 0) {
+        const rHead = el("button", "retired-head", null, { type: "button", "aria-expanded": String(state.retiredOpen) });
+        rHead.append(el("span", "", `RETIRED ${retired.length}`), el("span", "chevron", state.retiredOpen ? "\u2303" : "\u2304"));
+        rHead.addEventListener("click", () => { state.retiredOpen = !state.retiredOpen; fillMembers(); });
+        host.appendChild(rHead);
+        if (state.retiredOpen) for (const m of retired) host.appendChild(makeRow(m, true));
+      }
+      if (active.length === 0 && retired.length === 0) host.appendChild(el("div", "empty", "No matching members."));
+    };
+
+    input.addEventListener("input", () => { state.memberQuery = input.value; fillMembers(); });
+    fillMembers();
+
+    const inspected = state.selectedMember ? membersMap.get(state.selectedMember) : null;
+    if (inspected) container.appendChild(buildMemberInspector(inspected));
+  }
+
+  // Tab 4: Graph (Timeline Scrubber + Pack Territory View + Mentions Graph View)
+  function stopPlayback() {
+    state.playing = false;
+    if (state.playTimer) { clearInterval(state.playTimer); state.playTimer = null; }
+  }
+
+  function hexPoints(cx, cy, r) {
+    const pts = [];
+    for (let i = 0; i < 6; i += 1) {
+      const a = (Math.PI / 3) * i;
+      pts.push(`${(cx + r * Math.cos(a)).toFixed(1)},${(cy + r * Math.sin(a)).toFixed(1)}`);
+    }
+    return pts.join(" ");
+  }
+
+  function renderPackSubView(stage, session, postsUpTo, isAtHead) {
+    const model = buildThreadsModel(session, postsUpTo, isAtHead);
+    const threads = model.threads.slice(0, 6);
+    const svg = svgEl("svg", { class: "graph-svg", viewBox: "0 0 680 390", role: "img", "aria-label": "Pack territory graph" });
+
+    const defs = svgEl("defs");
+    const waitMk = svgEl("marker", { id: "wait-arrow", viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 6, markerHeight: 6, orient: "auto" });
+    waitMk.appendChild(svgEl("path", { d: "M0,1 L7,4 L0,7 Z", fill: "#d9a452" }));
+    defs.appendChild(waitMk);
+    svg.appendChild(defs);
+
+    const r = 98;
+    const alphaPos = { x: 340, y: threads.length > 2 ? 200 : 272 };
+    const slots = threads.length === 1
+      ? [[340, 114]]
+      : threads.length === 2
+        ? [[190, 146], [490, 146]]
+        : threads.length === 3
+          ? [[154, 120], [526, 120], [340, 74]]
+          : [[154, 110], [526, 110], [154, 290], [526, 290], [340, 66], [340, 330]];
+
+    const threadCenter = new Map();
+    const memberTerritory = new Map();
+    if (model.alpha) memberTerritory.set(model.alpha.name, alphaPos);
+    threads.forEach((th, idx) => {
+      const [tx, ty] = slots[idx] || [340, 110];
+      threadCenter.set(th.id, { x: tx, y: ty });
+      for (const it of th.items) memberTerritory.set(it.name, { x: tx, y: ty });
     });
 
-    const edgeMap = new Map();
-    let latestEdgeKey = null;
-    for (const p of getPosts(state.session)) {
-      if (!pos.has(p.agent)) continue;
-      const targets = p.broadcast ? members.map((m) => m.name).filter((n) => n !== p.agent) : (p.mentions || []);
-      for (const t of targets) {
-        if (t === p.agent || !pos.has(t)) continue;
-        const key = `${p.agent}->${t}`;
-        const prev = edgeMap.get(key) || { from: p.agent, to: t, count: 0 };
-        prev.count += 1;
-        edgeMap.set(key, prev);
-        latestEdgeKey = key;
+    // Determine "Message just sent" edge (latest post in postsUpTo) and "Waiting on" edges
+    const edgesG = svgEl("g");
+    const lastPost = postsUpTo[postsUpTo.length - 1];
+    if (lastPost) {
+      const fromPt = memberTerritory.get(lastPost.agent) || alphaPos;
+      const targets = lastPost.broadcast ? threads.map((t) => threadCenter.get(t.id)) : (lastPost.mentions || []).map((n) => memberTerritory.get(n)).filter(Boolean);
+      for (const toPt of targets) {
+        if (toPt && (toPt.x !== fromPt.x || toPt.y !== fromPt.y)) {
+          edgesG.appendChild(svgEl("line", { class: "edge-sent", x1: fromPt.x, y1: fromPt.y, x2: toPt.x, y2: toPt.y }));
+        }
       }
     }
-
-    const wrap = el("div", "card-list");
-    const svg = svgEl("svg", { class: "pack-svg", viewBox: "0 0 640 376", role: "img", "aria-label": "Pack communication graph" });
-    const defs = svgEl("defs");
-    for (const [id, fill] of [["arrow-default", "rgba(255,255,255,0.34)"], ["arrow-recent", "#d9a452"]]) {
-      const mk = svgEl("marker", { id, viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 6, markerHeight: 6, orient: "auto" });
-      mk.appendChild(svgEl("path", { d: "M0,1 L7,4 L0,7 Z", fill }));
-      defs.appendChild(mk);
+    for (const th of threads) {
+      if (th.anyWorking) {
+        const toPt = threadCenter.get(th.id);
+        const dx = toPt.x - alphaPos.x;
+        const dy = toPt.y - alphaPos.y;
+        const d = Math.hypot(dx, dy) || 1;
+        edgesG.appendChild(svgEl("line", {
+          class: "edge-wait",
+          x1: (alphaPos.x + (dx / d) * 86).toFixed(1),
+          y1: (alphaPos.y + (dy / d) * 86).toFixed(1),
+          x2: (toPt.x - (dx / d) * 90).toFixed(1),
+          y2: (toPt.y - (dy / d) * 90).toFixed(1),
+          "marker-end": "url(#wait-arrow)",
+        }));
+      }
     }
-    svg.appendChild(defs);
-    if (workers.length > 0) svg.appendChild(svgEl("circle", { class: "graph-ring", cx, cy, r: ringR }));
+    svg.appendChild(edgesG);
 
-    const edgeEls = [];
-    const edgesLayer = svgEl("g");
-    for (const [key, edge] of edgeMap.entries()) {
-      const a = pos.get(edge.from);
-      const b = pos.get(edge.to);
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const ux = dx / dist;
-      const uy = dy / dist;
-      const bend = edgeMap.has(`${edge.to}->${edge.from}`) ? 24 : 10;
-      const sx = a.x + ux * (a.r + 3);
-      const sy = a.y + uy * (a.r + 3);
-      const ex = b.x - ux * (b.r + 6);
-      const ey = b.y - uy * (b.r + 6);
-      const mx = (sx + ex) / 2 - uy * bend;
-      const my = (sy + ey) / 2 + ux * bend;
-      const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
-      const isRecent = key === latestEdgeKey;
-
+    // Draw Thread territory hexagons
+    for (const th of threads) {
+      const { x, y } = threadCenter.get(th.id);
       const g = svgEl("g");
-      const path = svgEl("path", { class: isRecent ? "graph-edge is-recent" : "graph-edge", d, "marker-end": isRecent ? "url(#arrow-recent)" : "url(#arrow-default)" });
-      const lx = 0.25 * sx + 0.5 * mx + 0.25 * ex;
-      const ly = 0.25 * sy + 0.5 * my + 0.25 * ey;
-      const lbl = svgEl("text", { class: "graph-edge-label", x: lx.toFixed(1), y: (ly + 3.5).toFixed(1) });
-      lbl.textContent = String(edge.count);
-      g.append(path, svgEl("rect", { class: "graph-edge-bg", x: (lx - 9).toFixed(1), y: (ly - 7).toFixed(1), width: 18, height: 14, rx: 3 }), lbl);
-      if (isRecent) {
-        const dot = svgEl("circle", { r: 2.5, fill: "#d9a452" });
-        dot.appendChild(svgEl("animateMotion", { dur: "2.2s", repeatCount: "indefinite", path: d }));
-        g.appendChild(dot);
+      const polyCls = `hex-poly${th.allDone ? " is-done" : th.anyWorking ? " is-working" : ""}`;
+      g.appendChild(svgEl("polygon", { class: polyCls, points: hexPoints(x, y, r) }));
+
+      const tTitle = svgEl("text", { class: "hex-title", x, y: y - 54 });
+      tTitle.textContent = truncate(th.title, 20);
+      const tSub = svgEl("text", { class: "hex-sub", x, y: y - 38 });
+      tSub.textContent = `${th.doneCount}/${th.total}`;
+      g.append(tTitle, tSub);
+
+      const shown = th.items.slice(0, 5);
+      shown.forEach((it, idx) => {
+        const row = idx < 3 ? 0 : 1;
+        const colsInRow = row === 0 ? Math.min(shown.length, 3) : shown.length - 3;
+        const col = row === 0 ? idx : idx - 3;
+        const wx = x + (col - (colsInRow - 1) / 2) * 48;
+        const wy = y - 6 + row * 42;
+        const clickG = svgEl("g", { class: "hex-click", role: "button", tabindex: "0" });
+        const sprite = createWolfSvg(it.name, it.member.role, it.state, 36, 24);
+        sprite.setAttribute("x", String(wx - 18));
+        sprite.setAttribute("y", String(wy - 14));
+        const lbl = svgEl("text", { class: `hex-wolf-label${it.state === "working" ? " is-active" : ""}`, x: wx, y: wy + 18 });
+        lbl.textContent = truncate(displayName(it.name, it.member.role), 10);
+        clickG.append(sprite, lbl);
+        clickG.addEventListener("click", () => { state.selectedMember = it.name; renderView(); });
+        g.appendChild(clickG);
+      });
+      if (th.items.length > 5) {
+        const more = svgEl("text", { class: "hex-sub", x: x + 44, y: y + 34 });
+        more.textContent = `+${th.items.length - 5}`;
+        g.appendChild(more);
       }
-      edgesLayer.appendChild(g);
-      edgeEls.push({ from: edge.from, to: edge.to, el: path });
+      svg.appendChild(g);
     }
+
+    // Draw central Alpha territory hexagon
+    const ag = svgEl("g", { class: "hex-click", role: "button", tabindex: "0" });
+    const allDone = model.totalTasks > 0 && model.doneTasks === model.totalTasks;
+    const alphaSt = model.alpha ? getStateAtSeq(model.alpha, postsUpTo, isAtHead) : "working";
+    ag.appendChild(svgEl("polygon", { class: `hex-poly${allDone ? " is-done" : alphaSt === "working" ? " is-working" : ""}`, points: hexPoints(alphaPos.x, alphaPos.y, r) }));
+    const alphaSprite = createWolfSvg(model.alpha?.name || "alpha", "alpha", alphaSt, 60, 40);
+    alphaSprite.setAttribute("x", String(alphaPos.x - 30));
+    alphaSprite.setAttribute("y", String(alphaPos.y - 28));
+    const aTitle = svgEl("text", { class: "hex-title", x: alphaPos.x, y: alphaPos.y + 30 });
+    aTitle.textContent = "Alpha";
+    const aSub = svgEl("text", { class: "hex-sub", x: alphaPos.x, y: alphaPos.y + 46 });
+    aSub.textContent = `${model.doneTasks} of ${model.totalTasks} done`;
+    ag.append(alphaSprite, aTitle, aSub);
+    if (model.alpha) ag.addEventListener("click", () => { state.selectedMember = model.alpha.name; renderView(); });
+    svg.appendChild(ag);
+    stage.appendChild(svg);
+
+    const legend = el("div", "graph-legend");
+    for (const [cls, txt] of [["is-done", "Tasks done"], ["is-sent", "Message just sent"], ["is-wait", "Waiting on"]]) {
+      const it = el("span", "legend-item");
+      it.append(el("span", `legend-line ${cls}`), document.createTextNode(txt));
+      legend.appendChild(it);
+    }
+    stage.appendChild(legend);
+  }
+
+  function renderMentionsSubView(stage, session, postsUpTo, isAtHead) {
+    const members = getMembers(session);
+    const alpha = members.find((m) => isAlpha(m.name, m.role)) || members[0];
+    const allWorkers = members.filter((m) => m !== alpha);
+
+    // Count broadcasts, direct mentions, and posts without mentions
+    const broadcastsBy = new Map();
+    const postedNoMention = new Set();
+    const directEdges = new Map();
+    const allEdges = new Map();
+
+    for (const p of postsUpTo) {
+      if (p.broadcast) {
+        broadcastsBy.set(p.agent, (broadcastsBy.get(p.agent) || 0) + 1);
+        for (const m of members) {
+          if (m.name !== p.agent) {
+            const k = `${p.agent}->${m.name}`;
+            allEdges.set(k, (allEdges.get(k) || 0) + 1);
+          }
+        }
+      } else if (Array.isArray(p.mentions) && p.mentions.length > 0) {
+        for (const t of p.mentions) {
+          if (t !== p.agent) {
+            const k = `${p.agent}->${t}`;
+            directEdges.set(k, (directEdges.get(k) || 0) + 1);
+          }
+        }
+      } else {
+        postedNoMention.add(p.agent);
+      }
+    }
+
+    const visibleWorkers = allWorkers.filter((m) => !state.hideInactive || !isRetired(getStateAtSeq(m, postsUpTo, isAtHead)));
+    const cols = Math.min(Math.max(visibleWorkers.length, 1), 4);
+    const rowsCount = Math.ceil(visibleWorkers.length / cols);
+    const svgW = 700;
+    const svgH = Math.max(250, 120 + rowsCount * 68);
+    const svg = svgEl("svg", { class: "graph-svg", viewBox: `0 0 ${svgW} ${svgH}`, role: "img", "aria-label": "Mentions communication graph" });
+
+    const defs = svgEl("defs");
+    const mk = svgEl("marker", { id: "m-arrow", viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 5, markerHeight: 5, orient: "auto" });
+    mk.appendChild(svgEl("path", { d: "M0,1 L7,4 L0,7 Z", fill: "rgba(255,255,255,0.45)" }));
+    defs.appendChild(mk);
+    svg.appendChild(defs);
+
+    const pillW = 122;
+    const pillH = 28;
+    const pos = new Map();
+    if (alpha) pos.set(alpha.name, { x: svgW / 2, y: 42, w: 132, h: 32, member: alpha, alpha: true });
+
+    const colGap = 156;
+    visibleWorkers.forEach((w, idx) => {
+      const rIdx = Math.floor(idx / cols);
+      const cIdx = idx % cols;
+      const countInRow = Math.min(cols, visibleWorkers.length - rIdx * cols);
+      const startX = svgW / 2 - ((countInRow - 1) * colGap) / 2;
+      const stagger = cIdx % 2 === 1 ? 12 : 0;
+      pos.set(w.name, { x: startX + cIdx * colGap, y: 120 + rIdx * 66 + stagger, w: pillW, h: pillH, member: w, alpha: false });
+    });
+
+    // Draw edges
+    const edgesLayer = svgEl("g");
+    const drawEdges = (map, isAll) => {
+      for (const [key, count] of map.entries()) {
+        const [from, to] = key.split("->");
+        const a = pos.get(from);
+        const b = pos.get(to);
+        if (!a || !b) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist;
+        const uy = dy / dist;
+        const sx = a.x + ux * (a.w / 2 - 4);
+        const sy = a.y + uy * (a.h / 2 + 1);
+        const ex = b.x - ux * (b.w / 2 + 2);
+        const ey = b.y - uy * (b.h / 2 + 3);
+        const bend = map.has(`${to}->${from}`) ? 24 : 14;
+        const mx = (sx + ex) / 2 - uy * bend;
+        const my = (sy + ey) / 2 + ux * bend;
+        const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        edgesLayer.appendChild(svgEl("path", {
+          class: isAll ? "m-edge is-all" : "m-edge",
+          d,
+          "stroke-width": isAll ? 1 : (1 + Math.min(count, 6) * 0.45).toFixed(2),
+          "marker-end": "url(#m-arrow)",
+        }));
+        if (!isAll && count >= 2) {
+          const lx = (0.25 * sx + 0.5 * mx + 0.25 * ex).toFixed(1);
+          const ly = (0.25 * sy + 0.5 * my + 0.25 * ey).toFixed(1);
+          const lbl = svgEl("text", { class: "m-edge-count", x: lx, y: ly });
+          lbl.textContent = String(count);
+          edgesLayer.appendChild(lbl);
+        }
+      }
+    };
+    if (state.expandAll) drawEdges(allEdges, true);
+    drawEdges(directEdges, false);
     svg.appendChild(edgesLayer);
 
+    // Draw member pill nodes
     const nodesLayer = svgEl("g");
     for (const [mName, n] of pos.entries()) {
       const m = n.member;
-      const st = normState(m.state);
-      const nodeCls = `graph-node${n.alpha ? " is-alpha" : ""}${st === "working" ? " is-working" : ""}${state.selectedMember === mName ? " is-selected" : ""}`;
-      const holder = svgEl("g", { class: nodeCls, role: "button", tabindex: "0", "aria-label": `Inspect ${displayName(m.name, m.role)}` });
-      const w = n.alpha ? 48 : 36;
-      const h = n.alpha ? 32 : 24;
-      const sprite = createWolfSvg(m.name, m.role, st, w, h);
-      sprite.setAttribute("x", String(n.x - w / 2));
-      sprite.setAttribute("y", String(n.y - h / 2));
-      const label = svgEl("text", { class: "graph-node-label", x: n.x, y: n.y + n.r + 13 });
-      label.textContent = displayName(m.name, m.role);
-      const sub = svgEl("text", { class: "graph-node-sub", x: n.x, y: n.y + n.r + 24 });
-      sub.textContent = st;
-      holder.append(svgEl("circle", { class: "graph-node-circle", cx: n.x, cy: n.y, r: n.r }), sprite, label, sub);
+      const st = getStateAtSeq(m, postsUpTo, isAtHead);
+      const inactive = isRetired(st);
+      const unmentioned = postedNoMention.has(mName);
+      const g = svgEl("g", { class: "hex-click", role: "button", tabindex: "0" });
+      g.appendChild(svgEl("rect", {
+        class: `m-pill${n.alpha ? " is-alpha" : ""}${unmentioned ? " is-unmentioned" : ""}${inactive && !n.alpha ? " is-inactive" : ""}`,
+        x: (n.x - n.w / 2).toFixed(1),
+        y: (n.y - n.h / 2).toFixed(1),
+        width: n.w,
+        height: n.h,
+        rx: n.h / 2,
+      }));
+      const sprite = createWolfSvg(m.name, m.role, st, n.alpha ? 27 : 21, n.alpha ? 18 : 14);
+      sprite.setAttribute("x", String(n.x - n.w / 2 + 8));
+      sprite.setAttribute("y", String(n.y - (n.alpha ? 9 : 7)));
+      const txt = svgEl("text", { class: `m-pill-text${inactive && !n.alpha ? " is-inactive" : ""}`, x: n.x - n.w / 2 + (n.alpha ? 40 : 34), y: n.y + 4 });
+      txt.textContent = truncate(displayName(m.name, m.role), 11);
+      g.append(sprite, txt);
 
-      const toggleSelect = () => { state.selectedMember = state.selectedMember === mName ? null : mName; renderView(); };
-      holder.addEventListener("mouseenter", () => { for (const e of edgeEls) e.el.classList.toggle("is-dim", e.from !== mName && e.to !== mName); });
-      holder.addEventListener("mouseleave", () => { for (const e of edgeEls) e.el.classList.remove("is-dim"); });
-      holder.addEventListener("click", toggleSelect);
-      holder.addEventListener("keydown", (evt) => { if (evt.key === "Enter" || evt.key === " ") { evt.preventDefault(); toggleSelect(); } });
-      nodesLayer.appendChild(holder);
+      const bCount = broadcastsBy.get(mName) || 0;
+      if (bCount > 0) {
+        const bx = n.x + n.w / 2 - 14;
+        const by = n.y - n.h / 2 - 4;
+        g.appendChild(svgEl("rect", { class: "m-badge-bg", x: bx - 18, y: by - 8, width: 36, height: 15, rx: 7.5 }));
+        const bt = svgEl("text", { class: "m-badge-text", x: bx, y: by + 2.5 });
+        bt.textContent = `@all ${bCount}`;
+        g.appendChild(bt);
+      }
+      g.addEventListener("click", () => { state.selectedMember = mName; renderView(); });
+      nodesLayer.appendChild(g);
     }
     svg.appendChild(nodesLayer);
-    wrap.appendChild(svg);
+    stage.appendChild(svg);
 
-    const inspected = (state.selectedMember && pos.get(state.selectedMember)?.member) || alphaMember;
-    if (inspected) wrap.appendChild(buildMemberInspector(inspected, { embedded: true }));
-    container.appendChild(wrap);
+    const totalBroadcasts = Array.from(broadcastsBy.values()).reduce((a, b) => a + b, 0);
+    const legend = el("div", "graph-legend");
+    const addLeg = (iconNode, text) => { const it = el("span", "legend-item"); it.append(iconNode, document.createTextNode(text)); legend.appendChild(it); };
+    addLeg(el("span", "legend-line is-mention"), "@mention, width = count");
+    addLeg(el("span", "legend-line is-all"), "via @all");
+    addLeg(el("span", "legend-dotted"), "posted with no mention");
+    addLeg(el("span", "legend-badge", `@all ${totalBroadcasts}`), "@all posts, drawn by Expand @all");
+    stage.appendChild(legend);
   }
 
-  function renderMentions(container) {
-    const members = getMembers(state.session);
-    const membersMap = getMembersMap(state.session);
-    const bar = el("div", "filter-bar");
-    for (const [id, label] of [["all", "All"], ...members.map((m) => [m.name, displayName(m.name, m.role)])]) {
-      const btn = el("button", `filter-pill${state.mentionFilter === id ? " is-active" : ""}`, label, { type: "button" });
-      btn.addEventListener("click", () => { state.mentionFilter = id; renderView(); });
-      bar.appendChild(btn);
-    }
-    container.appendChild(bar);
+  function renderGraph(container) {
+    const session = state.session;
+    const allPosts = getPosts(session);
+    const maxSeq = allPosts.length > 0 ? allPosts[allPosts.length - 1].seq : 0;
+    const minSeq = allPosts.length > 0 ? allPosts[0].seq : 0;
+    const currentSeq = state.scrubSeq == null || state.scrubSeq > maxSeq ? maxSeq : Math.max(minSeq, state.scrubSeq);
+    const isAtHead = state.scrubSeq == null || currentSeq >= maxSeq;
+    const postsUpTo = allPosts.filter((p) => p.seq <= currentSeq);
 
-    const directed = getPosts(state.session).filter((p) => {
-      const targets = p.broadcast ? ["all"] : (p.mentions || []);
-      if (targets.length === 0) return false;
-      return state.mentionFilter === "all" || p.agent === state.mentionFilter || targets.includes(state.mentionFilter) || p.broadcast;
+    // Scrubber bar
+    const scrub = el("div", "scrubber-bar");
+    const startBtn = el("button", "scrub-btn", "|<", { type: "button", title: "First post", disabled: maxSeq === 0 ? "" : null });
+    const prevBtn = el("button", "scrub-btn", "<", { type: "button", title: "Previous post", disabled: currentSeq <= minSeq ? "" : null });
+    const playBtn = el("button", "scrub-btn is-primary", state.playing ? "||" : "\u25B6", { type: "button", title: state.playing ? "Pause" : "Replay", disabled: maxSeq === 0 ? "" : null });
+    const nextBtn = el("button", "scrub-btn", ">", { type: "button", title: "Next post", disabled: currentSeq >= maxSeq ? "" : null });
+    const slider = el("input", "scrub-range", null, { type: "range", min: minSeq || 0, max: maxSeq || 0, value: currentSeq || 0, "aria-label": "Timeline scrubber" });
+    if (maxSeq === 0) slider.disabled = true;
+    const liveBtn = el("button", `live-btn${isAtHead ? " is-at-head" : ""}`, null, { type: "button", title: "Jump to live" });
+    liveBtn.append(el("span", "sse-dot"), document.createTextNode(isAtHead ? "Live" : `#${currentSeq}`));
+
+    startBtn.addEventListener("click", () => { stopPlayback(); state.scrubSeq = minSeq; renderView(); });
+    prevBtn.addEventListener("click", () => { stopPlayback(); state.scrubSeq = Math.max(minSeq, currentSeq - 1); renderView(); });
+    nextBtn.addEventListener("click", () => { stopPlayback(); state.scrubSeq = currentSeq + 1 >= maxSeq ? null : currentSeq + 1; renderView(); });
+    liveBtn.addEventListener("click", () => { stopPlayback(); state.scrubSeq = null; renderView(); });
+    slider.addEventListener("input", () => {
+      stopPlayback();
+      const v = Number(slider.value);
+      state.scrubSeq = v >= maxSeq ? null : v;
+      renderView();
     });
-    if (directed.length === 0) { container.appendChild(el("div", "empty", "No directed mentions yet.")); return; }
+    playBtn.addEventListener("click", () => {
+      if (state.playing) { stopPlayback(); renderView(); return; }
+      if (isAtHead && minSeq < maxSeq) state.scrubSeq = minSeq;
+      state.playing = true;
+      renderView();
+      state.playTimer = setInterval(() => {
+        const cur = state.scrubSeq ?? minSeq;
+        if (cur >= maxSeq) { stopPlayback(); state.scrubSeq = null; renderView(); return; }
+        state.scrubSeq = cur + 1 >= maxSeq ? null : cur + 1;
+        renderView();
+      }, state.playSpeed === 2 ? 350 : 750);
+    });
+    scrub.append(startBtn, prevBtn, playBtn, nextBtn, slider, liveBtn);
+    container.appendChild(scrub);
 
-    const feed = el("div", "card-list");
-    for (const p of directed) {
-      const route = p.broadcast ? "@all" : (p.mentions || []).map((t) => `@${displayName(t, membersMap.get(t)?.role)}`).join(" ");
-      feed.appendChild(buildPostRow(p, membersMap, {
-        route,
-        showOpenStatus: true,
-        onSeqClick: () => { state.channel = "all"; state.flashSeq = p.seq; setTab("board"); },
-      }));
+    // Toolbar row
+    const toolbar = el("div", "graph-toolbar");
+    const stats = el("div", "graph-stats");
+    const spanMs = postsUpTo.length >= 2 ? (Date.parse(postsUpTo[postsUpTo.length - 1].time) - Date.parse(postsUpTo[0].time)) : 0;
+    stats.append(el("strong", "", `${postsUpTo.length} ${postsUpTo.length === 1 ? "post" : "posts"}`), document.createTextNode(spanMs > 0 ? ` over ${formatDuration(spanMs)}` : ""));
+
+    const controls = el("div", "graph-controls");
+    const seg = el("div", "seg-group", null, { role: "group", "aria-label": "Graph mode" });
+    for (const [id, lbl] of [["pack", "Pack"], ["mentions", "Mentions"]]) {
+      const b = el("button", `seg-btn${state.graphView === id ? " is-active" : ""}`, lbl, { type: "button" });
+      b.addEventListener("click", () => { state.graphView = id; renderView(); });
+      seg.appendChild(b);
     }
-    container.appendChild(feed);
+    controls.appendChild(seg);
+
+    if (state.graphView === "mentions") {
+      const makeToggle = (label, on, onClick) => {
+        const btn = el("button", `toggle-btn${on ? " is-on" : ""}`, null, { type: "button", "aria-pressed": String(on) });
+        const track = el("span", "toggle-track");
+        track.appendChild(el("span", "toggle-thumb"));
+        btn.append(track, document.createTextNode(label));
+        btn.addEventListener("click", onClick);
+        return btn;
+      };
+      controls.append(
+        makeToggle("Hide inactive", state.hideInactive, () => { state.hideInactive = !state.hideInactive; renderView(); }),
+        makeToggle("Expand @all", state.expandAll, () => { state.expandAll = !state.expandAll; renderView(); }),
+      );
+    }
+
+    const speed = el("select", "speed-select", null, { "aria-label": "Replay speed" });
+    speed.append(el("option", "", "1x", { value: "1" }), el("option", "", "2x", { value: "2" }));
+    speed.value = String(state.playSpeed);
+    speed.addEventListener("change", () => { state.playSpeed = Number(speed.value) || 1; });
+    controls.appendChild(speed);
+
+    toolbar.append(stats, controls);
+    container.appendChild(toolbar);
+
+    const stage = el("div", "graph-stage");
+    if (state.graphView === "pack") renderPackSubView(stage, session, postsUpTo, isAtHead);
+    else renderMentionsSubView(stage, session, postsUpTo, isAtHead);
+    container.appendChild(stage);
+
+    const inspected = state.selectedMember ? getMembersMap(session).get(state.selectedMember) : null;
+    if (inspected) container.appendChild(buildMemberInspector(inspected));
   }
 
-  function renderBoard(container) {
-    const channels = getChannels(state.session);
-    const posts = getPosts(state.session);
-    const membersMap = getMembersMap(state.session);
-    const counts = new Map();
-    for (const p of posts) counts.set(p.channel || "main", (counts.get(p.channel || "main") || 0) + 1);
-    if (state.channel !== "all" && !channels.some((c) => c.name === state.channel)) state.channel = "all";
+  // Header & shell rendering
+  function renderHeader() {
+    const s = state.session;
+    dom.sessionTitle.textContent = s ? (s.title || s.id) : "T3 Pack";
+    document.title = s ? `${s.title || s.id} - T3 Pack` : "T3 Pack";
 
-    const bar = el("div", "filter-bar");
-    for (const [id, label, archived] of [["all", `all (${posts.length})`, false], ...channels.map((c) => [c.name, `#${c.name} (${counts.get(c.name) || 0})${c.archived ? " archived" : ""}`, Boolean(c.archived)])]) {
-      const btn = el("button", `filter-pill${state.channel === id ? " is-active" : ""}${archived ? " is-archived" : ""}`, label, { type: "button" });
-      btn.addEventListener("click", () => { state.channel = id; renderView(); });
-      bar.appendChild(btn);
-    }
-    container.appendChild(bar);
-
-    const visible = state.channel === "all" ? posts : posts.filter((p) => (p.channel || "main") === state.channel);
-    if (visible.length === 0) { container.appendChild(el("div", "empty", "No messages in this channel.")); return; }
-
-    const feed = el("div", "card-list");
-    let flashNode = null;
-    for (const p of visible) {
-      const row = buildPostRow(p, membersMap, { flash: state.flashSeq === p.seq, showScreenshot: true });
-      if (state.flashSeq === p.seq) flashNode = row;
-      feed.appendChild(row);
-    }
-    container.appendChild(feed);
-    if (flashNode) { flashNode.scrollIntoView({ behavior: "smooth", block: "center" }); state.flashSeq = null; }
-  }
-
-  function renderSessionSelect() {
     dom.sessionSelect.replaceChildren();
-    if (state.sessions.length === 0) {
-      dom.sessionSelect.appendChild(el("option", "", "No sessions"));
-      dom.sessionSelect.disabled = true;
-      return;
-    }
-    dom.sessionSelect.disabled = false;
-    for (const s of state.sessions) {
-      const opt = el("option", "", s.title || s.id, { value: s.id });
-      opt.selected = s.id === state.selectedSessionId;
+    dom.sessionSelect.hidden = state.sessions.length <= 1;
+    for (const item of state.sessions) {
+      const opt = el("option", "", item.title || item.id, { value: item.id });
+      opt.selected = item.id === state.selectedSessionId;
       dom.sessionSelect.appendChild(opt);
     }
+
+    const posts = getPosts(s);
+    const activeMembers = getMembers(s).filter((m) => !isRetired(normState(m.state)));
+    dom.boardCount.textContent = posts.length > 0 ? String(posts.length) : "";
+    dom.membersCount.textContent = activeMembers.length > 0 ? String(activeMembers.length) : "";
   }
 
   function renderView() {
+    renderHeader();
     const prevScroll = dom.view.scrollTop;
     const inner = el("div", "view-inner");
     if (!state.session) {
@@ -649,14 +1176,15 @@
       empty.append(createWolfSvg("alpha", "alpha", "working", 60, 40), el("div", "", "No active session. Waiting for alpha to start one."));
       inner.appendChild(empty);
     } else if (state.tab === "overview") renderOverview(inner);
-    else if (state.tab === "pack") renderPackGraph(inner);
-    else if (state.tab === "mentions") renderMentions(inner);
-    else renderBoard(inner);
+    else if (state.tab === "board") renderBoard(inner);
+    else if (state.tab === "members") renderMembers(inner);
+    else renderGraph(inner);
     dom.view.replaceChildren(inner);
     dom.view.scrollTop = prevScroll;
   }
 
   function setTab(nextTab) {
+    if (nextTab !== "graph") stopPlayback();
     state.tab = nextTab;
     for (const btn of dom.tabs) {
       const active = btn.dataset.tab === nextTab;
@@ -667,6 +1195,7 @@
     renderView();
   }
 
+  // Read-only API & SSE
   const apiGet = async (url) => {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -677,11 +1206,14 @@
     const data = await apiGet("/api/sessions");
     state.sessions = (Array.isArray(data?.sessions) ? data.sessions : []).sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || 0) || 0) - (Date.parse(a.updatedAt || a.createdAt || 0) || 0));
     state.activeSessionId = data?.activeSessionId || null;
-    renderSessionSelect();
+    renderHeader();
     return state.sessions;
   }
 
   async function selectSession(id, updateUrl = true) {
+    stopPlayback();
+    state.scrubSeq = null;
+    state.selectedMember = null;
     state.selectedSessionId = id || null;
     if (!id) { state.session = null; renderView(); return; }
     const data = await apiGet(`/api/sessions/${encodeURIComponent(id)}`);
@@ -689,14 +1221,13 @@
     if (updateUrl) {
       try { const u = new URL(window.location.href); u.searchParams.set("session", id); window.history.replaceState(null, "", u.toString()); } catch {}
     }
-    renderSessionSelect();
     renderView();
   }
 
   const setSseState = (live) => {
     state.sseConnected = live;
     dom.sseStatus.className = `sse-status ${live ? "is-live" : "is-reconnecting"}`;
-    dom.sseLabel.textContent = live ? "live" : "reconnecting";
+    dom.sseLabel.textContent = live ? "Live" : "Reconnecting";
   };
 
   function handleSse(eventType, raw) {
@@ -709,8 +1240,12 @@
     const type = eventType || parsed.type;
 
     if (type === "snapshot") {
-      if (Array.isArray(data.sessions)) { state.sessions = data.sessions; state.activeSessionId = data.activeSessionId ?? state.activeSessionId; renderSessionSelect(); }
-      if (data.session?.id && (!state.selectedSessionId || state.selectedSessionId === data.session.id)) { state.selectedSessionId = data.session.id; state.session = data.session; renderSessionSelect(); renderView(); }
+      if (Array.isArray(data.sessions)) { state.sessions = data.sessions; state.activeSessionId = data.activeSessionId ?? state.activeSessionId; }
+      if (data.session?.id && (!state.selectedSessionId || state.selectedSessionId === data.session.id)) {
+        state.selectedSessionId = data.session.id;
+        state.session = data.session;
+        renderView();
+      } else renderHeader();
       return;
     }
     if (type === "session_updated") {
@@ -719,8 +1254,11 @@
         const summary = { id: data.session.id, title: data.session.title, status: data.session.status, updatedAt: data.session.updatedAt };
         const idx = state.sessions.findIndex((s) => s.id === summary.id);
         if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...summary }; else state.sessions.unshift(summary);
-        if (!state.selectedSessionId || state.selectedSessionId === summary.id) { state.selectedSessionId = summary.id; state.session = data.session; renderView(); }
-        renderSessionSelect();
+        if (!state.selectedSessionId || state.selectedSessionId === summary.id) {
+          state.selectedSessionId = summary.id;
+          state.session = data.session;
+          renderView();
+        } else renderHeader();
       }
       return;
     }
@@ -759,7 +1297,6 @@
   }
 
   async function init() {
-    dom.brandWolf.appendChild(createWolfSvg("alpha", "alpha", "working", 36, 24));
     for (const btn of dom.tabs) btn.addEventListener("click", () => setTab(btn.dataset.tab));
     dom.sessionSelect.addEventListener("change", () => { if (dom.sessionSelect.value) selectSession(dom.sessionSelect.value, true).catch(() => {}); });
     connectSse();

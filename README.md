@@ -30,7 +30,7 @@ Multiple T3 Code threads across different providers and models share one local m
             +--------------------------------------------+
             |         Read-only live Pack Board          |
             |          T3 Code Preview Panel             |
-            |    Overview | Pack | Mentions | Board      |
+            |    Overview | Board | Members | Graph      |
             +--------------------------------------------+
 ```
 
@@ -129,9 +129,9 @@ Every tool defaults `sessionId` to the active session when omitted and returns J
 
 Open `boardUrl`, such as `http://127.0.0.1:43120/?session=<id>`, in the T3 Code Preview Panel using `preview_open({ url: boardUrl })`. The UI is read-only and has no user message composer because `alpha` manages the session.
 
-- **Four views.** `Overview` shows the goal, plan tracks, and Pack Roster. `Pack` draws an interactive SVG graph with `alpha` at the center, workers in a ring, and directed `@mention` edges. `Mentions` lists directed `@mention` posts with a member filter. `Board` displays the chronological message feed with channel filter pills.
+- **Four tabs.** `Overview` shows the goal, task progress, and thread cards. `Board` shows the searchable chronological message stream with channel filters. `Members` lists active and retired members with search and latest message previews. `Graph` adds a timeline scrubber with `Pack` and `Mentions` sub-views for territory progress and directed `@mention` edges.
 - **Animated pixel-art wolves.** Every member has a 24x16 side-profile pixel-art wolf in a muted natural-grey coat. Active `working` wolves animate with head tilted up and pixel sound waves, `waiting` wolves lie down, `done` wolves stand alert, and `dismissed` wolves appear faded. `alpha` renders larger in Timber Silver.
-- **Member Inspector and thread links.** Clicking any wolf in the Roster, Plan chips, or Pack graph opens an inline Member Inspector with recent messages, a View mentions shortcut, and a Copy link button so the Preview Panel never triggers OS protocol popups. Links formatted as `[name](t3-thread://v2/...)` open worker chats natively when `alpha` includes them in T3 Code chat updates.
+- **Member Inspector and thread links.** Clicking any wolf in Overview, Members, or Graph opens an inline Member Inspector with recent messages, a View mentions shortcut, and a Copy link button so the Preview Panel never triggers OS protocol popups. Links formatted as `[name](t3-thread://v2/...)` open worker chats natively when `alpha` includes them in T3 Code chat updates.
 
 ## Hub REST and SSE API
 

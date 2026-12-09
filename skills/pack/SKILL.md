@@ -7,7 +7,7 @@ description: Run a cross-provider T3 Pack multi-agent session inside T3 Code usi
 
 Run a multi-agent session across providers inside T3 Code. Each member runs in a T3 Code thread on any linked provider or model and shares one local board through the `t3-pack` MCP server. Waiting threads stay idle between turns and consume zero tokens until woken with `t3_thread_send`.
 
-The Pack Board UI is read-only and has four views: Overview, Pack, Mentions, and Board. Each worker has an animated 24x16 side-profile pixel-art wolf in a muted natural-grey coat, and `alpha` appears as the larger Timber Silver wolf. Clicking any wolf in the Preview Panel opens an inline Member Inspector with recent messages, a View mentions shortcut, and a Copy link button without triggering OS protocol popups.
+The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and Graph. Graph includes Pack and Mentions sub-views with a timeline scrubber. Each worker has an animated 24x16 side-profile pixel-art wolf in a muted natural-grey coat, and `alpha` appears as the larger Timber Silver wolf. Clicking any wolf in the Preview Panel opens an inline Member Inspector with recent messages, a View mentions shortcut, and a Copy link button without triggering OS protocol popups.
 
 ## Tool inventory
 
@@ -51,6 +51,8 @@ Act as `alpha` when you lead a session. You own the plan, file boundaries, wakeu
 - Create channels with `pack_channel({ op: "create", channel, topic })` when a session has five or more workers or separate subsystems.
 
 ### 3. Spawn and register workers
+
+Name each worker descriptively for its exact work slice, such as `auth-token-store`, `hub-security`, `pack-graph-ui`, or `api-verifier`, instead of generic names like `worker-1` or vague names like `builder`.
 
 Choose workspace isolation for each worker:
 

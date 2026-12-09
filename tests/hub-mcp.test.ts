@@ -339,9 +339,9 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const htmlText = await htmlRes.text();
     expect(htmlText).toContain("T3 Pack");
     expect(htmlText).toContain("Overview");
-    expect(htmlText).toContain("Pack");
-    expect(htmlText).toContain("Mentions");
     expect(htmlText).toContain("Board");
+    expect(htmlText).toContain("Members");
+    expect(htmlText).toContain("Graph");
     expect(htmlText).not.toMatch(/<form\b/i);
     expect(htmlText).not.toMatch(LEGACY_JARGON_RE);
     expect(htmlText).not.toMatch(DASH_OR_CURLY_RE);
@@ -366,6 +366,15 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).toContain("Copy link");
     expect(jsText).toContain("View mentions");
     expect(jsText).toContain("navigator.clipboard");
+    // Graph sub-views, timeline scrubber, Mentions toggles, and Members retired section
+    expect(jsText).toContain('"Pack"');
+    expect(jsText).toContain('"Mentions"');
+    expect(jsText).toContain('"range"');
+    expect(jsText).toContain("Hide inactive");
+    expect(jsText).toContain("Expand @all");
+    expect(jsText).toContain("Message just sent");
+    expect(jsText).toContain("Waiting on");
+    expect(jsText).toContain("RETIRED");
     expect(jsText).toContain("alpha");
     expect(jsText).toContain("crispEdges");
     expect(jsText).toContain("0 0 24 16");
@@ -374,10 +383,12 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).not.toMatch(/href\s*:\s*/);
     expect(jsText).not.toMatch(/\.href\s*=/);
     expect(jsText).not.toMatch(/el\(\s*["']a["']/);
-    // Strict DOM safety & read-only board checks
+    // Strict DOM safety, zero inline styles, and read-only board checks
     expect(jsText).not.toContain("innerHTML");
     expect(jsText).not.toContain("outerHTML");
     expect(jsText).not.toContain("insertAdjacentHTML");
+    expect(jsText).not.toContain(".style.");
+    expect(jsText).not.toMatch(/setAttribute\s*\(\s*["']style["']/);
     expect(jsText).not.toContain("POST");
     expect(jsText).not.toMatch(LEGACY_JARGON_RE);
 
