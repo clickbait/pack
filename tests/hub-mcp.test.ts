@@ -466,7 +466,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(wolvesRes.headers.get("content-security-policy")).toContain("script-src 'self'");
     const wolvesText = await wolvesRes.text();
     expect(wolvesText).toContain("window.PackWolves");
-    expect(wolvesText).toContain("0 0 32 24");
+    expect(wolvesText).toContain("0 0 64 48");
     expect(wolvesText).toContain("crispEdges");
     for (const pose of ["working", "waiting", "done", "blocked", "dismissed"]) {
       expect(wolvesText, `wolves.js should support pose ${pose}`).toContain(pose);
@@ -535,20 +535,20 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const waitingSvg = packWolves.createWolfSvg("scout", "author", "waiting");
     const waitingBody = groupByClass(waitingSvg, "wolf-waiting-body")!;
     expect(waitingBody).toBeDefined();
-    expect(minRectY(waitingBody)).toBe(1); // standing wolf ears start at row 1
+    expect(minRectY(waitingBody)).toBe(4); // standing wolf ears start at row 4
     expect(groupByClass(waitingSvg, "wolf-breath-a")).toBeUndefined();
 
     const doneSvg = packWolves.createWolfSvg("scout", "author", "done");
     const doneBody = groupByClass(doneSvg, "wolf-breath-a")!;
     expect(doneBody).toBeDefined();
-    expect(minRectY(doneBody)).toBe(8); // sleeping wolf starts at row 8
+    expect(minRectY(doneBody)).toBe(15); // sleeping wolf starts at row 15
     expect(groupByClass(doneSvg, "wolf-crest-glint")).toBeDefined();
 
     const dismissedSvg = packWolves.createWolfSvg("scout", "author", "dismissed");
     const dismissedBody = groupByClass(dismissedSvg, "wolf-dismissed-body")!;
     expect(dismissedBody).toBeDefined();
     expect(dismissedSvg.attrs.class).toContain("wolf-dismissed");
-    expect(minRectY(dismissedBody)).toBe(8); // same sleeping silhouette as done
+    expect(minRectY(dismissedBody)).toBe(15); // same sleeping silhouette as done
     const rectGeom = (g: SvgStub) => g.children.filter((c) => c.tag === "rect").map((r) => `${r.attrs.x},${r.attrs.y},${r.attrs.width}`);
     const rectFills = (g: SvgStub) => new Set(g.children.filter((c) => c.tag === "rect").map((r) => r.attrs.fill));
     expect(rectGeom(dismissedBody)).toEqual(rectGeom(doneBody));

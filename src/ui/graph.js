@@ -55,7 +55,7 @@
   function wolf(name, role, pose, w, hgt, title) {
     const api = window.PackWolves;
     if (api?.createWolfSvg) return api.createWolfSvg(name, role, pose, w, hgt, title ? { title } : undefined);
-    return s("svg", { width: w, height: hgt, viewBox: "0 0 32 24" });
+    return s("svg", { width: w, height: hgt, viewBox: "0 0 64 48" });
   }
 
   function timeline(ctx) {

@@ -6,23 +6,23 @@
   const T3_CODE_RE = /^t3code:\/\/threads\/([A-Za-z0-9._-]+)\/((?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+)$/;
   const UNSAFE_PCT_RE = /%(?:00|2e|2f|5c)/i;
 
-  // 24x16 side-profile pixel-art wolf poses (O=outline, D=shadow, M=coat, L=light, E=eye, S/H=alpha ridge)
+  // 24x16 fallback side-profile pixel-art wolf poses (D=dark, M=coat, L=light, W=white, N=nose/paws, E=eye, I=inner ear, S/H=alpha ridge)
   const POSES = {
     workingA: {
       y0: 1,
-      rows: ".................MO.....|.............O..MML.....|............OM.MMLL.....|............OMMEML......|...........OMMMMMLL.....|..........ODMMMMMLL.....|.........ODMMMMMMLL.....|........ODMMMMMMML......|.......ODMMMMMMMMD......|.L....ODMMMMMMMMD.......|.LM..ODMMMMD.MMMD.......|..MMOODMMMMD..MMD.......|...DDDDMMMD...MMD.......|......ODDDMM..MML.......".split("|"),
+      rows: "...................MN...|.............D.D..MWN...|............DIIDIMMW....|.............DIMNEML....|............DMMMLLL.....|.....DDDDDDDMMWWLLL.....|...DDMMMMMMMMMWWLLM.....|..DMMMDMMMMMMMWWLL......|.DMMLD.DMMMMMMLLL.......|.WLLD..DMMDS.SDMD.......|.......DM.DS.S.DM.......|.......DM..S.S..M.......|.......DM..S.S..M.......|.......NN..N.N..NN......".split("|"),
     },
     workingB: {
       y0: 0,
-      rows: ".................MO.....|.............O..MML.....|............OM.MMLL.....|............OMMEML......|...........OMMMMMLL.....|..........ODMMMMMLL.....|.........ODMMMMMMLL.....|........ODMMMMMMML......|.......ODMMMMMMMMD......|.L....ODMMMMMMMMD.......|.LM..ODMMMMMMMMD........|..MMOODMMMMD.MMMD.......|..DMMODMMMMD..MMD.......|...DDDDMMMD...MMD.......|......ODDDMM..MML.......".split("|"),
+      rows: "...................MN...|.............D.D..MWN...|............DIIDIMMW....|.............DIMNEML....|............DMMMLLL.....|.....DDDDDDDMMWWLLL.....|...DDMMMMMMMMMWWLLM.....|..DMMMDMMMMMMMWWLL......|.DMMLD.DMMMMMMLLL.......|.WLLD..DMMDS.SDMD.......|.......DM.DS.S.DM.......|.......DM..S.S..M.......|.......DM..S.S..M.......|.......DM..S.S..M.......|.......NN..N.N..NN......".split("|"),
     },
     waiting: {
       y0: 2,
-      rows: "...............O.O......|...............OMM......|..............OMMMEMM...|.............ODMMMMMMMO.|............ODMMMMMMLL..|......OO...OODMMMMMLL...|....OMMMOOOOMMMMMMML....|..OMMMMMMMMMMMMMMMML....|.LLMMMD.ODMMDLLLLMMMD...|.LLM....ODMMD....MDMD...|........OD.MD...MD.MD...|.......OD..MD...MD.MD...|.......MO..MO...MO.MO...".split("|"),
+      rows: "..............D.D.......|.............DIIDD......|.............DMMMMD.....|............DMMNEMMMN...|............DMLMMWWWN...|.....DDDDDDDDMLLLLWW....|...DDMMMMMMMMWWLLLM.....|..DMMMDMMMMMMWWLLD......|.DMMLD.DMMMMMLLLD.......|.WLLD..DMMDS.SDMD.......|.......DM.DS.S.DM.......|.......DM..S.S.DM.......|.......NN..N.N.NN.......".split("|"),
     },
     done: {
       y0: 8,
-      rows: "...............O.O......|........OOOOO..OMM......|......OMMMMMMOOMMMEM....|....OMMMMMMMMMMMMMMMMO..|..OMMMMDMMMMMMMDMMMMLL..|.LLMMMDMMMMMMMMDLLLLLLL.|.LLDDDDDDDDDDDDDMMMMMMO.".split("|"),
+      rows: "..............D.D.......|.............DIIDD......|.....DDDDD..DMMMMD......|...DDMMMMMDDMMNNMMMMN...|..DMMMMMMMMMLMMWWWWWN...|.DMMLDMMLLWWWWLLLLMMD...|..DDDLLLLLLLLDDDMMNNN...".split("|"),
     },
   };
 
@@ -33,23 +33,23 @@
   };
 
   const WAVE_GROUPS = [
-    ["wave-1", [[20, 1], [21, 2]]],
-    ["wave-2", [[21, 0], [22, 1], [22, 2]]],
-    ["wave-3", [[22, 0], [23, 1], [23, 2], [22, 3]]],
+    ["wave-1", [[21, 0], [21, 1]]],
+    ["wave-2", [[22, 0], [22, 1], [22, 2]]],
+    ["wave-3", [[23, 0], [23, 1], [23, 2], [23, 3]]],
   ];
 
-  const ALPHA_COAT = { M: "#aeb4bc", L: "#d8dde3", D: "#7b828c", O: "#2e333c", E: "#d9a452", V: "#d9a452", S: "#394252", H: "#556176" };
-  const USER_COAT = { M: "#b8c0c8", L: "#e2e7ec", D: "#828a94", O: "#31363f", E: "#d9a452", V: "#b8c0c8" };
-  const DISMISSED_COAT = { M: "#4c535e", L: "#6f7782", D: "#3d434d", O: "#22262d", E: "#8a929c", V: "#5d6570", S: "#30353e", H: "#4c535e" };
+  const ALPHA_COAT = { M: "#9098a4", L: "#cdd3dc", W: "#f1f4f8", D: "#646b77", N: "#1c2026", E: "#f5c249", I: "#e0a23a", V: "#f7cf6b", S: "#434954", H: "#556176" };
+  const USER_COAT = { M: "#9aa2ae", L: "#d4dae2", W: "#f4f6f8", D: "#6d7582", N: "#1c2026", E: "#fcd34d", I: "#e3aa46", V: "#cbd5e1", S: "#4b525e" };
+  const DISMISSED_COAT = { M: "#4c535f", L: "#656d7a", W: "#7e8794", D: "#3a404a", N: "#1b1e24", E: "#88919e", I: "#58606c", V: "#656d7a", S: "#2b3038", H: "#4c535f" };
   const WORKER_COATS = [
-    { M: "#8f959c", L: "#c4c9cf", D: "#636970", O: "#2b2f36", E: "#d4c39a", V: "#c4c9cf" },
-    { M: "#9e7e78", L: "#cbb6b1", D: "#6f5550", O: "#302423", E: "#dec49b", V: "#cbb6b1" },
-    { M: "#7a8c9b", L: "#b5c3ce", D: "#526270", O: "#232c35", E: "#cfdbe3", V: "#b5c3ce" },
-    { M: "#7f8f83", L: "#b8c4bb", D: "#56645a", O: "#242c27", E: "#d4cfa0", V: "#b8c4bb" },
-    { M: "#9e907b", L: "#cdc3b3", D: "#6e6352", O: "#2f2a22", E: "#e0c896", V: "#cdc3b3" },
-    { M: "#8d7f90", L: "#c2b7c5", D: "#615564", O: "#2a242c", E: "#d8cadc", V: "#c2b7c5" },
-    { M: "#6b717a", L: "#a1a7b0", D: "#494e56", O: "#1f2228", E: "#d9b46c", V: "#a1a7b0" },
-    { M: "#968073", L: "#c8b9af", D: "#68564c", O: "#2d2520", E: "#dcc194", V: "#c8b9af" },
+    { M: "#adb6c2", L: "#dae0e8", W: "#f6f8fa", D: "#788290", N: "#1c2026", E: "#7dd3fc", I: "#e0b058", V: "#bae6fd", S: "#525a66" },
+    { M: "#b87145", L: "#e0ac82", W: "#f7e3cf", D: "#864e2f", N: "#1e120c", E: "#fde047", I: "#f0b452", V: "#fdba74", S: "#5c3520" },
+    { M: "#7695b5", L: "#b7cde2", W: "#e7f1fa", D: "#4f6985", N: "#131b24", E: "#7dd3fc", I: "#dfae58", V: "#7dd3fc", S: "#324559" },
+    { M: "#749170", L: "#adc4a8", W: "#dfeade", D: "#50694e", N: "#141b14", E: "#fbbf24", I: "#deb050", V: "#bbf7d0", S: "#344533" },
+    { M: "#b8ad8e", L: "#ded5bc", W: "#f6f1e4", D: "#877d64", N: "#1f1d16", E: "#f59e0b", I: "#e3aa49", V: "#e7dcc0", S: "#5c5543" },
+    { M: "#716cb0", L: "#a6a2d6", W: "#dcdaf5", D: "#4e4985", N: "#141226", E: "#fde047", I: "#e0ab52", V: "#a5b4fc", S: "#332f5c" },
+    { M: "#5b6578", L: "#98a4b8", W: "#d6dee8", D: "#3c4454", N: "#101218", E: "#fbbf24", I: "#d99b38", V: "#94a3b8", S: "#262b35" },
+    { M: "#9c8270", L: "#cbb6a5", W: "#ede0d4", D: "#735d50", N: "#1d1613", E: "#fcd34d", I: "#dfa34d", V: "#d6bfae", S: "#4e3f37" },
   ];
 
   const state = {

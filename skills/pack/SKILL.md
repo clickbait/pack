@@ -176,6 +176,7 @@ Precedence, highest first: the user's current instructions, then `~/.t3-pack/rou
 - Pick the cheapest tier that completes the slice at full quality.
 - Put the reviewer on a different model family than the author when two providers are linked.
 - Escalate one tier only after a slice fails review twice or posts `[blocked]`.
+- For images, pixel-art sprites, and custom icons, use Nano Banana (`image-generator` or the linked image-generation tool) when available instead of hand-coding raw pixel grids or ASCII art; quantize or trim the generated output into crisp assets as needed.
 
 ## Worker brief template
 
