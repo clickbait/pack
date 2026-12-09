@@ -40,7 +40,7 @@ Act as `alpha` when you lead a session. You own the plan, file boundaries, wakeu
 ### 1. Start the session and open the board
 
 1. Call `pack_session` with `action: "create"`, `title`, `goalTitle`, and `goalLine`.
-2. Open the live Pack Board with `preview_open({ url: boardUrl })`.
+2. Open the live Pack Board with `preview_open({ url: boardUrl })`, and print `boardUrl` on its own line in your reply to the user so they can reopen it if they close the Preview Panel. Print `boardUrl` on its own line again whenever the user asks to reopen the board.
 3. Register yourself with `pack_join` using `name: "alpha"`, `role: "alpha"`, your `provider`, your `model`, and your `threadId` and `threadLink` if available.
 4. Call `orchestrator_capabilities` to inspect linked providers and models, then assign each role using the model routing rules below.
 

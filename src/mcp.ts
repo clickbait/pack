@@ -106,7 +106,10 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         if (args.action === "create") {
           const { title, goalTitle, goalLine, tasks, threads } = args;
           const res = await hubClient.createSession({ title, goalTitle, goalLine, tasks, threads });
-          return { ...res, note: `Session "${res.session.title}" (${res.session.id}) is active. Alpha should open the Pack Board now with: preview_open({ url: "${res.boardUrl}" })` };
+          return {
+            ...res,
+            note: `Session "${res.session.title}" (${res.session.id}) is active. Alpha should open the Pack Board with preview_open({ url: "${res.boardUrl}" }) and print ${res.boardUrl} on its own line in the reply to the user so they can reopen it if they close the Preview Panel.`,
+          };
         }
         if (args.action === "list") {
           const res = await hubClient.listSessions();
