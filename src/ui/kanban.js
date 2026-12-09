@@ -46,90 +46,247 @@
     return hay.some((v) => String(v || "").toLowerCase().includes(q));
   }
 
-  function memberChip(ctx, name, cls, withWolf) {
-    const { el } = ctx;
+  const lower = (v) => String(v || "").toLowerCase();
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+  // Posts grouped by lowercase taskId, oldest first.
+  function postsByTask(ctx) {
+    const raw = Array.isArray(ctx.posts) ? ctx.posts : Array.isArray(ctx.session?.posts) ? ctx.session.posts : [];
+    const map = new Map();
+    for (const p of raw) {
+      if (!p || typeof p.taskId !== "string" || !p.taskId) continue;
+      const k = lower(p.taskId);
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(p);
+    }
+    for (const arr of map.values()) arr.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    return map;
+  }
+
+  function memberState(ctx, name) {
     const m = ctx.membersMap.get(name);
-    const st = m ? (ctx.blockedSet.has(name) && !ctx.isRetired(ctx.normState(m.state)) ? "blocked" : ctx.normState(m.state)) : "waiting";
+    if (!m) return "waiting";
+    const st = ctx.normState(m.state);
+    return ctx.blockedSet.has(name) && !ctx.isRetired(st) ? "blocked" : st;
+  }
+
+  // Enter/Space activate a div[role=button]; ignore keys bubbling up from nested buttons and links.
+  function makeActivatable(node, fn) {
+    node.addEventListener("click", fn);
+    node.addEventListener("keydown", (e) => {
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      fn();
+    });
+  }
+
+  function miniWolf(ctx, name) {
+    const m = ctx.membersMap.get(name);
+    const st = memberState(ctx, name);
     const label = ctx.displayName(name, m?.role);
-    const model = m ? [m.provider, m.model].filter(Boolean).join(" / ") : "";
-    const tip = [`@${label}`, m?.role, model, m ? st : "not in roster"].filter(Boolean).join(" | ");
-    const selected = ctx.state.selectedMember === name ? " is-selected" : "";
-    const btn = el("button", `${cls} is-${st}${selected}`, null, { type: "button", title: `Inspect ${tip}` });
-    if (withWolf) btn.appendChild(ctx.createWolfSvg(name, m?.role, st, 28, 21));
-    btn.append(el("span", "kb-member-name", label), el("span", `kb-state-dot is-${st}`, null, { "aria-hidden": "true" }));
-    btn.addEventListener("click", () => ctx.toggleMember(name));
+    const btn = ctx.el("button", `kb-mini-wolf is-${st}`, null, { type: "button", title: `@${label} (${m ? st : "not in roster"})`, "aria-label": `Inspect @${label}` });
+    btn.append(ctx.createWolfSvg(name, m?.role, st, 22, 17), ctx.el("span", `kb-state-dot is-${st}`, null, { "aria-hidden": "true" }));
+    btn.addEventListener("click", (e) => { e.stopPropagation(); ctx.toggleMember(name); });
     return btn;
   }
 
-  function buildCard(task, ctx, summary) {
+  function buildCard(task, ctx, summary, linked) {
     const { el } = ctx;
-    const deps = list(task.blockedBy);
-    const unresolved = summary.unresolved.get(task.id) || [];
-    const isFlash = ctx.state.flashTaskId && String(ctx.state.flashTaskId).toLowerCase() === String(task.id).toLowerCase();
-    const card = el("article", `kb-card is-${task.status}${task.priority === "urgent" ? " is-urgent" : ""}${isFlash ? " is-flash" : ""}`, null, { id: `task-${task.id}`, "aria-label": `${task.id} ${task.title || ""}` });
+    const unresolved = task.status === "done" ? [] : summary.unresolved.get(task.id) || [];
+    const isFlash = ctx.state.flashTaskId && lower(ctx.state.flashTaskId) === lower(task.id);
+    const isSelected = ctx.state.selectedTaskId && lower(ctx.state.selectedTaskId) === lower(task.id);
+    const card = el("article", `kb-card is-${task.status}${task.priority === "urgent" ? " is-urgent" : ""}${isFlash ? " is-flash" : ""}${isSelected ? " is-selected" : ""}`, null, {
+      id: `task-${task.id}`, role: "button", tabindex: "0", "aria-label": `${task.id} ${task.title || ""}`,
+    });
+    makeActivatable(card, () => ctx.openTask?.(task.id));
 
     const head = el("div", "kb-card-head");
     head.appendChild(el("span", "kb-id", task.id));
     if (task.priority === "high" || task.priority === "urgent") head.appendChild(el("span", `kb-priority is-${task.priority}`, task.priority));
     if (task.workstream) head.appendChild(el("span", "kb-workstream", task.workstream, { title: `Workstream ${task.workstream}` }));
-    // Waiting cards need no pill: the dependency row already says "Blocked by <id>".
-    if (task.status === "todo" && unresolved.length === 0) head.appendChild(el("span", "kb-ready is-ready", "Ready"));
+    if (unresolved.length > 0) head.appendChild(el("span", "kb-ready kb-blocked-pill", `Blocked (${unresolved.length})`, { title: `Waiting on ${unresolved.join(", ")}` }));
+    else if (task.status === "todo") head.appendChild(el("span", "kb-ready is-ready", "Ready"));
     card.appendChild(head);
 
-    card.appendChild(el("h4", "kb-title", task.title || task.id));
-    if (task.description) card.appendChild(el("p", "kb-desc", ctx.truncate(String(task.description).replace(/\s+/g, " ").trim(), 180), { title: task.description }));
+    card.appendChild(el("h4", "kb-title", task.title || task.id, { title: task.title || task.id }));
+
+    const foot = el("div", "kb-card-foot");
+    const assignees = list(task.assignees);
+    const stack = el("div", "kb-wolf-stack", null, { "aria-label": "Assignees" });
+    if (assignees.length === 0) stack.appendChild(el("span", "kb-unassigned", "Unassigned"));
+    for (const name of assignees.slice(0, 3)) stack.appendChild(miniWolf(ctx, name));
+    if (assignees.length > 3) stack.appendChild(el("span", "kb-more", `+${assignees.length - 3}`, { title: assignees.slice(3).map((n) => `@${n}`).join("\n") }));
+    foot.appendChild(stack);
+
+    const meta = el("div", "kb-card-meta");
+    const reviewers = list(task.reviewers);
+    const owns = list(task.owns);
+    if (reviewers.length > 0) meta.appendChild(el("span", "meta-mono", `${reviewers.length} rev`, { title: `Reviewers: ${reviewers.map((n) => `@${n}`).join(", ")}` }));
+    if (owns.length > 0) meta.appendChild(el("span", "meta-mono", plural(owns.length, "file"), { title: owns.join("\n") }));
+    if (linked.length > 0) meta.appendChild(el("span", "meta-mono", plural(linked.length, "post"), { title: `Linked posts ${linked.map((p) => `#${p.seq}`).join(" ")}` }));
+    else if (typeof task.lastPostSeq === "number" && task.lastPostSeq > 0) meta.appendChild(el("span", "meta-mono", `#${task.lastPostSeq}`, { title: "Latest linked post" }));
+    foot.appendChild(meta);
+    card.appendChild(foot);
+    return card;
+  }
+
+  function depButton(ctx, id, dep) {
+    const st = dep ? dep.status : "todo";
+    const btn = ctx.el("button", `drawer-dep is-${st}`, null, { type: "button", title: dep ? `${dep.id}: ${dep.title || ""} (${STATUS_LABELS[st] || st})` : `${id} not found` });
+    btn.append(ctx.el("span", `task-dot is-${st}`, null, { "aria-hidden": "true" }), ctx.el("span", "kb-id", dep ? dep.id : id), ctx.el("span", "drawer-dep-title", dep ? dep.title || "" : "not found"));
+    if (dep) btn.addEventListener("click", () => ctx.openTask(dep.id));
+    return btn;
+  }
+
+  function personCard(ctx, name) {
+    const { el } = ctx;
+    const m = ctx.membersMap.get(name);
+    const st = memberState(ctx, name);
+    const label = ctx.displayName(name, m?.role);
+    const row = el("div", `drawer-person is-${st}`);
+    const main = el("button", "drawer-person-main", null, { type: "button", title: `Inspect @${label}` });
+    const info = el("span", "drawer-person-info");
+    info.appendChild(el("span", "drawer-person-name", `@${label}`));
+    const sub = m ? ctx.memberSubline?.(m, m.role) : null;
+    if (sub) info.appendChild(sub);
+    else if (!m) info.appendChild(el("span", "member-subline", "not in roster"));
+    main.append(ctx.createWolfSvg(name, m?.role, st, 32, 24), info, ctx.stateBadge ? ctx.stateBadge(st) : el("span", `state-badge is-${st}`, st));
+    main.addEventListener("click", () => (ctx.selectMember || ctx.toggleMember)(name));
+    row.appendChild(main);
+    const deepLink = m ? ctx.toT3CodeDeepLink?.(m.threadLink) : null;
+    if (deepLink) row.appendChild(el("a", "btn-chip is-small is-open-chat", "Open chat", { href: deepLink, title: `Open ${label} chat in T3 Code` }));
+    return row;
+  }
+
+  function drawerSection(ctx, title, count) {
+    const sec = ctx.el("section", "drawer-section");
+    sec.appendChild(ctx.el("h3", "drawer-label", count == null ? title : `${title} ${count}`));
+    return sec;
+  }
+
+  // Slide-over card detail; rebuilt on every render so it stays live with SSE updates.
+  function renderTaskDetail(drawerRoot, ctx) {
+    drawerRoot.replaceChildren();
+    const id = ctx.state.selectedTaskId;
+    if (!id) return;
+    const tasks = getTasks(ctx.session);
+    const task = tasks.find((t) => lower(t.id) === lower(id));
+    if (!task) return;
+    const { el } = ctx;
+    const summary = summarizeTasks(tasks);
+    const linked = postsByTask(ctx).get(lower(task.id)) || [];
+
+    const backdrop = el("div", "task-drawer-backdrop");
+    backdrop.addEventListener("click", () => ctx.closeTask());
+    const drawer = el("aside", "task-drawer", null, { role: "dialog", "aria-modal": "true", "aria-labelledby": "task-drawer-title" });
+    drawer.addEventListener("click", (e) => e.stopPropagation());
+
+    const head = el("header", "drawer-head");
+    const badges = el("div", "drawer-badges");
+    badges.append(el("span", "kb-id", task.id), el("span", `kb-status-pill is-${task.status}`, STATUS_LABELS[task.status] || task.status));
+    if (task.priority === "high" || task.priority === "urgent") badges.appendChild(el("span", `kb-priority is-${task.priority}`, task.priority));
+    if (task.workstream) badges.appendChild(el("span", "kb-workstream", task.workstream));
+    const actions = el("div", "drawer-actions");
+    if (ctx.state.tab !== "kanban") {
+      const locate = el("button", "btn-chip is-small", "Locate in Kanban", { type: "button" });
+      locate.addEventListener("click", () => ctx.locateTaskInKanban(task.id));
+      actions.appendChild(locate);
+    }
+    if (linked.length > 0) {
+      const filter = el("button", "btn-chip is-small", "Filter Board", { type: "button", title: `Show only posts linked to ${task.id}` });
+      filter.addEventListener("click", () => ctx.filterBoardByTask(task.id));
+      actions.appendChild(filter);
+    }
+    const close = el("button", "btn-chip is-small is-ghost drawer-close", "x", { type: "button", "aria-label": "Close card details" });
+    close.addEventListener("click", () => ctx.closeTask());
+    actions.appendChild(close);
+    head.append(badges, actions);
+    drawer.appendChild(head);
+
+    const body = el("div", "drawer-body");
+    body.appendChild(el("h2", "drawer-title", task.title || task.id, { id: "task-drawer-title" }));
+    const metaBits = [];
+    if (task.createdBy) metaBits.push(`created by @${ctx.displayName(task.createdBy)}`);
+    const rel = ctx.formatRelative(task.updatedAt || task.createdAt);
+    if (rel) metaBits.push(`updated ${rel}`);
+    if (metaBits.length) body.appendChild(el("div", "meta-mono drawer-meta", metaBits.join(" | ")));
+
+    if (task.description) body.appendChild(ctx.buildMessageBody(task.description, true));
+    else body.appendChild(el("p", "drawer-empty", "No description."));
 
     const assignees = list(task.assignees);
-    const stack = el("div", "kb-assignees", null, { "aria-label": "Assignees" });
-    if (assignees.length === 0) stack.appendChild(el("span", "kb-unassigned", "Unassigned"));
-    for (const name of assignees) stack.appendChild(memberChip(ctx, name, "kb-wolf-chip", true));
-    card.appendChild(stack);
-
     const reviewers = list(task.reviewers);
+    const people = drawerSection(ctx, "Assignees", assignees.length);
+    if (assignees.length === 0) people.appendChild(el("p", "drawer-empty", "Unassigned"));
+    for (const n of assignees) people.appendChild(personCard(ctx, n));
+    body.appendChild(people);
     if (reviewers.length > 0) {
-      const row = el("div", "kb-row");
-      row.appendChild(el("span", "kb-row-label", "Rev", { title: "Reviewers" }));
-      const chips = el("div", "chip-row");
-      for (const name of reviewers) chips.appendChild(memberChip(ctx, name, "kb-reviewer", false));
-      row.appendChild(chips);
-      card.appendChild(row);
+      const rev = drawerSection(ctx, "Reviewers", reviewers.length);
+      for (const n of reviewers) rev.appendChild(personCard(ctx, n));
+      body.appendChild(rev);
     }
 
-    if (deps.length > 0) {
-      const chips = el("div", "chip-row kb-deps");
-      for (const id of deps) {
-        const dep = summary.byId.get(id.toLowerCase());
-        const open = unresolved.includes(id);
-        const label = open ? `Blocked by ${id}` : `${id} done`;
-        const pill = el("button", `kb-dep ${open ? "is-open" : "is-done"}`, null, {
-          type: "button",
-          title: dep ? `${dep.id}: ${dep.title || ""} (${STATUS_LABELS[dep.status] || dep.status})` : `${id} not found`,
-        });
-        pill.appendChild(document.createTextNode(label));
-        pill.addEventListener("click", () => ctx.jumpToTask(dep ? dep.id : id));
-        chips.appendChild(pill);
+    const blockedBy = list(task.blockedBy);
+    const unblocks = tasks.filter((t) => list(t.blockedBy).some((d) => lower(d) === lower(task.id)));
+    if (blockedBy.length > 0 || unblocks.length > 0) {
+      const deps = drawerSection(ctx, "Dependencies");
+      if (blockedBy.length > 0) {
+        deps.appendChild(el("div", "drawer-sublabel", "Blocked by"));
+        const row = el("div", "drawer-deps");
+        for (const d of blockedBy) row.appendChild(depButton(ctx, d, summary.byId.get(lower(d))));
+        deps.appendChild(row);
       }
-      card.appendChild(chips);
+      if (unblocks.length > 0) {
+        deps.appendChild(el("div", "drawer-sublabel", "Blocks"));
+        const row = el("div", "drawer-deps");
+        for (const t of unblocks) row.appendChild(depButton(ctx, t.id, t));
+        deps.appendChild(row);
+      }
+      body.appendChild(deps);
     }
 
     const owns = list(task.owns);
     if (owns.length > 0) {
+      const sec = drawerSection(ctx, "Owned files", owns.length);
       const chips = el("div", "chip-row");
-      for (const f of owns.slice(0, 3)) chips.appendChild(el("code", "meta-chip is-file", f, { title: f }));
-      if (owns.length > 3) chips.appendChild(el("span", "meta-chip is-more", `+${owns.length - 3} more`, { title: owns.slice(3).join("\n") }));
-      card.appendChild(chips);
+      for (const f of owns) chips.appendChild(el("code", "meta-chip is-file", f, { title: f }));
+      sec.appendChild(chips);
+      body.appendChild(sec);
     }
 
-    const foot = el("div", "kb-card-foot");
-    if (typeof task.lastPostSeq === "number" && task.lastPostSeq > 0) {
-      const seq = el("button", "seq-btn", `#${task.lastPostSeq}`, { type: "button", title: `Jump to #${task.lastPostSeq} in Board` });
-      seq.addEventListener("click", () => ctx.jumpToPost(task.lastPostSeq));
-      foot.appendChild(seq);
-    } else foot.appendChild(el("span", "meta-mono", task.createdBy ? `by @${ctx.displayName(task.createdBy)}` : ""));
-    const rel = ctx.formatRelative(task.updatedAt || task.createdAt);
-    if (rel) foot.appendChild(el("span", "meta-mono", rel, { title: String(task.updatedAt || task.createdAt || "") }));
-    card.appendChild(foot);
-    return card;
+    const union = (key) => [...new Set(linked.flatMap((p) => list(p[key])))];
+    const handoff = ctx.buildHandoffCard?.({ files: union("files"), checks: union("checks"), contracts: union("contracts") });
+    if (handoff) {
+      const sec = drawerSection(ctx, "Handoff artifacts");
+      sec.appendChild(handoff);
+      body.appendChild(sec);
+    }
+
+    const activity = drawerSection(ctx, "Posts", linked.length);
+    if (linked.length === 0) activity.appendChild(el("p", "drawer-empty", `No board posts linked to ${task.id} yet.`));
+    for (const p of linked) {
+      const m = ctx.membersMap.get(p.agent);
+      const st = m ? memberState(ctx, p.agent) : "done";
+      const item = el("article", `drawer-post is-kind-${p.kind || "message"}`);
+      const ph = el("div", "drawer-post-head");
+      ph.append(ctx.createWolfSvg(p.agent, m?.role, st, 28, 21), el("span", "drawer-post-agent", `@${ctx.displayName(p.agent, m?.role)}`));
+      if (ctx.KIND_LABELS?.[p.kind]) ph.appendChild(el("span", `kind-badge is-${p.kind}`, ctx.KIND_LABELS[p.kind]));
+      if (p.taskStatus) ph.appendChild(el("span", `kb-status-pill is-${p.taskStatus}`, STATUS_LABELS[p.taskStatus] || p.taskStatus));
+      const time = ctx.formatClock ? ctx.formatClock(p.time) : "";
+      if (time) ph.appendChild(el("span", "meta-mono drawer-post-time", time, { title: String(p.time || "") }));
+      const seq = el("button", "seq-btn", `#${p.seq}`, { type: "button", title: `Jump to #${p.seq} in Board` });
+      seq.addEventListener("click", () => ctx.jumpToPost(p.seq));
+      ph.appendChild(seq);
+      item.append(ph, ctx.buildMessageBody(p.text, true));
+      const shot = p.screenshot && ctx.buildScreenshot ? ctx.buildScreenshot(p) : null;
+      if (shot) item.appendChild(shot);
+      activity.appendChild(item);
+    }
+    body.appendChild(activity);
+
+    drawer.appendChild(body);
+    backdrop.appendChild(drawer);
+    drawerRoot.appendChild(backdrop);
   }
 
   function buildSelect(ctx, label, value, options, onChange) {
@@ -220,6 +377,7 @@
     const board = el("div", "kb-board");
     container.appendChild(board);
 
+    const linkedByTask = postsByTask(ctx);
     function fill() {
       board.replaceChildren();
       const visible = tasks.filter((t) => matches(t, ctx, summary));
@@ -233,7 +391,7 @@
         const body = el("div", "kb-col-body");
         if (cards.length === 0) body.appendChild(el("div", "kb-col-empty", "No cards"));
         for (const t of cards) {
-          const node = buildCard(t, ctx, summary);
+          const node = buildCard(t, ctx, summary, linkedByTask.get(lower(t.id)) || []);
           if (node.classList.contains("is-flash")) flashNode = node;
           body.appendChild(node);
         }
@@ -251,5 +409,5 @@
     fill();
   }
 
-  window.PackKanban = { renderKanban, summarizeTasks, STATUS_LABELS };
+  window.PackKanban = { renderKanban, renderTaskDetail, summarizeTasks, STATUS_LABELS };
 })();

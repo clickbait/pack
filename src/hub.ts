@@ -347,6 +347,7 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
             unreadOnly: parseBoolParam(url.searchParams.get("unreadOnly"), "unreadOnly"),
             mentionsOnly: parseBoolParam(url.searchParams.get("mentionsOnly"), "mentionsOnly"),
             kind: rawKind as PostKind | undefined,
+            taskId: url.searchParams.get("taskId")?.trim() || undefined,
             advanceRead: false,
           }));
         }
@@ -395,6 +396,8 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
           return sendJson(res, 200, store.listTasks(store.resolveSessionId(rawId), {
             status: rawStatus as TaskStatus | undefined,
             assignee: url.searchParams.get("assignee")?.trim() || undefined,
+            reviewer: url.searchParams.get("reviewer")?.trim() || undefined,
+            member: url.searchParams.get("member")?.trim() || undefined,
             workstream: url.searchParams.get("workstream")?.trim() || undefined,
             readyOnly: parseBoolParam(url.searchParams.get("readyOnly"), "readyOnly"),
           }));

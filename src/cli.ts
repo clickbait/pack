@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PackHubClient, PackHubError, checkHubHealth, ensureHubRunning, readHubInfo } from "./client.js";
 import { DEFAULT_HUB_PORT, HUB_HOST, HUB_VERSION, formatBoardUrl, resolveDataDir, startHubServer } from "./hub.js";
-import { PackStore, PackStoreError, getActiveBlockers, getTaskBoardSummary } from "./store.js";
+import { PackStore, PackStoreError, getActiveBlockers, getTaskBoardSummary, getTaskPostCounts } from "./store.js";
 import type { Session } from "./types.js";
 
 interface ParsedArgs {
@@ -63,6 +63,7 @@ function printStatus(session: Session, boardUrl: string | null, limit: number, a
   if (asJson) { process.stdout.write(JSON.stringify({ session, boardUrl, recentPosts: recent, activeBlockers, taskSummary }, null, 2) + "\n"); return; }
   const members = Object.values(session.members);
   const tasks = session.tasks ?? [];
+  const postCountsById = getTaskPostCounts(session);
   const lines = [
     `Session: ${session.title} (${session.id}) [${session.status}]`,
     ...(session.plan?.goalTitle || session.plan?.goalLine ? [`Goal: ${[session.plan.goalTitle, session.plan.goalLine].filter(Boolean).join(": ")}`] : []),
@@ -78,10 +79,12 @@ function printStatus(session: Session, boardUrl: string | null, limit: number, a
       "",
       `Kanban Tasks (${taskSummary.counts.done}/${taskSummary.total} done; todo=${taskSummary.counts.todo} in_progress=${taskSummary.counts.in_progress} in_review=${taskSummary.counts.in_review} blocked=${taskSummary.counts.blocked}):`,
       ...tasks.map((t) => {
+        const postCount = postCountsById[t.id] ?? 0;
         const meta = [
           t.assignees.length ? `assignees=${t.assignees.join(",")}` : "unassigned",
           t.blockedBy?.length ? `blockedBy=${t.blockedBy.join(",")}` : "",
           t.owns?.length ? `owns=${t.owns.length}` : "",
+          postCount > 0 ? `posts=${postCount}` : "",
         ].filter(Boolean).join("  ");
         return `  - ${t.id} [${t.status}] ${t.title}  ${meta}`;
       }),

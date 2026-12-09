@@ -1284,4 +1284,198 @@ describe("PackStore & security sanitization", () => {
     store.updateMember(session.id, "reader", { lastReadSeq: 2, state: "done" });
     expect(fs.statSync(indexFile).mtimeMs).not.toBe(before.mtimeMs);
   });
+
+  it("filters readPosts by taskId case-insensitively, rejects invalid taskId, and keeps empty task reads from advancing lastReadSeq", () => {
+    const session = store.createSession({ id: "read-task-filter", title: "Read Task Filter" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "builder", role: "author" });
+    store.joinMember(session.id, { name: "reader", role: "verifier" });
+
+    store.batchCreateTasks(session.id, {
+      items: [
+        { id: "T1", title: "Core store", assignees: ["builder"] },
+        { id: "T2", title: "Empty task", assignees: ["builder"] },
+      ],
+    });
+
+    store.createPost(session.id, { agent: "alpha", text: "General board note" });
+    store.createPost(session.id, { agent: "builder", text: "Started T1", taskId: "T1" });
+    store.createPost(session.id, { agent: "builder", text: "Finished T1", taskId: "T1", taskStatus: "in_review" });
+
+    // Case-insensitive match
+    const filtered = store.readPosts(session.id, { taskId: "t1" });
+    expect(filtered.posts.map((p) => p.seq)).toEqual([2, 3]);
+    expect(filtered.head).toBe(3);
+
+    // Invalid taskId throws PackStoreError
+    for (const badId of ["../evil", "-bad", "a/b", "has space"]) {
+      expect(() => store.readPosts(session.id, { taskId: badId })).toThrow(PackStoreError);
+    }
+
+    // Empty task-filtered read has isUnfiltered = false and must NOT advance lastReadSeq
+    const emptyRead = store.readPosts(session.id, { taskId: "T2", agent: "reader" });
+    expect(emptyRead.posts).toEqual([]);
+    expect(store.getSession(session.id).members.reader.lastReadSeq).toBe(0);
+
+    // Non-empty task-filtered read advances only up to the last returned post
+    store.createPost(session.id, { agent: "alpha", text: "Post 4 unrelated" });
+    const t1Read = store.readPosts(session.id, { taskId: "t1", agent: "reader" });
+    expect(t1Read.posts.map((p) => p.seq)).toEqual([2, 3]);
+    expect(store.getSession(session.id).members.reader.lastReadSeq).toBe(3);
+  });
+
+  it("returns linked compact posts, deduped artifacts, task-scoped activeBlockers on getTask, and reviewer/member/postCountsById on listTasks", () => {
+    const session = store.createSession({ id: "rich-task-get", title: "Rich Task Get" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "alice", role: "author" });
+    store.joinMember(session.id, { name: "bob", role: "verifier" });
+    store.joinMember(session.id, { name: "carol", role: "verifier" });
+
+    store.batchCreateTasks(session.id, {
+      items: [
+        { id: "T1", title: "Backend", assignees: ["alice"], reviewers: ["bob"] },
+        { id: "T2", title: "Frontend", assignees: ["bob"], reviewers: ["carol"] },
+        { id: "T3", title: "Docs", assignees: ["carol"] },
+      ],
+    });
+
+    // Posts linked to T1 (oldest-first) with overlapping artifacts and a blocker
+    const b1 = store.createPost(session.id, {
+      agent: "alice",
+      text: "@alpha [blocked] Need schema decision",
+      taskId: "T1",
+      taskStatus: "blocked",
+      priority: "high",
+      files: ["src/store.ts", "src/types.ts"],
+      checks: ["typecheck: pass"],
+      contracts: ["TaskGetResult.posts"],
+    });
+    // Unrelated blocker on T2
+    store.createPost(session.id, {
+      agent: "bob",
+      text: "@alpha [blocked] Waiting on T2 assets",
+      taskId: "T2",
+    });
+
+    // getActiveBlockers populates taskId
+    const blockers = getActiveBlockers(store.getSession(session.id));
+    expect(blockers).toHaveLength(2);
+    expect(blockers.find((b) => b.seq === b1.post.seq)?.taskId).toBe("T1");
+
+    const beforeResolve = store.getTask(session.id, "t1");
+    expect(beforeResolve.posts.map((p) => p.seq)).toEqual([1]);
+    expect((beforeResolve.posts[0] as unknown as Record<string, unknown>).broadcast).toBeUndefined();
+    expect((beforeResolve.posts[0] as unknown as Record<string, unknown>).channelMentions).toBeUndefined();
+    expect(beforeResolve.activeBlockers.map((b) => b.seq)).toEqual([1]);
+    expect(beforeResolve.activeBlockers[0].taskId).toBe("T1");
+
+    // Resolve T1 blocker via replyTo and add overlapping + new artifacts
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "@alice Unblocked, proceed",
+      replyTo: b1.post.seq,
+      taskId: "T1",
+    });
+    store.createPost(session.id, {
+      agent: "alice",
+      text: "[done] Backend ready",
+      taskId: "T1",
+      taskStatus: "in_review",
+      files: ["src/store.ts", "src/hub.ts"],
+      checks: ["typecheck: pass", "vitest: pass"],
+      contracts: ["TaskGetResult.posts", "TaskGetResult.artifacts"],
+    });
+
+    const afterResolve = store.getTask(session.id, "T1");
+    expect(afterResolve.posts.map((p) => p.seq)).toEqual([1, 3, 4]);
+    expect(afterResolve.artifacts).toEqual({
+      files: ["src/store.ts", "src/types.ts", "src/hub.ts"],
+      checks: ["typecheck: pass", "vitest: pass"],
+      contracts: ["TaskGetResult.posts", "TaskGetResult.artifacts"],
+    });
+    expect(afterResolve.activeBlockers).toEqual([]);
+
+    // listTasks reviewer, member, and postCountsById
+    const byReviewer = store.listTasks(session.id, { reviewer: "bob" });
+    expect(byReviewer.tasks.map((t) => t.id)).toEqual(["T1"]);
+    expect(byReviewer.postCountsById).toEqual({ T1: 3, T2: 1, T3: 0 });
+
+    const byMember = store.listTasks(session.id, { member: "bob" });
+    expect(byMember.tasks.map((t) => t.id)).toEqual(["T1", "T2"]);
+
+    const carolMember = store.listTasks(session.id, { member: "carol" });
+    expect(carolMember.tasks.map((t) => t.id)).toEqual(["T2", "T3"]);
+  });
+
+  it("computes task-aware automatic wakeTargets for in_review, review, unblocked done, and blockers without duplicates or dismissed/sender targets", () => {
+    const session = store.createSession({ id: "task-wake-targets", title: "Task Wake Targets" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha", threadId: "t-alpha" });
+    store.joinMember(session.id, { name: "alice", role: "author", threadId: "t-alice" });
+    store.joinMember(session.id, { name: "bob", role: "author", threadId: "t-bob" });
+    store.joinMember(session.id, { name: "rev1", role: "verifier", threadId: "t-rev1" });
+    store.joinMember(session.id, { name: "rev2", role: "verifier", threadId: "t-rev2", state: "dismissed" });
+    store.joinMember(session.id, { name: "downstream", role: "author", threadId: "t-down" });
+
+    store.batchCreateTasks(session.id, {
+      items: [
+        { id: "T1", title: "Core", assignees: ["alice", "bob"], reviewers: ["rev1", "rev2"], status: "in_progress" },
+        { id: "T2", title: "Follow-up", assignees: ["downstream", "alice"], blockedBy: ["T1"] },
+      ],
+    });
+
+    // 1. taskStatus: "in_review" auto-wakes active reviewers (excludes dismissed rev2)
+    const toReview = store.createPost(session.id, {
+      agent: "alice",
+      text: "[done] Ready for review",
+      taskId: "T1",
+      taskStatus: "in_review",
+    });
+    expect(toReview.wakeTargets).toEqual([
+      expect.objectContaining({
+        name: "rev1",
+        threadId: "t-rev1",
+        reason: "reviewer on T1 (in_review)",
+      }),
+    ]);
+
+    // 2. kind: "review" auto-wakes assignees; deduplicates when already @mentioned
+    const reviewPost = store.createPost(session.id, {
+      agent: "rev1",
+      text: "@alice [changes-requested] Please add edge-case check",
+      taskId: "T1",
+    });
+    expect(reviewPost.post.kind).toBe("review");
+    expect(reviewPost.wakeTargets.map((t) => ({ name: t.name, reason: t.reason }))).toEqual([
+      { name: "alice", reason: "mentioned directly (@alice)" },
+      { name: "bob", reason: "review posted on T1" },
+    ]);
+
+    // 3. blocker / stall / taskStatus: "blocked" auto-wakes co-assignees + alpha, never sender
+    const blockerPost = store.createPost(session.id, {
+      agent: "alice",
+      text: "[blocked] Stuck on env var",
+      taskId: "T1",
+      taskStatus: "blocked",
+    });
+    expect(blockerPost.wakeTargets.map((t) => ({ name: t.name, reason: t.reason }))).toEqual([
+      { name: "bob", reason: "blocker on T1" },
+      { name: "alpha", reason: "blocker on T1" },
+    ]);
+
+    // 4. taskStatus: "done" with unblockedTasks auto-wakes downstream assignees (never sender alice)
+    const donePost = store.createPost(session.id, {
+      agent: "alice",
+      text: "[done] T1 shipped",
+      taskId: "T1",
+      taskStatus: "done",
+    });
+    expect(donePost.unblockedTasks?.map((t) => t.id)).toEqual(["T2"]);
+    expect(donePost.wakeTargets).toEqual([
+      expect.objectContaining({
+        name: "downstream",
+        threadId: "t-down",
+        reason: "unblocked task T2 (T1 done)",
+      }),
+    ]);
+  });
 });

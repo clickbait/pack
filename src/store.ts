@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
-  ActiveBlocker, BatchCreateTasksInput, Channel, CreatePostInput, CreatePostResult, CreateSessionInput,
+  ActiveBlocker, BatchCreateTasksInput, Channel, CompactPost, CreatePostInput, CreatePostResult, CreateSessionInput,
   CreateTaskInput, DecisionSummary, JoinMemberInput, JoinMemberResult, ListSessionsResponse,
   ListTasksOptions, ManageChannelInput, ManageChannelResult, Member, MemberState, OwnershipConflict,
   PackIndex, PlanThread, Post, PostKind, PostPriority, PostScreenshot, ReadPostsOptions, ReadPostsResult,
-  Session, SessionPlan, SessionStatus, SessionSummary, TaskBoardSummary, TaskCard, TaskDeleteResult,
+  Session, SessionPlan, SessionStatus, SessionSummary, TaskArtifacts, TaskBoardSummary, TaskCard, TaskDeleteResult,
   TaskGetResult, TaskListResult, TaskMutationResult, TaskStatus, UpdateMemberInput, UpdateSessionInput,
   UpdateTaskInput, WakeTarget,
 } from "./types.js";
@@ -256,6 +256,38 @@ function findNewlyUnblockedTasks(session: Session, completedTaskId: string): Tas
   );
 }
 
+export function getTaskPostCounts(session: Session): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const byLower = new Map<string, string>();
+  for (const t of getSessionTasks(session)) {
+    counts[t.id] = 0;
+    byLower.set(t.id.toLowerCase(), t.id);
+  }
+  for (const p of session.posts) {
+    if (!p.taskId) continue;
+    const id = byLower.get(p.taskId.toLowerCase());
+    if (id) counts[id] += 1;
+  }
+  return counts;
+}
+
+export function toCompactPost(p: Post): CompactPost {
+  return {
+    seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
+    ...(p.replyTo !== undefined ? { replyTo: p.replyTo } : {}),
+    ...(p.priority !== undefined ? { priority: p.priority } : {}),
+    ...(p.taskId !== undefined ? { taskId: p.taskId } : {}),
+    ...(p.taskStatus !== undefined ? { taskStatus: p.taskStatus } : {}),
+    ...(p.files?.length ? { files: p.files } : {}),
+    ...(p.checks?.length ? { checks: p.checks } : {}),
+    ...(p.contracts?.length ? { contracts: p.contracts } : {}),
+    ...(p.mentions.length ? { mentions: p.mentions } : {}),
+    ...(p.channelMentions.length ? { channelMentions: p.channelMentions } : {}),
+    ...(p.broadcast ? { broadcast: true } : {}),
+    ...(p.screenshot ? { screenshot: p.screenshot } : {}),
+  };
+}
+
 export function getActiveBlockers(session: Session): ActiveBlocker[] {
   const out: ActiveBlocker[] = [];
   for (const p of session.posts) {
@@ -268,6 +300,7 @@ export function getActiveBlockers(session: Session): ActiveBlocker[] {
       out.push({
         seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
         ...(p.priority ? { priority: p.priority } : {}),
+        ...(p.taskId ? { taskId: p.taskId } : {}),
       });
     }
   }
@@ -433,6 +466,17 @@ function cleanStringList(items?: string[]): string[] | undefined {
   return cleaned.length ? cleaned : undefined;
 }
 
+function buildWakeTarget(session: Session, m: Member, reason: string): WakeTarget {
+  const lower = m.name.toLowerCase();
+  const unreadCount = session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== lower).length;
+  return {
+    name: m.name, reason, ...(m.threadId ? { threadId: m.threadId } : {}),
+    ...(m.threadLink ? { threadLink: m.threadLink } : {}), ...(m.provider ? { provider: m.provider } : {}),
+    ...(m.model ? { model: m.model } : {}),
+    lastReadSeq: m.lastReadSeq, state: m.state, unreadCount,
+  };
+}
+
 function computeWakeTargets(session: Session, sender: string, parsed: ParsedPostMetadata): WakeTarget[] {
   const mentionLowers = new Set(parsed.mentions.map((m) => m.toLowerCase()));
   const chMentions = new Set(parsed.channelMentions);
@@ -442,16 +486,7 @@ function computeWakeTargets(session: Session, sender: string, parsed: ParsedPost
     const matchedCh = [...chMentions].find((ch) => m.channels.includes(ch) || Boolean(session.channels[ch]?.subscribers.includes(m.name)));
     const reason = mentionLowers.has(m.name.toLowerCase()) ? `mentioned directly (@${m.name})`
       : matchedCh ? `channel mention (@#${matchedCh})` : parsed.broadcast ? "broadcast (@all)" : undefined;
-    if (reason) {
-      const lower = m.name.toLowerCase();
-      const unreadCount = session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== lower).length;
-      targets.push({
-        name: m.name, reason, ...(m.threadId ? { threadId: m.threadId } : {}),
-        ...(m.threadLink ? { threadLink: m.threadLink } : {}), ...(m.provider ? { provider: m.provider } : {}),
-        ...(m.model ? { model: m.model } : {}),
-        lastReadSeq: m.lastReadSeq, state: m.state, unreadCount,
-      });
-    }
+    if (reason) targets.push(buildWakeTarget(session, m, reason));
   }
   return targets;
 }
@@ -770,6 +805,36 @@ export class PackStore {
       }
     }
     const wakeTargets = computeWakeTargets(session, canonicalAgent, parsed);
+    if (linkedTask) {
+      const senderLower = canonicalAgent.toLowerCase();
+      const seen = new Set(wakeTargets.map((t) => t.name.toLowerCase()));
+      const addTaskTargets = (names: string[] | undefined, reason: string): void => {
+        if (!names?.length) return;
+        for (const rawName of names) {
+          const key = this.findMemberKey(session, rawName);
+          if (!key) continue;
+          const m = session.members[key];
+          const lower = m.name.toLowerCase();
+          if (m.state === "dismissed" || lower === senderLower || seen.has(lower)) continue;
+          seen.add(lower);
+          wakeTargets.push(buildWakeTarget(session, m, reason));
+        }
+      };
+      if (input.taskStatus === "in_review") {
+        addTaskTargets(linkedTask.reviewers, `reviewer on ${linkedTask.id} (in_review)`);
+      }
+      if (post.kind === "review") {
+        addTaskTargets(linkedTask.assignees, `review posted on ${linkedTask.id}`);
+      }
+      if (unblockedTasks.length > 0) {
+        for (const u of unblockedTasks) {
+          addTaskTargets(u.assignees, `unblocked task ${u.id} (${linkedTask.id} done)`);
+        }
+      }
+      if (post.kind === "blocker" || post.kind === "stall" || input.taskStatus === "blocked") {
+        addTaskTargets([...linkedTask.assignees, DEFAULT_LEAD], `blocker on ${linkedTask.id}`);
+      }
+    }
     session.updatedAt = ts;
     this.saveSession(session);
     return {
@@ -788,6 +853,7 @@ export class PackStore {
     const hasSeqs = Array.isArray(opts.seqs) && opts.seqs.length > 0;
     const chFilter = opts.channel?.trim() && opts.channel.trim().replace(/^#+/, "").toLowerCase() !== "all"
       ? normalizeChannelName(opts.channel) : undefined;
+    const taskFilterLower = opts.taskId?.trim() ? sanitizeTaskId(opts.taskId).toLowerCase() : undefined;
     const agentName = opts.agent?.trim() ? normalizeMemberName(opts.agent) : undefined;
     const readerKey = agentName ? this.findMemberKey(session, agentName) : undefined;
     const reader = readerKey ? session.members[readerKey] : undefined;
@@ -802,6 +868,9 @@ export class PackStore {
     if (opts.kind !== undefined) {
       posts = posts.filter((p) => p.kind === opts.kind);
     }
+    if (taskFilterLower) {
+      posts = posts.filter((p) => p.taskId?.toLowerCase() === taskFilterLower);
+    }
     if (opts.mentionsOnly && agentName) {
       posts = posts.filter((p) => postMentionsMember(session, p, reader?.name ?? agentName, reader));
     }
@@ -811,7 +880,7 @@ export class PackStore {
       posts = effectiveSince !== undefined ? posts.slice(0, limit) : posts.slice(-limit);
     }
     if (opts.advanceRead !== false && reader) {
-      const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly;
+      const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly && !taskFilterLower;
       const next = posts.length > 0 ? Math.max(reader.lastReadSeq, posts[posts.length - 1].seq)
         : isUnfiltered ? Math.max(reader.lastReadSeq, session.head) : reader.lastReadSeq;
       if (next !== reader.lastReadSeq) { reader.lastReadSeq = next; reader.updatedAt = nowIso(); this.saveSession(session, undefined, false); }
@@ -1058,18 +1127,23 @@ export class PackStore {
     }
     const allTasks = getSessionTasks(session);
     const unresolvedDepsById = getUnresolvedDepsMap(session);
+    const postCountsById = getTaskPostCounts(session);
     const summary = getTaskBoardSummary(session);
     const assigneeLower = opts.assignee?.trim() ? normalizeMemberName(opts.assignee).toLowerCase() : undefined;
+    const reviewerLower = opts.reviewer?.trim() ? normalizeMemberName(opts.reviewer).toLowerCase() : undefined;
+    const memberLower = opts.member?.trim() ? normalizeMemberName(opts.member).toLowerCase() : undefined;
     const wsLower = opts.workstream?.trim() ? opts.workstream.trim().toLowerCase() : undefined;
 
     const tasks = allTasks.filter((t) => {
       if (opts.status !== undefined && t.status !== opts.status) return false;
       if (assigneeLower && !t.assignees.some((a) => a.toLowerCase() === assigneeLower)) return false;
+      if (reviewerLower && !(t.reviewers ?? []).some((r) => r.toLowerCase() === reviewerLower)) return false;
+      if (memberLower && !t.assignees.some((a) => a.toLowerCase() === memberLower) && !(t.reviewers ?? []).some((r) => r.toLowerCase() === memberLower)) return false;
       if (wsLower && (t.workstream ?? "").toLowerCase() !== wsLower) return false;
       if (opts.readyOnly && !(t.status === "todo" && (unresolvedDepsById[t.id]?.length ?? 0) === 0)) return false;
       return true;
     });
-    return { tasks, summary, unresolvedDepsById };
+    return { tasks, summary, unresolvedDepsById, postCountsById };
   }
 
   getTask(sessionId: string | undefined, taskId: string): TaskGetResult {
@@ -1081,7 +1155,16 @@ export class PackStore {
     const blocksIds = getSessionTasks(session)
       .filter((t) => t.blockedBy?.some((d) => d.toLowerCase() === lower))
       .map((t) => t.id);
-    return { task, unresolvedDeps, blocksIds };
+    const linkedPosts = session.posts.filter((p) => p.taskId?.toLowerCase() === lower);
+    const posts = linkedPosts.map(toCompactPost);
+    const artifacts: TaskArtifacts = { files: [], checks: [], contracts: [] };
+    for (const p of linkedPosts) {
+      if (p.files) for (const f of p.files) addUnique(artifacts.files, f);
+      if (p.checks) for (const c of p.checks) addUnique(artifacts.checks, c);
+      if (p.contracts) for (const c of p.contracts) addUnique(artifacts.contracts, c);
+    }
+    const activeBlockers = getActiveBlockers(session).filter((b) => b.taskId?.toLowerCase() === lower);
+    return { task, unresolvedDeps, blocksIds, posts, artifacts, activeBlockers };
   }
 
   updateTask(sessionId: string | undefined, taskId: string, patch: UpdateTaskInput): TaskMutationResult {

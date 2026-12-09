@@ -82,6 +82,9 @@
     kanbanWorkstream: "all",
     kanbanReadyOnly: false,
     flashTaskId: null,
+    selectedTaskId: null,
+    boardTaskFilter: null,
+    overviewTaskFilter: "all",
     zoom: 1,
     panX: 0,
     panY: 0,
@@ -106,6 +109,7 @@
     kanbanAlert: document.getElementById("tab-kanban-alert"),
     tabs: Array.from(document.querySelectorAll(".tab")),
     view: document.getElementById("view"),
+    drawerRoot: document.getElementById("drawer-root"),
   };
 
   // DOM & formatting utilities
@@ -367,13 +371,43 @@
     return diff < 45000 ? "just now" : `${formatDuration(diff)} ago`;
   }
 
+  // Navigation away from the drawer (inspect, jump) closes it so the target is not hidden behind the backdrop.
   function selectMember(name) {
     state.selectedMember = name || null;
+    if (name) state.selectedTaskId = null;
     renderView();
   }
   const toggleMember = (name) => selectMember(state.selectedMember === name ? null : name);
 
+  function openTask(taskId) {
+    state.selectedTaskId = String(taskId);
+    renderView();
+  }
+
+  function closeTask() {
+    state.selectedTaskId = null;
+    renderView();
+  }
+
+  function filterBoardByTask(taskId) {
+    state.boardTaskFilter = String(taskId);
+    state.boardQuery = "";
+    state.boardChannel = "all";
+    state.boardKind = "all";
+    state.selectedTaskId = null;
+    setTab("board");
+  }
+
+  function locateTaskInKanban(taskId) {
+    state.selectedTaskId = null;
+    jumpToTask(taskId);
+  }
+
   function jumpToPost(seq) {
+    state.selectedTaskId = null;
+    // Keep a task filter only while the target post belongs to that task.
+    const target = getPosts(state.session).find((p) => p.seq === Number(seq));
+    if (state.boardTaskFilter && String(target?.taskId || "").toLowerCase() !== state.boardTaskFilter.toLowerCase()) state.boardTaskFilter = null;
     state.boardQuery = "";
     state.boardChannel = "all";
     state.boardKind = "all";
@@ -382,6 +416,7 @@
   }
 
   function jumpToTask(taskId) {
+    state.selectedTaskId = null;
     state.flashTaskId = String(taskId);
     setTab("kanban");
   }
@@ -448,6 +483,7 @@
       const doneCount = items.filter((i) => i.done).length;
       threads.push({
         id: rt.id || rt.name || rt.title || `thread-${threads.length}`,
+        name: rt.name || "",
         title: rt.title || rt.name || rt.id || "Thread",
         goal: rt.goal || "",
         items,
@@ -489,12 +525,39 @@
 
   // Safe DOM markdown-lite renderer; @member and #seq tokens become buttons when interactive.
   let memberNameSet = new Set();
+  let taskIdMap = new Map();
+  let taskTokenRe = null;
+
+  // Exact-case known task IDs (longest first) become drawer buttons in plain text; paths like a/T1 or T1.ts stay text.
+  function buildTaskTokenRe(tasks) {
+    const ids = tasks.map((t) => String(t.id)).sort((a, b) => b.length - a.length).map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    return ids.length ? new RegExp(`(?<![\\w/@#.-])(?:${ids.join("|")})(?![\\w-]|\\.\\w)`, "g") : null;
+  }
+
+  function appendPlain(parent, text, interactive) {
+    let last = 0;
+    if (interactive && taskTokenRe) {
+      taskTokenRe.lastIndex = 0;
+      let m;
+      while ((m = taskTokenRe.exec(text)) !== null) {
+        const t = taskIdMap.get(m[0].toLowerCase());
+        if (!t) continue;
+        if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const b = el("button", "task-token", m[0], { type: "button", title: `Open ${t.id}: ${t.title || ""}` });
+        b.addEventListener("click", () => openTask(t.id));
+        parent.appendChild(b);
+        last = taskTokenRe.lastIndex;
+      }
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
   function appendInlineTokens(parent, text, interactive) {
     const re = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\[(?:done|blocked|stall|decision|review|approved|changes-requested)\]|@#[a-zA-Z0-9][a-zA-Z0-9_-]*|@[a-zA-Z0-9][a-zA-Z0-9_-]*|(?<![\w/&])#\d+\b)/gi;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      if (m.index > last) appendPlain(parent, text.slice(last, m.index), interactive);
       const tok = m[0];
       if (tok.startsWith("`")) parent.appendChild(el("code", "inline-code", tok.slice(1, -1)));
       else if (tok.startsWith("**")) parent.appendChild(el("strong", "", tok.slice(2, -2)));
@@ -514,7 +577,7 @@
       } else parent.appendChild(el("span", "mention-token", tok));
       last = re.lastIndex;
     }
-    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+    if (last < text.length) appendPlain(parent, text.slice(last), interactive);
   }
 
   function buildMessageBody(rawText, interactive) {
@@ -573,6 +636,16 @@
     return text ? el("span", "member-subline", text, { title: model || null }) : null;
   }
 
+  // Kanban cards where the member is an assignee (or else a reviewer).
+  function getMemberTasks(name) {
+    const out = [];
+    for (const t of taskIdMap.values()) {
+      if (Array.isArray(t.assignees) && t.assignees.includes(name)) out.push({ t, role: "assignee" });
+      else if (Array.isArray(t.reviewers) && t.reviewers.includes(name)) out.push({ t, role: "reviewer" });
+    }
+    return out;
+  }
+
   function buildMemberInspector(member) {
     const session = state.session;
     const posts = getPosts(session);
@@ -618,6 +691,20 @@
       for (const f of member.owns) chips.appendChild(el("code", "meta-chip is-file", f, { title: f }));
       ow.appendChild(chips);
       box.appendChild(ow);
+    }
+    const mine = getMemberTasks(member.name);
+    if (mine.length) {
+      const tf = el("div", "inspector-field is-wrap");
+      tf.appendChild(el("span", "field-label", `Tasks ${mine.length}`));
+      const rows = el("div", "inspector-tasks");
+      for (const { t, role } of mine) {
+        const r = el("button", "inspector-task", null, { type: "button", title: `Open card ${t.id}` });
+        r.append(el("span", `task-dot is-${t.status}`, null, { "aria-hidden": "true" }), el("span", "kb-id", t.id), el("span", "inspector-task-title", t.title || t.id), el("span", "meta-mono", role));
+        r.addEventListener("click", () => openTask(t.id));
+        rows.appendChild(r);
+      }
+      tf.appendChild(rows);
+      box.appendChild(tf);
     }
 
     const actions = el("div", "inspector-actions");
@@ -714,6 +801,53 @@
     return (Number.isFinite(end) ? end : Date.now()) - start;
   }
 
+  // Enter/Space activate a div[role=button]; keys bubbling up from nested buttons and links are ignored.
+  function activatable(node, fn) {
+    node.addEventListener("click", fn);
+    node.addEventListener("keydown", (e) => {
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      fn();
+    });
+  }
+
+  const TASK_RANK = { blocked: 0, in_progress: 1, in_review: 2, done: 5 };
+
+  // Compact clickable Kanban row for Overview lists; opens the card drawer.
+  function buildTaskRow(t, ctx, compact) {
+    const s = ctx.summary;
+    const deps = t.status === "done" ? [] : s.unresolved.get(t.id) || [];
+    const isBlocked = s.blockedIds.includes(t.id);
+    const slot = t.status === "done" ? "done" : isBlocked ? "blocked" : t.status === "in_progress" || t.status === "in_review" ? "working" : "waiting";
+    const row = el("div", `task-row is-clickable${compact ? " is-compact" : ""}${slot === "blocked" ? " is-blocked" : ""}`, null, { role: "button", tabindex: "0", "aria-label": `Open card ${t.id} ${t.title || ""}` });
+    activatable(row, () => openTask(t.id));
+
+    const left = el("div", "task-left");
+    const line = el("div", "task-line");
+    const cue = deps.length > 0 ? [`Blocked (${deps.length})`, "is-blocked"]
+      : s.readyIds.includes(t.id) ? ["Ready", "is-ready"]
+      : [window.PackKanban?.STATUS_LABELS?.[t.status] || t.status, `is-${isBlocked ? "blocked" : t.status}`];
+    line.append(el("span", "kb-id", t.id), el("span", `task-title${compact ? " is-muted" : ""}`, t.title || t.id, { title: t.title || t.id }), el("span", `task-cue ${cue[1]}`, cue[0]));
+    left.append(createStatusSlot(slot), line);
+    row.appendChild(left);
+
+    const right = el("div", "task-right");
+    const pc = ctx.postCounts.get(String(t.id).toLowerCase());
+    if (pc) right.appendChild(el("span", "meta-mono", pc.n === 1 ? `#${pc.last}` : `${pc.n} posts`));
+    if (!compact) {
+      const names = Array.isArray(t.assignees) ? t.assignees : [];
+      for (const n of names.slice(0, 2)) {
+        const m = ctx.membersMap.get(n);
+        const pill = m ? makeWolfPill(m, memberStateLabel(m, ctx.blockedSet)) : el("span", "meta-mono", `@${n}`);
+        pill.addEventListener("click", (e) => e.stopPropagation());
+        right.appendChild(pill);
+      }
+      if (names.length > 2) right.appendChild(el("span", "meta-mono", `+${names.length - 2}`, { title: names.slice(2).map((n) => `@${n}`).join("\n") }));
+    }
+    if (right.children.length) row.appendChild(right);
+    return row;
+  }
+
   // Tab 1: Overview
   function renderOverview(container) {
     const session = state.session;
@@ -735,6 +869,7 @@
     if (sub) goalCard.appendChild(el("p", "goal-sub", sub));
 
     const taskSummary = getTaskSummary(session);
+    const tasks = taskSummary ? session.tasks.filter((t) => t?.id) : [];
     // Kanban cards are the real unit of progress when they exist; members otherwise.
     const progDone = taskSummary ? taskSummary.counts.done : model.doneTasks;
     const progTotal = taskSummary ? taskSummary.total : model.totalTasks;
@@ -751,10 +886,21 @@
       else counts.done += 1;
     }
     const stats = el("div", "stat-strip");
-    stats.append(statCell("Working", counts.working, "is-working"), statCell("Waiting", counts.waiting, "is-waiting"), statCell("Done", counts.done, "is-done"));
-    if (blockers.length > 0) stats.appendChild(statCell("Blocked", blockers.length, "is-blocked"));
+    if (taskSummary) {
+      const c = taskSummary.counts;
+      stats.append(
+        statCell("Tasks", `${c.done}/${taskSummary.total}`, "is-tasks", () => setTab("kanban")),
+        statCell("Ready", taskSummary.readyIds.length, "is-ready"),
+        statCell("In Progress", c.in_progress, "is-working"),
+        statCell("In Review", c.in_review, "is-review"),
+      );
+      if (taskSummary.blockedIds.length > 0) stats.appendChild(statCell("Blocked", taskSummary.blockedIds.length, "is-blocked"));
+      stats.appendChild(statCell("Working", counts.working, "is-working"));
+    } else {
+      stats.append(statCell("Working", counts.working, "is-working"), statCell("Waiting", counts.waiting, "is-waiting"), statCell("Done", counts.done, "is-done"));
+      if (blockers.length > 0) stats.appendChild(statCell("Blocked", blockers.length, "is-blocked"));
+    }
     stats.append(statCell("Posts", posts.length), statCell("Elapsed", formatDuration(sessionElapsedMs(session))));
-    if (taskSummary) stats.appendChild(statCell("Tasks", `${taskSummary.counts.done}/${taskSummary.total}`, `is-tasks${taskSummary.blockedIds.length > 0 ? " is-blocked" : ""}`, () => setTab("kanban")));
     goalCard.appendChild(stats);
     container.appendChild(goalCard);
 
@@ -765,29 +911,92 @@
       bh.append(createStatusSlot("blocked"), el("span", "blocker-title", `${blockers.length} active ${blockers.length === 1 ? "blocker" : "blockers"}`));
       banner.appendChild(bh);
       for (const b of blockers) {
-        const row = el("button", "blocker-row", null, { type: "button", title: `Jump to #${b.seq} in Board` });
+        const row = el("div", "blocker-row", null, { role: "button", tabindex: "0", title: `Jump to #${b.seq} in Board` });
         row.append(
           el("span", "meta-mono", `#${b.seq}`),
           el("span", `kind-badge is-${b.kind}`, KIND_LABELS[b.kind]),
           el("span", "blocker-agent", `@${displayName(b.agent, model.membersMap.get(b.agent)?.role)}`),
-          el("span", "blocker-text", oneLine(b.text, 140)),
-          el("span", "pill-arrow", "→"),
         );
-        row.addEventListener("click", () => jumpToPost(b.seq));
+        if (typeof b.taskId === "string" && b.taskId) {
+          const chip = el("button", "task-chip", b.taskId, { type: "button", title: `Open card ${b.taskId}` });
+          chip.addEventListener("click", (e) => { e.stopPropagation(); openTask(b.taskId); });
+          row.appendChild(chip);
+        }
+        row.append(el("span", "blocker-text", oneLine(b.text, 140)), el("span", "pill-arrow", "→"));
+        activatable(row, () => jumpToPost(b.seq));
         banner.appendChild(row);
       }
       container.appendChild(banner);
     }
 
-    // N of M tasks done card
-    if (model.totalTasks > 0) {
+    const postCounts = new Map();
+    for (const p of posts) {
+      if (typeof p.taskId !== "string" || !p.taskId) continue;
+      const k = p.taskId.toLowerCase();
+      const c = postCounts.get(k) || { n: 0, last: 0 };
+      c.n += 1;
+      c.last = p.seq;
+      postCounts.set(k, c);
+    }
+    const rowCtx = { summary: taskSummary, postCounts, membersMap: model.membersMap, blockedSet: model.blockedSet };
+
+    // Task list: Kanban cards when present, per-worker rows otherwise
+    if (tasks.length > 0) {
+      const s = taskSummary;
+      const taskCard = el("section", "card");
+      const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(state.tasksOpen) });
+      const left = el("div", "collapse-left");
+      const headText = el("span", "collapse-label-group");
+      headText.append(el("span", "collapse-title", `${s.counts.done} of ${s.total}`), el("span", "collapse-sub", "tasks done"));
+      left.append(createStatusSlot(s.blockedIds.length > 0 ? "blocked" : s.counts.done === s.total ? "done" : s.counts.in_progress + s.counts.in_review > 0 ? "working" : "waiting"), headText);
+      head.append(left, el("span", "chevron", state.tasksOpen ? "⌃" : "⌄"));
+      head.addEventListener("click", () => { state.tasksOpen = !state.tasksOpen; renderView(); });
+      taskCard.appendChild(head);
+
+      if (state.tasksOpen) {
+        const FILTERS = [
+          ["all", "All", () => true],
+          ["active", "Active", (t) => t.status === "in_progress" || t.status === "in_review"],
+          ["ready", "Ready", (t) => s.readyIds.includes(t.id)],
+          ["blocked", "Blocked", (t) => s.blockedIds.includes(t.id)],
+          ["done", "Done", (t) => t.status === "done"],
+        ];
+        if (!FILTERS.some(([id]) => id === state.overviewTaskFilter)) state.overviewTaskFilter = "all";
+        const bar = el("div", "task-filters", null, { role: "group", "aria-label": "Filter tasks" });
+        for (const [id, label, fn] of FILTERS) {
+          const on = state.overviewTaskFilter === id;
+          const b = el("button", `chan-pill${on ? " is-active" : ""}`, `${label} ${tasks.filter(fn).length}`, { type: "button", "aria-pressed": String(on) });
+          b.addEventListener("click", () => { state.overviewTaskFilter = id; state.showAllTasks = false; renderView(); });
+          bar.appendChild(b);
+        }
+        const openKanban = el("button", "btn-chip is-small task-filters-open", "Open Kanban", { type: "button" });
+        openKanban.addEventListener("click", () => setTab("kanban"));
+        bar.appendChild(openKanban);
+        taskCard.appendChild(bar);
+
+        const pick = FILTERS.find(([id]) => id === state.overviewTaskFilter)[2];
+        const rank = (t) => (t.status === "todo" ? (s.readyIds.includes(t.id) ? 3 : 4) : TASK_RANK[t.status] ?? 6);
+        const shown = tasks.filter(pick).sort((a, b) => rank(a) - rank(b));
+        const list = el("div", "task-list");
+        if (shown.length === 0) list.appendChild(el("div", "task-empty", "No cards in this filter."));
+        const limit = state.showAllTasks ? shown.length : 10;
+        for (const t of shown.slice(0, limit)) list.appendChild(buildTaskRow(t, rowCtx, false));
+        if (shown.length > 10) {
+          const more = el("button", "more-btn", state.showAllTasks ? "Show fewer" : `+${shown.length - 10} more`, { type: "button" });
+          more.addEventListener("click", () => { state.showAllTasks = !state.showAllTasks; renderView(); });
+          list.appendChild(more);
+        }
+        taskCard.appendChild(list);
+      }
+      container.appendChild(taskCard);
+    } else if (model.totalTasks > 0) {
       const taskCard = el("section", "card");
       const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(state.tasksOpen) });
       const left = el("div", "collapse-left");
       const allDone = model.doneTasks === model.totalTasks;
       const anyWork = model.taskItems.some((t) => t.state === "working");
       const headText = el("span", "collapse-label-group");
-      headText.append(el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", taskSummary ? "workers done" : "tasks done"));
+      headText.append(el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", "tasks done"));
       left.append(createStatusSlot(blockers.length > 0 ? "blocked" : allDone ? "done" : anyWork ? "working" : "waiting"), headText);
       head.append(left, el("span", "chevron", state.tasksOpen ? "⌃" : "⌄"));
       head.addEventListener("click", () => { state.tasksOpen = !state.tasksOpen; renderView(); });
@@ -824,20 +1033,48 @@
       container.appendChild(taskCard);
     }
 
-    // Workstream threads
-    if (model.threads.length > 0) {
+    // Workstreams: plan threads joined with Kanban cards by workstream name or assigned thread members.
+    const lc = (v) => String(v || "").toLowerCase();
+    const planKeys = new Set();
+    const workstreams = [];
+    let other = null;
+    for (const th of model.threads) {
+      if (th.id === "__other__") { other = th; continue; }
+      const keys = [th.id, th.name, th.title].filter(Boolean).map(lc);
+      keys.forEach((k) => planKeys.add(k));
+      const names = new Set(th.items.map((i) => i.name));
+      workstreams.push({ ...th, tasks: tasks.filter((t) => keys.includes(lc(t.workstream)) || (Array.isArray(t.assignees) && t.assignees.some((n) => names.has(n)))) });
+    }
+    const extra = new Map();
+    for (const t of tasks) if (t.workstream && !planKeys.has(lc(t.workstream))) extra.set(lc(t.workstream), [...(extra.get(lc(t.workstream)) || []), t]);
+    for (const [k, wsTasks] of extra) {
+      const names = new Set(wsTasks.flatMap((t) => (Array.isArray(t.assignees) ? t.assignees : [])));
+      workstreams.push({ id: `ws:${k}`, title: wsTasks[0].workstream, goal: "", items: model.taskItems.filter((i) => names.has(i.name)), tasks: wsTasks });
+    }
+    if (other) {
+      // Leftover workers keep only cards no named workstream already shows.
+      const names = new Set(other.items.map((i) => i.name));
+      workstreams.push({ ...other, tasks: tasks.filter((t) => !t.workstream && Array.isArray(t.assignees) && t.assignees.some((n) => names.has(n))) });
+    }
+
+    if (workstreams.length > 0) {
       container.appendChild(el("h3", "section-heading", "Threads"));
-      for (const th of model.threads) {
+      for (const th of workstreams) {
+        const hasTasks = th.tasks.length > 0;
+        const doneCount = hasTasks ? th.tasks.filter((t) => t.status === "done").length : th.doneCount;
+        const total = hasTasks ? th.tasks.length : th.total;
+        const allDone = total > 0 && doneCount === total;
+        const anyBlocked = hasTasks ? th.tasks.some((t) => taskSummary.blockedIds.includes(t.id)) : th.anyBlocked;
+        const anyWorking = hasTasks ? th.tasks.some((t) => t.status === "in_progress" || t.status === "in_review") : th.anyWorking;
         const isOpen = state.openThreads.has(th.id);
-        const status = th.allDone ? "done" : th.anyBlocked ? "blocked" : "active";
-        const card = el("section", `card thread-card is-${status}`);
+        const card = el("section", `card thread-card is-${allDone ? "done" : anyBlocked ? "blocked" : "active"}`);
         const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(isOpen) });
         const left = el("div", "collapse-left");
         const tLabel = el("span", "collapse-label-group");
         tLabel.appendChild(el("span", "collapse-title", th.title));
-        left.append(createStatusSlot(th.allDone ? "done" : th.anyBlocked ? "blocked" : th.anyWorking ? "working" : "waiting", true), tLabel);
+        left.append(createStatusSlot(allDone ? "done" : anyBlocked ? "blocked" : anyWorking ? "working" : "waiting", true), tLabel);
         const right = el("div", "collapse-right");
-        right.append(createProgressSvg(th.doneCount, th.total), el("span", "", `${th.doneCount}/${th.total}`), el("span", "chevron", isOpen ? "⌃" : "⌄"));
+        right.append(createProgressSvg(doneCount, total), el("span", "", `${doneCount}/${total}`), el("span", "chevron", isOpen ? "⌃" : "⌄"));
         head.append(left, right);
         head.addEventListener("click", () => {
           if (state.openThreads.has(th.id)) state.openThreads.delete(th.id);
@@ -849,13 +1086,22 @@
         if (isOpen) {
           if (th.goal) card.appendChild(el("div", "thread-goal", th.goal));
           const list = el("div", "task-list");
-          for (const item of th.items) {
-            const st = item.blocked && !item.done ? "blocked" : item.state;
-            const row = el("div", "task-row is-compact");
-            const tLeft = el("div", "task-left");
-            tLeft.append(createStatusSlot(st), el("div", "task-title is-muted", item.title));
-            row.append(tLeft, makeWolfPill(item.member, st));
-            list.appendChild(row);
+          if (hasTasks) {
+            for (const t of th.tasks) list.appendChild(buildTaskRow(t, rowCtx, true));
+            if (th.items.length > 0) {
+              const pills = el("div", "chip-row thread-members");
+              for (const item of th.items) pills.appendChild(makeWolfPill(item.member, item.blocked && !item.done ? "blocked" : item.state));
+              list.appendChild(pills);
+            }
+          } else {
+            for (const item of th.items) {
+              const st = item.blocked && !item.done ? "blocked" : item.state;
+              const row = el("div", "task-row is-compact");
+              const tLeft = el("div", "task-left");
+              tLeft.append(createStatusSlot(st), el("div", "task-title is-muted", item.title));
+              row.append(tLeft, makeWolfPill(item.member, st));
+              list.appendChild(row);
+            }
           }
           card.appendChild(list);
         }
@@ -889,9 +1135,11 @@
   function renderBoard(container) {
     const session = state.session;
     const channels = getChannels(session);
-    const allPosts = getPosts(session);
+    const sessionPosts = getPosts(session);
+    const taskFilter = state.boardTaskFilter ? state.boardTaskFilter.toLowerCase() : null;
+    const allPosts = taskFilter ? sessionPosts.filter((p) => String(p.taskId || "").toLowerCase() === taskFilter) : sessionPosts;
     const membersMap = getMembersMap(session);
-    const blockedSet = getActiveBlockerMembers(session, allPosts);
+    const blockedSet = getActiveBlockerMembers(session, sessionPosts);
 
     const chCounts = new Map();
     for (const p of allPosts) chCounts.set(p.channel || "main", (chCounts.get(p.channel || "main") || 0) + 1);
@@ -909,6 +1157,22 @@
     const kindHost = el("div", "kind-pills", null, { role: "group", "aria-label": "Message kinds" });
     filters.append(pillsHost, kindHost);
     container.appendChild(filters);
+
+    if (taskFilter) {
+      const ft = taskIdMap.get(taskFilter);
+      const fid = ft ? ft.id : state.boardTaskFilter;
+      const fbar = el("div", "task-filter-bar");
+      fbar.appendChild(el("span", "task-filter-text", `Filtered by task ${fid}${ft?.title ? `: ${ft.title}` : ""}`));
+      if (ft) {
+        const view = el("button", "btn-chip is-small", "View card", { type: "button" });
+        view.addEventListener("click", () => openTask(ft.id));
+        fbar.appendChild(view);
+      }
+      const clear = el("button", "btn-chip is-small is-ghost", "Clear", { type: "button" });
+      clear.addEventListener("click", () => { state.boardTaskFilter = null; renderView(); });
+      fbar.appendChild(clear);
+      container.appendChild(fbar);
+    }
 
     const listHost = el("div", "board-list");
     container.appendChild(listHost);
@@ -942,7 +1206,8 @@
         if (state.boardChannel !== "all" && (p.channel || "main") !== state.boardChannel) return false;
         if (!kindMatches(p, state.boardKind)) return false;
         if (!q) return true;
-        return String(p.text || "").toLowerCase().includes(q) || String(p.agent || "").toLowerCase().includes(q) || String(p.channel || "main").toLowerCase().includes(q);
+        const task = p.taskId ? taskIdMap.get(String(p.taskId).toLowerCase()) : null;
+        return [p.text, p.agent, p.channel || "main", p.taskId, task?.title].some((v) => String(v || "").toLowerCase().includes(q));
       });
       if (posts.length === 0) { listHost.appendChild(el("div", "empty", "No matching messages.")); return; }
 
@@ -985,8 +1250,8 @@
         if (KIND_LABELS[p.kind]) who.appendChild(el("span", `kind-badge is-${p.kind}`, KIND_LABELS[p.kind]));
         if (p.priority === "high" || p.priority === "urgent") who.appendChild(el("span", `kind-badge is-${p.priority}`, p.priority.toUpperCase()));
         if (typeof p.taskId === "string" && p.taskId) {
-          const taskChip = el("button", "task-chip", p.taskStatus ? `${p.taskId} -> ${p.taskStatus}` : p.taskId, { type: "button", title: `Open ${p.taskId} in Kanban` });
-          taskChip.addEventListener("click", () => jumpToTask(p.taskId));
+          const taskChip = el("button", "task-chip", p.taskStatus ? `${p.taskId} -> ${p.taskStatus}` : p.taskId, { type: "button", title: `Open card ${p.taskId}` });
+          taskChip.addEventListener("click", () => openTask(p.taskId));
           who.appendChild(taskChip);
         }
         if (typeof p.replyTo === "number" && p.replyTo > 0) {
@@ -1066,6 +1331,11 @@
       const metaRow = el("div", "member-meta-row");
       const chans = Array.isArray(m.channels) && m.channels.length ? m.channels : ["main"];
       for (const ch of chans.slice(0, 4)) metaRow.appendChild(el("span", "member-chan", `#${ch}`));
+      const mine = getMemberTasks(m.name);
+      if (mine.length) {
+        const active = mine.filter((x) => x.t.status !== "done").length;
+        metaRow.appendChild(el("span", "meta-chip is-tasks", active ? `${active} active` : `${mine.length} ${mine.length === 1 ? "task" : "tasks"}`, { title: mine.map((x) => `${x.t.id} ${x.t.title || ""} (${x.role})`).join("\n") }));
+      }
       if (Array.isArray(m.owns) && m.owns.length) metaRow.appendChild(el("span", "meta-chip is-file", `${m.owns.length} ${m.owns.length === 1 ? "file" : "files"}`, { title: m.owns.join("\n") }));
       if (m.lastPostSeq > 0) {
         const seqBtn = el("button", "seq-btn", `#${m.lastPostSeq}`, { type: "button", title: "Jump to latest post" });
@@ -1515,7 +1785,10 @@
       el, svgEl, createWolfSvg, createSearchSvg, displayName, normState, isRetired, truncate, formatRelative,
       membersMap: getMembersMap(session),
       blockedSet: getActiveBlockerMembers(session),
-      toggleMember, jumpToPost, jumpToTask, renderView,
+      toggleMember, selectMember, jumpToPost, jumpToTask, renderView,
+      posts: getPosts(session),
+      openTask, closeTask, locateTaskInKanban, filterBoardByTask, toT3CodeDeepLink,
+      buildMessageBody, buildHandoffCard, buildScreenshot, formatClock, memberStateLabel, stateBadge, memberSubline, KIND_LABELS,
     };
   }
 
@@ -1696,8 +1969,30 @@
     }
   }
 
+  let drawerFor = null;
+  function renderDrawer() {
+    const prev = dom.drawerRoot.querySelector(".task-drawer");
+    const prevScroll = prev ? prev.scrollTop : 0;
+    dom.drawerRoot.replaceChildren();
+    if (state.session && state.selectedTaskId) {
+      try {
+        window.PackKanban?.renderTaskDetail?.(dom.drawerRoot, buildKanbanCtx());
+      } catch (err) {
+        console.error("PackKanban.renderTaskDetail failed", err);
+      }
+    }
+    const drawer = dom.drawerRoot.querySelector(".task-drawer");
+    if (!drawer) state.selectedTaskId = null; // the card was deleted or never existed
+    else if (drawerFor === state.selectedTaskId) { drawer.classList.add("is-static"); drawer.scrollTop = prevScroll; }
+    else drawer.querySelector(".drawer-close")?.focus();
+    drawerFor = state.selectedTaskId;
+  }
+
   function renderView() {
     memberNameSet = new Set(getMembers(state.session).map((m) => m.name));
+    const tasks = Array.isArray(state.session?.tasks) ? state.session.tasks.filter((t) => t?.id) : [];
+    taskIdMap = new Map(tasks.map((t) => [String(t.id).toLowerCase(), t]));
+    taskTokenRe = buildTaskTokenRe(tasks);
     renderHeader();
     const prevScroll = dom.view.scrollTop;
     const inner = el("div", state.tab === "kanban" ? "view-inner is-wide" : "view-inner");
@@ -1712,6 +2007,7 @@
     else renderGraph(inner);
     dom.view.replaceChildren(inner);
     dom.view.scrollTop = prevScroll;
+    renderDrawer();
   }
 
   function setTab(nextTab) {
@@ -1745,6 +2041,8 @@
     stopPlayback();
     state.scrubSeq = null;
     state.selectedMember = null;
+    state.selectedTaskId = null;
+    state.boardTaskFilter = null;
     if (id !== state.selectedSessionId) { state.expandedTerritories = new Set(); state.boardVisibleLimit = 80; }
     state.selectedSessionId = id || null;
     if (!id) { state.session = null; renderView(); return; }
@@ -1850,6 +2148,7 @@
 
   async function init() {
     for (const btn of dom.tabs) btn.addEventListener("click", () => setTab(btn.dataset.tab));
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.selectedTaskId) closeTask(); });
     dom.sessionSelect.addEventListener("change", () => { if (dom.sessionSelect.value) selectSession(dom.sessionSelect.value, true).catch(() => {}); });
     connectSse();
     setInterval(renderTelemetry, 30000);

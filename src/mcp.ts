@@ -5,9 +5,13 @@ import { z } from "zod";
 
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
-import { getActiveBlockers, getOwnershipMap, getRecentDecisions, getTaskBoardSummary, postMentionsMember } from "./store.js";
+import {
+  getActiveBlockers, getOwnershipMap, getRecentDecisions, getTaskBoardSummary, getUnresolvedDeps,
+  postMentionsMember, toCompactPost,
+} from "./store.js";
 import type {
-  CompactPost, Member, MemberState, OwnershipConflict, Post, ReadDigest, Session, UpdateMemberInput, UpdateTaskInput, WakeTarget,
+  Member, MemberState, MyTaskSummary, OwnershipConflict, Post, ReadDigest, Session, UpdateMemberInput,
+  UpdateTaskInput, WakeTarget,
 } from "./types.js";
 
 const sessionIdField = z.string().optional().describe("Session ID. Defaults to the active session.");
@@ -57,23 +61,6 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
   }
 }
 
-function toCompactPost(p: Post): CompactPost {
-  return {
-    seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
-    ...(p.replyTo !== undefined ? { replyTo: p.replyTo } : {}),
-    ...(p.priority !== undefined ? { priority: p.priority } : {}),
-    ...(p.taskId !== undefined ? { taskId: p.taskId } : {}),
-    ...(p.taskStatus !== undefined ? { taskStatus: p.taskStatus } : {}),
-    ...(p.files?.length ? { files: p.files } : {}),
-    ...(p.checks?.length ? { checks: p.checks } : {}),
-    ...(p.contracts?.length ? { contracts: p.contracts } : {}),
-    ...(p.mentions.length ? { mentions: p.mentions } : {}),
-    ...(p.channelMentions.length ? { channelMentions: p.channelMentions } : {}),
-    ...(p.broadcast ? { broadcast: true } : {}),
-    ...(p.screenshot ? { screenshot: p.screenshot } : {}),
-  };
-}
-
 function buildReadDigest(session: Session, agent?: string): ReadDigest {
   const memberStates: Record<string, MemberState> = {};
   for (const m of Object.values(session.members)) memberStates[m.name] = m.state;
@@ -87,6 +74,27 @@ function buildReadDigest(session: Session, agent?: string): ReadDigest {
   const pendingMentions = member
     ? session.posts.filter((p) => p.seq > member.lastReadSeq && postMentionsMember(session, p, member.name, member)).map((p) => p.seq)
     : [];
+  let myTasks: MyTaskSummary[] | undefined;
+  if (member) {
+    const lower = member.name.toLowerCase();
+    const list: MyTaskSummary[] = [];
+    for (const t of session.tasks ?? []) {
+      if (t.status === "done") continue;
+      const isAssignee = t.assignees.some((a) => a.toLowerCase() === lower);
+      const isReviewer = (t.reviewers ?? []).some((r) => r.toLowerCase() === lower);
+      if (!isAssignee && !isReviewer) continue;
+      const role = isAssignee && isReviewer ? "both" : isAssignee ? "assignee" : "reviewer";
+      list.push({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        role,
+        unresolvedDeps: getUnresolvedDeps(session, t),
+        ...(t.priority ? { priority: t.priority } : {}),
+      });
+    }
+    if (list.length > 0) myTasks = list;
+  }
   return {
     head: session.head,
     unreadCount,
@@ -94,6 +102,7 @@ function buildReadDigest(session: Session, agent?: string): ReadDigest {
     pendingMentions,
     memberStates,
     taskSummary: getTaskBoardSummary(session),
+    ...(myTasks ? { myTasks } : {}),
   };
 }
 
@@ -182,7 +191,8 @@ function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: stri
         ? `sessionId: ${JSON.stringify(sessionId)}, since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`
         : `since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`;
       const unreadNote = typeof t.unreadCount === "number" && t.unreadCount > 0 ? ` (${t.unreadCount} unread)` : "";
-      const msg = `Board update ${preview} from ${post.agent} on #${post.channel} (${t.reason})${unreadNote}. Run pack_read({ ${readArgs} }) to catch up.`;
+      const taskNote = post.taskId ? ` [task ${post.taskId}${post.taskStatus ? ` -> ${post.taskStatus}` : ""}]` : "";
+      const msg = `Board update ${preview}${taskNote} from ${post.agent} on #${post.channel} (${t.reason})${unreadNote}. Run pack_read({ ${readArgs} }) to catch up.`;
       if (t.state === "working") {
         const steerNote = post.priority === "urgent"
           ? 'currently active (urgent - use mode: "steer")'
@@ -366,7 +376,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Read board messages",
       description:
-        "Read board messages oldest first. Filter by since, seqs, channel, limit, unreadOnly, mentionsOnly, or kind. Pass compact for concise posts and digest, and pass agent to advance lastReadSeq.",
+        "Read board messages oldest first. Filter by since, seqs, channel, limit, unreadOnly, mentionsOnly, kind, or taskId. Pass compact for concise posts and digest, and pass agent to advance lastReadSeq.",
       inputSchema: z.object({
         sessionId: sessionIdField,
         since: z.number().int().min(0).optional().describe("Return messages with seq greater than this value."),
@@ -377,6 +387,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         unreadOnly: z.boolean().optional().describe("When agent is set and since is omitted, return only posts with seq greater than member.lastReadSeq."),
         mentionsOnly: z.boolean().optional().describe("Return only posts mentioning agent, @all, or a subscribed @#channel."),
         kind: postKindSchema.optional().describe("Filter posts by kind."),
+        taskId: z.string().min(1).optional().describe("Filter posts linked to a Kanban task ID."),
         compact: z.boolean().optional().describe("Return compact post objects and a concise session digest."),
       }).strict(),
     },
@@ -438,6 +449,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         createdBy: z.string().min(1).optional().describe("Creator name for create or batch_create. Defaults to alpha."),
         moveToInProgress: z.boolean().optional().describe("When claiming a ready todo task, move it to in_progress. Defaults to true."),
         assignee: z.string().min(1).optional().describe("Filter tasks by assigned member on list."),
+        reviewer: z.string().min(1).optional().describe("Filter tasks by reviewer on list."),
         readyOnly: z.boolean().optional().describe("When true on list, return only todo tasks with zero unresolved dependencies."),
         compact: z.boolean().optional().describe('When true on "list", omit task descriptions from returned cards.'),
         items: z.array(batchTaskItemSchema).optional().describe("Task definitions for batch_create."),
@@ -448,7 +460,9 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         if (args.op === "list") {
           const res = await hubClient.listTasks(args.sessionId, {
             status: args.status,
-            assignee: args.assignee ?? args.member,
+            assignee: args.assignee,
+            reviewer: args.reviewer,
+            member: !args.assignee && !args.reviewer ? args.member : undefined,
             workstream: args.workstream,
             readyOnly: args.readyOnly,
           });

@@ -116,6 +116,16 @@ export interface ActiveBlocker {
   text: string;
   time: string;
   priority?: PostPriority;
+  taskId?: string;
+}
+
+export interface MyTaskSummary {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  role: "assignee" | "reviewer" | "both";
+  unresolvedDeps: string[];
+  priority?: PostPriority;
 }
 
 export interface DecisionSummary {
@@ -134,6 +144,7 @@ export interface ReadDigest {
   pendingMentions: number[];
   memberStates: Record<string, MemberState>;
   taskSummary: TaskBoardSummary;
+  myTasks?: MyTaskSummary[];
 }
 
 export interface PlanThread {
@@ -253,6 +264,7 @@ export interface ReadPostsOptions {
   unreadOnly?: boolean;
   mentionsOnly?: boolean;
   kind?: PostKind;
+  taskId?: string;
   compact?: boolean;
   advanceRead?: boolean;
 }
@@ -299,8 +311,16 @@ export interface UpdateTaskInput {
 export interface ListTasksOptions {
   status?: TaskStatus;
   assignee?: string;
+  reviewer?: string;
+  member?: string;
   workstream?: string;
   readyOnly?: boolean;
+}
+
+export interface TaskArtifacts {
+  files: string[];
+  checks: string[];
+  contracts: string[];
 }
 
 export interface TaskMutationResult {
@@ -317,12 +337,16 @@ export interface TaskListResult {
   tasks: TaskCard[];
   summary: TaskBoardSummary;
   unresolvedDepsById: Record<string, string[]>;
+  postCountsById: Record<string, number>;
 }
 
 export interface TaskGetResult {
   task: TaskCard;
   unresolvedDeps: string[];
   blocksIds: string[];
+  posts: CompactPost[];
+  artifacts: TaskArtifacts;
+  activeBlockers: ActiveBlocker[];
 }
 
 export interface TaskDeleteResult {

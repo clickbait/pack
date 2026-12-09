@@ -194,6 +194,8 @@ export class PackHubClient {
     const params = new URLSearchParams();
     if (opts.status) params.set("status", opts.status);
     if (opts.assignee?.trim()) params.set("assignee", opts.assignee.trim());
+    if (opts.reviewer?.trim()) params.set("reviewer", opts.reviewer.trim());
+    if (opts.member?.trim()) params.set("member", opts.member.trim());
     if (opts.workstream?.trim()) params.set("workstream", opts.workstream.trim());
     if (opts.readyOnly) params.set("readyOnly", "true");
     const qs = params.toString();
@@ -210,12 +212,13 @@ export class PackHubClient {
     if (opts.unreadOnly) params.set("unreadOnly", "true");
     if (opts.mentionsOnly) params.set("mentionsOnly", "true");
     if (opts.kind) params.set("kind", opts.kind);
+    if (opts.taskId?.trim()) params.set("taskId", opts.taskId.trim());
     const qs = params.toString();
     const res = await this.request<ReadPostsResult>("GET", `/api/sessions/${this.sid(sessionId)}/posts${qs ? `?${qs}` : ""}`);
 
     // Advance lastReadSeq via PATCH instead of mutating on GET.
     if (opts.agent?.trim() && opts.advanceRead !== false) {
-      const isUnfiltered = !opts.seqs?.length && !opts.kind && !opts.mentionsOnly &&
+      const isUnfiltered = !opts.seqs?.length && !opts.kind && !opts.mentionsOnly && !opts.taskId?.trim() &&
         (!opts.channel || opts.channel.replace(/^#+/, "").toLowerCase() === "all");
       const nextSeq = res.posts.length
         ? res.posts[res.posts.length - 1].seq

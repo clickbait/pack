@@ -2067,5 +2067,358 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const kanbanText = fs.readFileSync(path.join(uiDir, "kanban.js"), "utf8");
     expect(kanbanText).not.toMatch(/\b(POST|PATCH|DELETE)\b/);
     for (const assign of appText.match(/href\s*:\s*[^,}\n]+/g) ?? []) expect(assign).toBe("href: deepLink");
+    const kanbanHrefAssignments = kanbanText.match(/href\s*:\s*[^,}\n]+/g) ?? [];
+    expect(kanbanHrefAssignments.length).toBeGreaterThanOrEqual(1);
+    for (const assign of kanbanHrefAssignments) expect(assign).toBe("href: deepLink");
+    expect(kanbanText).not.toMatch(/href\s*[:=]\s*["'`]t3-thread:\/\//);
+    expect(kanbanText).not.toMatch(/setAttribute\s*\(\s*["']href["']/);
+  });
+
+  it("unifies task-scoped reads, rich getTask, reviewer/member list filters, automatic task wakeTargets, CLI posts=N, and $vibesec checks", async () => {
+    const mcpServer = createPackMcpServer(client);
+    const mcpClient = new Client({ name: "t3-pack-unified-client", version: "0.2.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+
+    const call = (name: string, args: Record<string, unknown>) => mcpClient.callTool({ name, arguments: args });
+    const json = async <T = Record<string, any>>(name: string, args: Record<string, unknown>): Promise<T> => {
+      const res = await call(name, args);
+      expect(res.isError, `${name} ${JSON.stringify(args)}`).toBeFalsy();
+      return parseToolJson<T>(res);
+    };
+
+    try {
+      const created = await json<{ session: { id: string } }>("pack_session", {
+        action: "create",
+        title: "Unified Workflow",
+      });
+      const sessionId = created.session.id;
+
+      await json("pack_join", { sessionId, name: "alpha", role: "alpha", threadId: "t-alpha" });
+      await json("pack_join", { sessionId, name: "alice", role: "author", threadId: "t-alice" });
+      await json("pack_join", { sessionId, name: "bob", role: "verifier", threadId: "t-bob" });
+      await json("pack_join", { sessionId, name: "carol", role: "author", threadId: "t-carol" });
+      await json("pack_join", { sessionId, name: "idle-dev", role: "author", threadId: "t-idle" });
+
+      await json("pack_task", {
+        op: "batch_create",
+        sessionId,
+        items: [
+          { id: "T1", title: "Core API", assignees: ["alice"], reviewers: ["bob"], priority: "high", status: "in_progress" },
+          { id: "T2", title: "Shared card", assignees: ["bob"], reviewers: ["bob"], blockedBy: ["T1"] },
+          { id: "T3", title: "Downstream", assignees: ["carol"], blockedBy: ["T1"] },
+          { id: "T4", title: "Already done", assignees: ["idle-dev"], status: "done" },
+        ],
+      });
+
+      // $vibesec negative tests: invalid taskId query params return 400
+      for (const badQs of ["taskId=..%2Fevil", "taskId=-bad"]) {
+        const badRes = await rawHttpRequest({
+          port: hub.port,
+          path: `/api/sessions/${sessionId}/posts?${badQs}`,
+          headers: { Host: `127.0.0.1:${hub.port}` },
+        });
+        expect(badRes.status, `GET posts?${badQs} must return 400`).toBe(400);
+      }
+
+      // Strict MCP schemas reject unknown keys on pack_read and pack_task
+      for (const [name, args] of [
+        ["pack_read", { sessionId, taskId: "T1", sneaky: true }],
+        ["pack_task", { op: "get", sessionId, taskId: "T1", sneaky: true }],
+        ["pack_task", { op: "list", sessionId, reviewer: "bob", sneaky: true }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const res = await call(name, args);
+        expect(res.isError, `${name} must reject unknown key`).toBe(true);
+      }
+
+      // Post a blocker on T1, then move T1 to in_review (auto-wakes reviewer bob)
+      const blockerRes = await json("pack_post", {
+        sessionId,
+        agent: "alice",
+        text: "[blocked] Need contract check",
+        taskId: "T1",
+        taskStatus: "blocked",
+        files: ["src/a.ts"],
+        checks: ["lint: pass"],
+      });
+      expect(blockerRes.wakeTargets.map((t: { name: string }) => t.name)).toEqual(["alpha"]);
+
+      // GET /api/sessions/:id/posts?taskId=T1&forAgent=bob is strictly read-only
+      const rawTaskGet = await fetch(
+        `${hub.url}/api/sessions/${sessionId}/posts?taskId=T1&forAgent=bob`,
+      );
+      expect(rawTaskGet.status).toBe(200);
+      const rawTaskJson = (await rawTaskGet.json()) as { posts: Array<{ seq: number }> };
+      expect(rawTaskJson.posts.map((p) => p.seq)).toEqual([1]);
+      expect((await client.getSession(sessionId)).session.members.bob.lastReadSeq).toBe(0);
+
+      // Resolve blocker and move T1 -> in_review
+      const inReview = await json("pack_post", {
+        sessionId,
+        agent: "alice",
+        text: "[done] Ready for review",
+        replyTo: 1,
+        taskId: "T1",
+        taskStatus: "in_review",
+        files: ["src/a.ts", "src/b.ts"],
+        checks: ["lint: pass", "test: pass"],
+        contracts: ["TaskGetResult"],
+      });
+      expect(inReview.wakeTargets).toEqual([
+        expect.objectContaining({ name: "bob", reason: "reviewer on T1 (in_review)" }),
+      ]);
+      expect(inReview.wakeup_hint).toContain("[task T1 -> in_review]");
+
+      // pack_read({ taskId, compact: true, agent }) returns only linked posts + digest.myTasks
+      await json("pack_post", { sessionId, agent: "alpha", text: "Unrelated general note" });
+      const bobRead = await json("pack_read", {
+        sessionId,
+        taskId: "t1",
+        agent: "bob",
+        compact: true,
+      });
+      expect(bobRead.posts.map((p: { seq: number }) => p.seq)).toEqual([1, 2]);
+      expect(bobRead.digest.myTasks).toEqual([
+        expect.objectContaining({ id: "T1", role: "reviewer", status: "in_review", priority: "high" }),
+        expect.objectContaining({ id: "T2", role: "both", status: "todo", unresolvedDeps: ["T1"] }),
+      ]);
+
+      const aliceRead = await json("pack_read", { sessionId, agent: "alice", compact: true });
+      expect(aliceRead.digest.myTasks).toEqual([
+        expect.objectContaining({ id: "T1", role: "assignee", status: "in_review" }),
+      ]);
+
+      // idle-dev only has a done task -> myTasks omitted when empty
+      const idleRead = await json("pack_read", { sessionId, agent: "idle-dev", compact: true });
+      expect(idleRead.digest.myTasks).toBeUndefined();
+
+      // pack_task({ op: "get", taskId }) returns posts, artifacts, activeBlockers
+      const gotT1 = await json("pack_task", { op: "get", sessionId, taskId: "T1" });
+      expect(gotT1.posts.map((p: { seq: number }) => p.seq)).toEqual([1, 2]);
+      expect(gotT1.artifacts).toEqual({
+        files: ["src/a.ts", "src/b.ts"],
+        checks: ["lint: pass", "test: pass"],
+        contracts: ["TaskGetResult"],
+      });
+      expect(gotT1.activeBlockers).toEqual([]);
+
+      // pack_task({ op: "list", reviewer }) and { member } + postCountsById
+      const byReviewer = await json("pack_task", { op: "list", sessionId, reviewer: "bob" });
+      expect(byReviewer.tasks.map((t: { id: string }) => t.id)).toEqual(["T1", "T2"]);
+      expect(byReviewer.postCountsById).toEqual({ T1: 2, T2: 0, T3: 0, T4: 0 });
+
+      const byMember = await json("pack_task", { op: "list", sessionId, member: "carol" });
+      expect(byMember.tasks.map((t: { id: string }) => t.id)).toEqual(["T3"]);
+
+      // pack_post moving T1 -> done auto-wakes downstream unblocked assignees + wakeup_hint
+      const doneRes = await json("pack_post", {
+        sessionId,
+        agent: "bob",
+        text: "[approved] Looks good, merging T1",
+        taskId: "T1",
+        taskStatus: "done",
+      });
+      expect(doneRes.wakeTargets.map((t: { name: string; reason: string }) => ({ name: t.name, reason: t.reason }))).toEqual([
+        { name: "alice", reason: "review posted on T1" },
+        { name: "carol", reason: "unblocked task T3 (T1 done)" },
+      ]);
+      expect(doneRes.wakeup_hint).toContain("[task T1 -> done]");
+
+      // CLI status prints posts=N on Kanban tasks with linked posts
+      const distCliPath = path.join(REPO_ROOT, "dist", "cli.js");
+      expect(fs.existsSync(distCliPath)).toBe(true);
+      const cliOut = execFileSync(
+        process.execPath,
+        [distCliPath, "status", sessionId, "--data-dir", tempDir, "--port", String(hub.port)],
+        { encoding: "utf8" },
+      );
+      expect(cliOut).toContain("T1 [done] Core API");
+      expect(cliOut).toContain("posts=3");
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
+    }
+  });
+
+  it("renders PackKanban.renderTaskDetail drawer with deps, validated deepLinks, handoff union, and linked posts, and wires drawer controls in HTML/app.js", () => {
+    const uiDir = path.join(REPO_ROOT, "src", "ui");
+    const htmlText = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
+    const appText = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+    const kanbanText = fs.readFileSync(path.join(uiDir, "kanban.js"), "utf8");
+
+    expect(htmlText).toContain('id="drawer-root"');
+    for (const sym of [
+      "openTask",
+      "closeTask",
+      "filterBoardByTask",
+      "locateTaskInKanban",
+      "boardTaskFilter",
+      "selectedTaskId",
+      '"Escape"',
+    ]) {
+      expect(appText, `app.js must include ${sym}`).toContain(sym);
+    }
+
+    type StubNode = {
+      tag: string;
+      className: string;
+      text: string;
+      attrs: Record<string, string>;
+      children: StubNode[];
+      listeners: Record<string, Array<(e?: unknown) => void>>;
+      appendChild: (c: StubNode) => StubNode;
+      append: (...cs: StubNode[]) => void;
+      replaceChildren: (...cs: StubNode[]) => void;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: (ev: string, fn: (e?: unknown) => void) => void;
+    };
+    const makeNode = (tag: string, cls = "", text = "", attrs: Record<string, string> = {}): StubNode => ({
+      tag,
+      className: cls,
+      text,
+      attrs: { ...attrs },
+      children: [],
+      listeners: {},
+      appendChild(c: StubNode) { this.children.push(c); return c; },
+      append(...cs: StubNode[]) { this.children.push(...cs); },
+      replaceChildren(...cs: StubNode[]) { this.children = [...cs]; },
+      setAttribute(k: string, v: string) { this.attrs[k] = v; },
+      addEventListener(ev: string, fn: (e?: unknown) => void) { (this.listeners[ev] ??= []).push(fn); },
+    });
+    const collectNodes = (root: StubNode): StubNode[] => {
+      const out: StubNode[] = [root];
+      for (const c of root.children) out.push(...collectNodes(c));
+      return out;
+    };
+
+    const sandbox: Record<string, unknown> = {
+      window: {},
+      document: { createTextNode: (t: string) => makeNode("#text", "", String(t)) },
+      requestAnimationFrame: (fn: () => void) => fn(),
+    };
+    vm.runInNewContext(kanbanText, sandbox);
+    const { renderTaskDetail } = (sandbox.window as {
+      PackKanban: { renderTaskDetail: (root: StubNode, ctx: Record<string, unknown>) => void };
+    }).PackKanban;
+    expect(typeof renderTaskDetail).toBe("function");
+
+    const tasks = [
+      { id: "T1", title: "Base schema", status: "done", assignees: ["alice"] },
+      {
+        id: "T2",
+        title: "Card Detail Drawer",
+        description: "Render live slide-over task details.",
+        status: "in_review",
+        priority: "high",
+        workstream: "ui",
+        assignees: ["alice"],
+        reviewers: ["bob"],
+        blockedBy: ["T1"],
+        owns: ["src/ui/kanban.js", "src/ui/app.js"],
+        createdBy: "alpha",
+        updatedAt: "2026-12-09T05:10:00.000Z",
+      },
+      { id: "T3", title: "QA tests", status: "todo", assignees: ["carol"], blockedBy: ["T2"] },
+    ];
+    const posts = [
+      {
+        seq: 5,
+        agent: "bob",
+        kind: "review",
+        text: "Second post (out of order input)",
+        taskId: "T2",
+        files: ["src/ui/kanban.js", "src/ui/styles.css"],
+        checks: ["vitest: pass"],
+        contracts: ["PackKanban.renderTaskDetail"],
+      },
+      {
+        seq: 2,
+        agent: "alice",
+        kind: "done",
+        text: "First post on T2",
+        taskId: "T2",
+        taskStatus: "in_review",
+        files: ["src/ui/kanban.js"],
+        checks: ["typecheck: pass"],
+      },
+    ];
+
+    const openedTasks: string[] = [];
+    const jumpedPosts: number[] = [];
+    let handoffArg: { files: string[]; checks: string[]; contracts: string[] } | null = null;
+    const makeCtx = (selectedTaskId: string | null) => ({
+      el: (tag: string, cls?: string, text?: string | null, attrs?: Record<string, string>) =>
+        makeNode(tag, cls ?? "", text ?? "", attrs ?? {}),
+      session: { tasks, posts },
+      state: { selectedTaskId, tab: "kanban" },
+      membersMap: new Map([
+        ["alice", { name: "alice", role: "author", state: "working", threadLink: "t3-thread://v2/env-1/thr-alice" }],
+        ["bob", { name: "bob", role: "verifier", state: "waiting", threadLink: "javascript:alert(1)" }],
+      ]),
+      blockedSet: new Set(),
+      isRetired: () => false,
+      normState: (s: string) => s || "working",
+      displayName: (n: string) => n,
+      createWolfSvg: () => makeNode("svg", "wolf"),
+      formatRelative: () => "2m ago",
+      formatClock: () => "05:10",
+      KIND_LABELS: { done: "Done", review: "Review" },
+      toT3CodeDeepLink: (raw?: string) =>
+        raw?.startsWith("t3-thread://v2/") ? `t3code://threads/${raw.slice("t3-thread://v2/".length)}` : null,
+      buildMessageBody: (text: string) => makeNode("div", "msg-body", text),
+      buildHandoffCard: (arg: { files: string[]; checks: string[]; contracts: string[] }) => {
+        handoffArg = arg;
+        return makeNode("div", "handoff-card", "handoff");
+      },
+      openTask: (id: string) => openedTasks.push(id),
+      closeTask: () => {},
+      filterBoardByTask: () => {},
+      locateTaskInKanban: () => {},
+      selectMember: () => {},
+      toggleMember: () => {},
+      jumpToPost: (seq: number) => jumpedPosts.push(seq),
+    });
+
+    const drawerRoot = makeNode("div", "drawer-root");
+    renderTaskDetail(drawerRoot, makeCtx("T2"));
+    const nodes = collectNodes(drawerRoot);
+    const texts = nodes.map((n) => n.text).filter(Boolean);
+
+    expect(texts).toContain("Card Detail Drawer");
+    expect(texts).toContain("Render live slide-over task details.");
+    expect(texts).toContain("Blocked by");
+    expect(texts).toContain("Blocks");
+    expect(texts).toContain("src/ui/kanban.js");
+    expect(texts).toContain("src/ui/app.js");
+
+    // Validated t3code:// Open chat link rendered for alice, omitted for unsafe bob threadLink
+    const chatLinks = nodes.filter((n) => n.tag === "a" && n.text === "Open chat");
+    expect(chatLinks).toHaveLength(1);
+    expect(chatLinks[0].attrs.href).toBe("t3code://threads/env-1/thr-alice");
+
+    // Clickable Blocked by (T1) and Blocks (T3) deps invoke openTask
+    const depBtns = nodes.filter((n) => n.className.includes("drawer-dep") && n.tag === "button");
+    expect(depBtns).toHaveLength(2);
+    for (const btn of depBtns) btn.listeners.click?.[0]?.();
+    expect(openedTasks).toEqual(["T1", "T3"]);
+
+    // Aggregated handoff artifacts unioned across linked posts (oldest-first)
+    expect(handoffArg).toEqual({
+      files: ["src/ui/kanban.js", "src/ui/styles.css"],
+      checks: ["typecheck: pass", "vitest: pass"],
+      contracts: ["PackKanban.renderTaskDetail"],
+    });
+
+    // Chronological linked posts (#2 before #5) with #seq jump buttons
+    const seqBtns = nodes.filter((n) => n.className === "seq-btn");
+    expect(seqBtns.map((b) => b.text)).toEqual(["#2", "#5"]);
+    seqBtns[0].listeners.click?.[0]?.();
+    expect(jumpedPosts).toEqual([2]);
+
+    // Clears cleanly when selectedTaskId is null or unknown
+    renderTaskDetail(drawerRoot, makeCtx("UNKNOWN-99"));
+    expect(drawerRoot.children).toHaveLength(0);
+    renderTaskDetail(drawerRoot, makeCtx(null));
+    expect(drawerRoot.children).toHaveLength(0);
   });
 });
