@@ -6,8 +6,8 @@ import { DEFAULT_HUB_PORT, HUB_HOST, formatBoardUrl, getHubFilePath, resolveData
 import type {
   BatchCreateTasksInput, CreatePostInput, CreatePostResult, CreateSessionInput, CreateTaskInput,
   HealthResponse, HubInfo, JoinMemberInput, JoinMemberResult, ListSessionsResponse, ListTasksOptions,
-  ManageChannelInput, ManageChannelResult, Member, OwnershipConflict, ReadPostsOptions, ReadPostsResult,
-  Session, SessionResponse, TaskDeleteResult, TaskGetResult, TaskListResult, TaskMutationResult,
+  ManageChannelInput, ManageChannelResult, Member, MemberState, OwnershipConflict, ReadPostsOptions, ReadPostsResult,
+  Session, SessionResponse, TaskBoardSummary, TaskDeleteResult, TaskGetResult, TaskListResult, TaskMutationResult,
   UpdateMemberInput, UpdateSessionInput, UpdateTaskInput,
 } from "./types.js";
 
@@ -173,7 +173,16 @@ export class PackHubClient {
     this.request("PATCH", `/api/sessions/${this.sid(sessionId)}`, patch);
   joinMember = (sessionId: string | undefined, input: JoinMemberInput): Promise<JoinMemberResult & { boardUrl: string }> =>
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/members`, input);
-  updateMember = (sessionId: string | undefined, name: string, patch: UpdateMemberInput): Promise<{ member: Member; ownershipConflicts?: OwnershipConflict[] }> =>
+  updateMember = (sessionId: string | undefined, name: string, patch: UpdateMemberInput): Promise<{
+    member: Member;
+    ownershipConflicts?: OwnershipConflict[];
+    sessionId?: string;
+    head?: number;
+    boardUrl?: string;
+    states?: Record<string, MemberState>;
+    taskSummary?: TaskBoardSummary;
+    activeBlockersCount?: number;
+  }> =>
     this.request("PATCH", `/api/sessions/${this.sid(sessionId)}/members/${encodeURIComponent(name)}`, patch);
   createPost = (sessionId: string | undefined, input: CreatePostInput): Promise<CreatePostResult> =>
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/posts`, input);
@@ -203,6 +212,21 @@ export class PackHubClient {
   }
 
   async readPosts(sessionId?: string, opts: ReadPostsOptions = {}): Promise<ReadPostsResult> {
+    if (opts.agent?.trim() && opts.advanceRead !== false) {
+      return this.request<ReadPostsResult>("POST", `/api/sessions/${this.sid(sessionId)}/posts/read`, {
+        ...(opts.since !== undefined ? { since: opts.since } : {}),
+        ...(opts.seqs?.length ? { seqs: opts.seqs } : {}),
+        ...(opts.channel?.trim() ? { channel: opts.channel } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        agent: opts.agent.trim(),
+        ...(opts.unreadOnly !== undefined ? { unreadOnly: opts.unreadOnly } : {}),
+        ...(opts.mentionsOnly !== undefined ? { mentionsOnly: opts.mentionsOnly } : {}),
+        ...(opts.kind !== undefined ? { kind: opts.kind } : {}),
+        ...(opts.taskId?.trim() ? { taskId: opts.taskId.trim() } : {}),
+        ...(opts.digest !== undefined ? { digest: opts.digest } : {}),
+        advanceRead: true,
+      });
+    }
     const params = new URLSearchParams();
     if (opts.since !== undefined) params.set("since", String(opts.since));
     if (opts.limit !== undefined) params.set("limit", String(opts.limit));
@@ -213,21 +237,8 @@ export class PackHubClient {
     if (opts.mentionsOnly) params.set("mentionsOnly", "true");
     if (opts.kind) params.set("kind", opts.kind);
     if (opts.taskId?.trim()) params.set("taskId", opts.taskId.trim());
+    if (opts.digest) params.set("digest", "true");
     const qs = params.toString();
-    const res = await this.request<ReadPostsResult>("GET", `/api/sessions/${this.sid(sessionId)}/posts${qs ? `?${qs}` : ""}`);
-
-    // Advance lastReadSeq via PATCH instead of mutating on GET.
-    if (opts.agent?.trim() && opts.advanceRead !== false) {
-      const isUnfiltered = !opts.seqs?.length && !opts.kind && !opts.mentionsOnly && !opts.taskId?.trim() &&
-        (!opts.channel || opts.channel.replace(/^#+/, "").toLowerCase() === "all");
-      const nextSeq = res.posts.length
-        ? res.posts[res.posts.length - 1].seq
-        : (isUnfiltered ? res.head : 0);
-      if (nextSeq > 0) {
-        try { await this.updateMember(sessionId, opts.agent.trim().replace(/^@+/, ""), { lastReadSeq: nextSeq }); }
-        catch (err) { if (!(err instanceof PackHubError && err.statusCode === 404)) throw err; }
-      }
-    }
-    return res;
+    return this.request<ReadPostsResult>("GET", `/api/sessions/${this.sid(sessionId)}/posts${qs ? `?${qs}` : ""}`);
   }
 }

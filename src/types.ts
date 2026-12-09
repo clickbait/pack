@@ -1,6 +1,6 @@
 export type MemberState = "working" | "waiting" | "done" | "dismissed";
 export type SessionStatus = "active" | "closed";
-export type PostKind = "brief" | "message" | "done" | "blocker" | "stall" | "user" | "decision" | "review";
+export type PostKind = "brief" | "message" | "done" | "blocker" | "stall" | "user" | "decision" | "proposal" | "review";
 export type PostPriority = "normal" | "high" | "urgent";
 export type ChannelOp = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
 export type TaskStatus = "todo" | "in_progress" | "in_review" | "blocked" | "done";
@@ -137,10 +137,21 @@ export interface DecisionSummary {
   contracts?: string[];
 }
 
+export interface OpenProposal {
+  seq: number;
+  agent: string;
+  channel: string;
+  text: string;
+  time: string;
+  replyCount: number;
+  taskId?: string;
+}
+
 export interface ReadDigest {
   head: number;
   unreadCount: number;
   activeBlockers: ActiveBlocker[];
+  openProposals: OpenProposal[];
   pendingMentions: number[];
   memberStates: Record<string, MemberState>;
   taskSummary: TaskBoardSummary;
@@ -266,9 +277,10 @@ export interface ReadPostsOptions {
   kind?: PostKind;
   taskId?: string;
   compact?: boolean;
+  digest?: boolean;
   advanceRead?: boolean;
 }
-export interface ReadPostsResult { posts: Post[]; head: number; }
+export interface ReadPostsResult { posts: Post[]; head: number; digest?: ReadDigest; }
 export interface ManageChannelInput { op: ChannelOp; channel?: string; topic?: string; member?: string; creator?: string; }
 export interface ManageChannelResult { channels: Channel[]; channel?: Channel; }
 

@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { PackStore, PackStoreError, findOwnershipConflicts, getTaskBoardSummary } from "./store.js";
-import type { HubEvent, HubEventType, HubInfo, PostKind, TaskStatus } from "./types.js";
+import { PackStore, PackStoreError, findOwnershipConflicts, getActiveBlockers, getTaskBoardSummary } from "./store.js";
+import type { HubEvent, HubEventType, HubInfo, MemberState, PostKind, TaskStatus } from "./types.js";
 
 export const DEFAULT_HUB_PORT = 43120;
 export const HUB_HOST = "127.0.0.1";
@@ -14,12 +14,13 @@ export const HUB_VERSION = "0.2.0";
 export const HUB_FILE_NAME = "hub.json";
 
 const MAX_BODY_BYTES = 256 * 1024;
+// VibeSec trade-off: Pack Board is a read-only local viewer embedded by T3 Code's Preview Panel,
+// so X-Frame-Options is omitted and frame-ancestors allows loopback/app/t3code origins only; remote web origins remain blocked.
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* app: t3code:",
 };
 const STATIC_ASSETS: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -93,9 +94,10 @@ const UpdateTaskSchema = z.object({
   unclaimBy: MemberOrMembersSchema.optional(),
   moveToInProgress: z.boolean().optional(),
 }).strict();
+const PostKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "proposal", "review"]);
 const CreatePostSchema = z.object({
   agent: z.string().min(1), text: z.string().min(1), channel: z.string().optional(),
-  kind: z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]).optional(),
+  kind: PostKindSchema.optional(),
   screenshot: z.object({ path: z.string(), caption: z.string() }).strict().optional(),
   replyTo: z.number().int().positive().optional(),
   files: z.array(z.string().min(1)).optional(),
@@ -105,6 +107,19 @@ const CreatePostSchema = z.object({
   nextState: z.enum(["working", "waiting", "done", "dismissed"]).optional(),
   taskId: z.string().min(1).optional(),
   taskStatus: TaskStatusSchema.optional(),
+}).strict();
+const ReadPostsSchema = z.object({
+  since: z.number().int().min(0).optional(),
+  seqs: z.array(z.number().int().positive()).optional(),
+  channel: z.string().optional(),
+  limit: z.number().int().positive().optional(),
+  agent: z.string().min(1).optional(),
+  unreadOnly: z.boolean().optional(),
+  mentionsOnly: z.boolean().optional(),
+  kind: PostKindSchema.optional(),
+  taskId: z.string().min(1).optional(),
+  digest: z.boolean().optional(),
+  advanceRead: z.boolean().optional(),
 }).strict();
 const ManageChannelSchema = z.object({
   op: z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]),
@@ -254,7 +269,7 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
     }
 
     const method = (req.method ?? "GET").toUpperCase();
-    if (method === "GET" && pathname in STATIC_ASSETS) {
+    if (method === "GET" && Object.hasOwn(STATIC_ASSETS, pathname)) {
       const [file, contentType] = STATIC_ASSETS[pathname];
       const filePath = resolveAsset(file);
       if (!filePath) return sendJson(res, 404, { error: "Asset not found" });
@@ -329,10 +344,38 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
         const sessionId = store.resolveSessionId(rawId);
         const member = store.updateMember(sessionId, decodeSeg(seg[4]), body);
         broadcast("member_updated", { member }, sessionId);
+        const updated = store.getSession(sessionId);
         const ownershipConflicts = body.owns !== undefined && member.state !== "dismissed" && member.state !== "done"
-          ? findOwnershipConflicts(store.getSession(sessionId), member.name, member.owns)
+          ? findOwnershipConflicts(updated, member.name, member.owns)
           : [];
-        return sendJson(res, 200, { member, ...(ownershipConflicts.length ? { ownershipConflicts } : {}) });
+        const states: Record<string, MemberState> = {};
+        for (const m of Object.values(updated.members)) states[m.name] = m.state;
+        return sendJson(res, 200, {
+          sessionId: updated.id,
+          head: updated.head,
+          boardUrl: boardUrl(sessionId),
+          member,
+          ...(ownershipConflicts.length ? { ownershipConflicts } : {}),
+          states,
+          taskSummary: getTaskBoardSummary(updated),
+          activeBlockersCount: getActiveBlockers(updated).length,
+        });
+      }
+      if (sub === "posts" && seg.length === 5 && seg[4] === "read") {
+        if (method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+        const body = await readBody(req, ReadPostsSchema);
+        const sessionId = store.resolveSessionId(rawId);
+        const before = body.agent ? store.getSession(sessionId) : undefined;
+        const prevReadSeq = before && body.agent
+          ? Object.values(before.members).find((m) => m.name.toLowerCase() === body.agent!.trim().replace(/^@+/, "").toLowerCase())?.lastReadSeq
+          : undefined;
+        const result = store.readPosts(sessionId, body);
+        if (body.agent && body.advanceRead !== false) {
+          const updated = store.getSession(sessionId);
+          const matched = Object.values(updated.members).find((m) => m.name.toLowerCase() === body.agent!.trim().replace(/^@+/, "").toLowerCase());
+          if (matched && matched.lastReadSeq !== prevReadSeq) broadcast("member_updated", { member: matched }, sessionId);
+        }
+        return sendJson(res, 200, result);
       }
       if (sub === "posts" && seg.length === 4) {
         if (method === "GET") {
@@ -348,6 +391,7 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
             mentionsOnly: parseBoolParam(url.searchParams.get("mentionsOnly"), "mentionsOnly"),
             kind: rawKind as PostKind | undefined,
             taskId: url.searchParams.get("taskId")?.trim() || undefined,
+            digest: parseBoolParam(url.searchParams.get("digest"), "digest"),
             advanceRead: false,
           }));
         }
@@ -358,7 +402,7 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
           const result = store.createPost(sessionId, body);
           broadcast("post_created", result, sessionId);
           const updated = store.getSession(sessionId);
-          if (updated.members[result.post.agent]) broadcast("member_updated", { member: updated.members[result.post.agent], head: result.head }, sessionId);
+          if (Object.hasOwn(updated.members, result.post.agent)) broadcast("member_updated", { member: updated.members[result.post.agent], head: result.head }, sessionId);
           if (Object.keys(updated.channels).length !== prevCh) broadcast("channel_updated", { channels: Object.values(updated.channels) }, sessionId);
           if (result.updatedTask) {
             broadcast("task_updated", {

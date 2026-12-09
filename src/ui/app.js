@@ -144,7 +144,8 @@
     if (envId.includes("..") || threadId.includes("..") || UNSAFE_PCT_RE.test(threadId)) return null;
     return `t3code://threads/${envId}/${threadId}`;
   }
-  const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/(?!\/)|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
+  // CSP img-src is 'self' data: and the hub serves no screenshot files, so only data:image URLs can render.
+  const safeImageSrc = (raw) => (typeof raw === "string" && /^data:image\//.test(raw.trim()) ? raw.trim() : null);
   const normState = (raw) => (/^(working|waiting|done|dismissed)$/.test(String(raw || "").toLowerCase()) ? String(raw).toLowerCase() : "waiting");
   const isRetired = (st) => st === "done" || st === "dismissed";
   const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}...` : s);
@@ -359,9 +360,28 @@
   }
   const getActiveBlockerMembers = (session, postsUpTo) => new Set(getActiveBlockers(session, postsUpTo).map((p) => p.agent));
 
-  const KIND_LABELS = { done: "DONE", blocker: "BLOCKED", stall: "STALL", decision: "DECISION", review: "REVIEW", brief: "BRIEF" };
+  const KIND_LABELS = { done: "DONE", blocker: "BLOCKED", stall: "STALL", proposal: "PROPOSAL", decision: "DECISION", review: "REVIEW", brief: "BRIEF" };
   const KIND_FILTERS = [["all", "All"], ["brief", "Briefs"], ["done", "Done"], ["blocker", "Blockers"], ["decision", "Decisions"], ["review", "Reviews"]];
-  const kindMatches = (p, filter) => filter === "all" || p.kind === filter || (filter === "blocker" && p.kind === "stall");
+  const kindMatches = (p, filter) => filter === "all" || p.kind === filter || (filter === "blocker" && p.kind === "stall") || (filter === "decision" && p.kind === "proposal");
+
+  // A decision thread is rooted at a [proposal] post or at the post a [decision] replies to.
+  // Options are the other replies to that root; the first [decision] reply closes it.
+  function getDecisionThreads(posts) {
+    const bySeq = new Map(posts.map((p) => [p.seq, p]));
+    const roots = new Set();
+    for (const p of posts) {
+      if (p.kind === "proposal") roots.add(p.seq);
+      else if (p.kind === "decision" && bySeq.has(p.replyTo)) roots.add(p.replyTo);
+    }
+    const threads = [];
+    for (const seq of roots) {
+      const replies = posts.filter((p) => p.replyTo === seq);
+      const decision = replies.find((p) => p.kind === "decision") || null;
+      threads.push({ root: bySeq.get(seq), options: replies.filter((p) => p !== decision && p.kind !== "decision"), decision });
+    }
+    // Open questions first, then newest.
+    return threads.sort((a, b) => Number(Boolean(a.decision)) - Number(Boolean(b.decision)) || b.root.seq - a.root.seq);
+  }
   const oneLine = (s, n) => truncate(String(s || "").replace(/\s+/g, " ").trim(), n);
 
   function formatRelative(raw) {
@@ -553,7 +573,7 @@
   }
 
   function appendInlineTokens(parent, text, interactive) {
-    const re = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\[(?:done|blocked|stall|decision|review|approved|changes-requested)\]|@#[a-zA-Z0-9][a-zA-Z0-9_-]*|@[a-zA-Z0-9][a-zA-Z0-9_-]*|(?<![\w/&])#\d+\b)/gi;
+    const re = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\[(?:done|blocked|stall|proposal|decision|review|approved|changes-requested)\]|@#[a-zA-Z0-9][a-zA-Z0-9_-]*|@[a-zA-Z0-9][a-zA-Z0-9_-]*|(?<![\w/&])#\d+\b)/gi;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -929,6 +949,9 @@
       container.appendChild(banner);
     }
 
+    const decisionThreads = getDecisionThreads(posts).slice(0, 5);
+    if (decisionThreads.length > 0) container.appendChild(buildDecisionsCard(decisionThreads, model));
+
     const postCounts = new Map();
     for (const p of posts) {
       if (typeof p.taskId !== "string" || !p.taskId) continue;
@@ -1111,6 +1134,36 @@
 
     const inspected = state.selectedMember ? model.membersMap.get(state.selectedMember) : null;
     if (inspected) container.appendChild(buildMemberInspector(inspected));
+  }
+
+  function decisionRow(p, model, label, cls) {
+    const row = el("div", `blocker-row ${cls}`, null, { role: "button", tabindex: "0", title: `Jump to #${p.seq} in Board` });
+    row.append(
+      el("span", "meta-mono", `#${p.seq}`),
+      el("span", `kind-badge is-${label === "OPTION" ? "message" : p.kind}`, label),
+      el("span", "blocker-agent", `@${displayName(p.agent, model.membersMap.get(p.agent)?.role)}`),
+      el("span", "blocker-text", oneLine(p.text, 160)),
+    );
+    activatable(row, () => jumpToPost(p.seq));
+    return row;
+  }
+
+  function buildDecisionsCard(threads, model) {
+    const card = el("section", "card decision-card");
+    const open = threads.filter((t) => !t.decision).length;
+    const head = el("div", "blocker-head");
+    head.appendChild(el("span", "decision-title", open > 0 ? `Decisions · ${open} open` : "Decisions"));
+    card.appendChild(head);
+    for (const t of threads) {
+      const group = el("div", `decision-group${t.decision ? " is-decided" : ""}`);
+      group.appendChild(decisionRow(t.root, model, t.root.kind === "proposal" ? "PROPOSAL" : "QUESTION", "decision-root"));
+      for (const o of t.options) group.appendChild(decisionRow(o, model, "OPTION", "decision-option"));
+      group.appendChild(t.decision
+        ? decisionRow(t.decision, model, "DECIDED", "decision-chosen")
+        : el("div", "decision-pending", "Waiting for a [decision] reply"));
+      card.appendChild(group);
+    }
+    return card;
   }
 
   function buildScreenshot(p) {
@@ -2150,7 +2203,8 @@
     for (const btn of dom.tabs) btn.addEventListener("click", () => setTab(btn.dataset.tab));
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.selectedTaskId) closeTask(); });
     dom.sessionSelect.addEventListener("change", () => { if (dom.sessionSelect.value) selectSession(dom.sessionSelect.value, true).catch(() => {}); });
-    connectSse();
+    // Open the never-ending SSE stream after the load event so previews that wait for load finish.
+    if (document.readyState === "complete") connectSse(); else window.addEventListener("load", connectSse, { once: true });
     setInterval(renderTelemetry, 30000);
     try {
       const list = await loadSessions();

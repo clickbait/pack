@@ -5,8 +5,8 @@ import path from "node:path";
 import type {
   ActiveBlocker, BatchCreateTasksInput, Channel, CompactPost, CreatePostInput, CreatePostResult, CreateSessionInput,
   CreateTaskInput, DecisionSummary, JoinMemberInput, JoinMemberResult, ListSessionsResponse,
-  ListTasksOptions, ManageChannelInput, ManageChannelResult, Member, MemberState, OwnershipConflict,
-  PackIndex, PlanThread, Post, PostKind, PostPriority, PostScreenshot, ReadPostsOptions, ReadPostsResult,
+  ListTasksOptions, ManageChannelInput, ManageChannelResult, Member, MemberState, MyTaskSummary, OpenProposal, OwnershipConflict,
+  PackIndex, PlanThread, Post, PostKind, PostPriority, PostScreenshot, ReadDigest, ReadPostsOptions, ReadPostsResult,
   Session, SessionPlan, SessionStatus, SessionSummary, TaskArtifacts, TaskBoardSummary, TaskCard, TaskDeleteResult,
   TaskGetResult, TaskListResult, TaskMutationResult, TaskStatus, UpdateMemberInput, UpdateSessionInput,
   UpdateTaskInput, WakeTarget,
@@ -23,7 +23,8 @@ const UNSAFE_PCT_RE = /%(?:00|2e|2f|5c)/i;
 const MEMBER_STATES = new Set<MemberState>(["working", "waiting", "done", "dismissed"]);
 const SESSION_STATUSES = new Set<SessionStatus>(["active", "closed"]);
 const TASK_STATUSES = new Set<TaskStatus>(["todo", "in_progress", "in_review", "blocked", "done"]);
-const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]);
+const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user", "decision", "proposal", "review"]);
+const BANNED_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const POST_PRIORITIES = new Set<PostPriority>(["normal", "high", "urgent"]);
 const MEMBER_STRING_KEYS = ["role", "provider", "model", "threadId", "workspace", "brief"] as const;
 
@@ -36,7 +37,9 @@ export class PackStoreError extends Error {
 
 function cleanId(raw: string, prefix: RegExp, label: string, lower = false): string {
   const out = lower ? raw.trim().replace(prefix, "").toLowerCase() : raw.trim().replace(prefix, "");
-  if (!out || /[\s\\/\0]/.test(out)) throw new PackStoreError(`Invalid ${label}: "${raw}"`, 400);
+  if (!out || /[\s\\/\0]/.test(out) || BANNED_RECORD_KEYS.has(out.toLowerCase())) {
+    throw new PackStoreError(`Invalid ${label}: "${raw}"`, 400);
+  }
   return out;
 }
 
@@ -45,7 +48,7 @@ export const normalizeMemberName = (raw: string): string => cleanId(raw, /^@+/, 
 
 export function sanitizeSessionId(raw: string): string {
   const id = raw.trim();
-  if (!id || id === "active" || id.includes("..") || id.includes("\0") || !SESSION_ID_RE.test(id)) {
+  if (!id || id === "active" || id.includes("..") || id.includes("\0") || BANNED_RECORD_KEYS.has(id) || !SESSION_ID_RE.test(id)) {
     throw new PackStoreError(`Invalid session id: "${raw}"`, 400);
   }
   return id;
@@ -53,7 +56,7 @@ export function sanitizeSessionId(raw: string): string {
 
 export function sanitizeTaskId(raw: string): string {
   const id = raw.trim();
-  if (!id || id.includes("..") || id.includes("\0") || !TASK_ID_RE.test(id)) {
+  if (!id || id.includes("..") || id.includes("\0") || BANNED_RECORD_KEYS.has(id.toLowerCase()) || !TASK_ID_RE.test(id)) {
     throw new PackStoreError(`Invalid task id: "${raw}"`, 400);
   }
   return id;
@@ -327,6 +330,73 @@ export function getOwnershipMap(session: Session): Record<string, string[]> {
   return map;
 }
 
+export function getOpenProposals(session: Session): OpenProposal[] {
+  const out: OpenProposal[] = [];
+  for (const p of session.posts) {
+    if (p.kind !== "proposal") continue;
+    let resolved = false;
+    let replyCount = 0;
+    for (const q of session.posts) {
+      if (q.seq <= p.seq || q.replyTo !== p.seq) continue;
+      if (q.kind === "decision") { resolved = true; break; }
+      replyCount += 1;
+    }
+    if (!resolved) {
+      out.push({
+        seq: p.seq, agent: p.agent, channel: p.channel, text: p.text, time: p.time, replyCount,
+        ...(p.taskId ? { taskId: p.taskId } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function buildReadDigest(session: Session, agent?: string): ReadDigest {
+  const memberStates: Record<string, MemberState> = {};
+  for (const m of Object.values(session.members)) memberStates[m.name] = m.state;
+  const cleanedAgent = agent?.trim().replace(/^@+/, "");
+  const member = cleanedAgent
+    ? Object.values(session.members).find((m) => m.name.toLowerCase() === cleanedAgent.toLowerCase())
+    : undefined;
+  const unreadCount = member
+    ? session.posts.filter((p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== member.name.toLowerCase()).length
+    : 0;
+  const pendingMentions = member
+    ? session.posts.filter((p) => p.seq > member.lastReadSeq && postMentionsMember(session, p, member.name, member)).map((p) => p.seq)
+    : [];
+  let myTasks: MyTaskSummary[] | undefined;
+  if (member) {
+    const lower = member.name.toLowerCase();
+    const list: MyTaskSummary[] = [];
+    for (const t of session.tasks ?? []) {
+      if (t.status === "done") continue;
+      const isAssignee = t.assignees.some((a) => a.toLowerCase() === lower);
+      const isReviewer = (t.reviewers ?? []).some((r) => r.toLowerCase() === lower);
+      if (!isAssignee && !isReviewer) continue;
+      const role = isAssignee && isReviewer ? "both" : isAssignee ? "assignee" : "reviewer";
+      list.push({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        role,
+        unresolvedDeps: getUnresolvedDeps(session, t),
+        ...(t.priority ? { priority: t.priority } : {}),
+      });
+    }
+    if (list.length > 0) myTasks = list;
+  }
+  return {
+    head: session.head,
+    unreadCount,
+    activeBlockers: getActiveBlockers(session),
+    openProposals: getOpenProposals(session),
+    pendingMentions,
+    memberStates,
+    taskSummary: getTaskBoardSummary(session),
+    ...(myTasks ? { myTasks } : {}),
+  };
+}
+
 export function postMentionsMember(session: Session, post: Post, memberName: string, member?: Member): boolean {
   const lower = memberName.toLowerCase();
   if (post.mentions.some((m) => m.toLowerCase() === lower)) return true;
@@ -334,7 +404,7 @@ export function postMentionsMember(session: Session, post: Post, memberName: str
   if (post.broadcast) return true;
   return post.channelMentions.some((ch) =>
     Boolean(member?.channels.includes(ch)) ||
-    Boolean(session.channels[ch]?.subscribers.some((s) => s.toLowerCase() === lower)),
+    Boolean(Object.hasOwn(session.channels, ch) && session.channels[ch].subscribers.some((s) => s.toLowerCase() === lower)),
   );
 }
 
@@ -361,6 +431,7 @@ export function parsePostText(text: string, agent: string, knownMembers: Iterabl
     : /\[blocked\]|\[blocker\]/i.test(text) ? "blocker"
     : /\[stall\]/i.test(text) ? "stall"
     : /\[decision\]/i.test(text) ? "decision"
+    : /\[proposal\]/i.test(text) ? "proposal"
     : /\[review\]|\[approved\]|\[changes-requested\]/i.test(text) ? "review"
     : agent.trim().toLowerCase() === "user" ? "user" : "message";
   const shot = text.match(/^\s*Screenshot:\s*([^|\r\n]+?)(?:\s*\|\s*([^\r\n]*))?\s*$/im);
@@ -423,7 +494,7 @@ function mergePlan(
   if (tasks !== undefined) {
     merged.tasks = Array.isArray(tasks)
       ? [...tasks]
-      : Object.fromEntries(Object.entries(tasks).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, [...v]]));
+      : Object.fromEntries(Object.entries(tasks).filter(([k, v]) => !BANNED_RECORD_KEYS.has(k.toLowerCase()) && Array.isArray(v)).map(([k, v]) => [k, [...v]]));
   }
   if (threads !== undefined) {
     merged.threads = threads.map((t): PlanThread => ({
@@ -446,8 +517,12 @@ function buildSummary(s: Session): SessionSummary {
   };
 }
 
-const ensureChannel = (s: Session, name: string, createdBy: string, ts: string, topic = ""): Channel =>
-  (s.channels[name] ??= { name, topic, createdBy, createdAt: ts, archived: false, subscribers: [] });
+const ensureChannel = (s: Session, name: string, createdBy: string, ts: string, topic = ""): Channel => {
+  if (!Object.hasOwn(s.channels, name)) {
+    s.channels[name] = { name, topic, createdBy, createdAt: ts, archived: false, subscribers: [] };
+  }
+  return s.channels[name];
+};
 
 function applyMemberPatch(member: Member, patch: UpdateMemberInput): void {
   if (patch.state !== undefined) {
@@ -483,7 +558,7 @@ function computeWakeTargets(session: Session, sender: string, parsed: ParsedPost
   const targets: WakeTarget[] = [];
   for (const m of Object.values(session.members)) {
     if (m.state === "dismissed" || m.name.toLowerCase() === sender.toLowerCase()) continue;
-    const matchedCh = [...chMentions].find((ch) => m.channels.includes(ch) || Boolean(session.channels[ch]?.subscribers.includes(m.name)));
+    const matchedCh = [...chMentions].find((ch) => m.channels.includes(ch) || Boolean(Object.hasOwn(session.channels, ch) && session.channels[ch].subscribers.includes(m.name)));
     const reason = mentionLowers.has(m.name.toLowerCase()) ? `mentioned directly (@${m.name})`
       : matchedCh ? `channel mention (@#${matchedCh})` : parsed.broadcast ? "broadcast (@all)" : undefined;
     if (reason) targets.push(buildWakeTarget(session, m, reason));
@@ -590,7 +665,7 @@ export class PackStore {
   }
 
   private findMemberKey(s: Session, name: string): string | undefined {
-    return s.members[name] ? name : Object.keys(s.members).find((k) => k.toLowerCase() === name.toLowerCase());
+    return Object.hasOwn(s.members, name) ? name : Object.keys(s.members).find((k) => k.toLowerCase() === name.toLowerCase());
   }
 
   private appendPost(
@@ -778,8 +853,8 @@ export class PackStore {
     const canonicalAgent = senderKey ? session.members[senderKey].name : agent;
     ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
     const chName = input.channel ? normalizeChannelName(input.channel) : DEFAULT_CHANNEL;
-    if (session.channels[chName]?.archived) throw new PackStoreError(`Channel #${chName} is archived`, 400);
-    if (!session.channels[chName]) {
+    if (Object.hasOwn(session.channels, chName) && session.channels[chName].archived) throw new PackStoreError(`Channel #${chName} is archived`, 400);
+    if (!Object.hasOwn(session.channels, chName)) {
       const ch = ensureChannel(session, chName, canonicalAgent, ts);
       if (senderKey) { addUnique(ch.subscribers, canonicalAgent); addUnique(session.members[senderKey].channels, chName); }
     }
@@ -823,7 +898,7 @@ export class PackStore {
       if (input.taskStatus === "in_review") {
         addTaskTargets(linkedTask.reviewers, `reviewer on ${linkedTask.id} (in_review)`);
       }
-      if (post.kind === "review") {
+      if (post.kind === "review" && input.taskStatus !== "done") {
         addTaskTargets(linkedTask.assignees, `review posted on ${linkedTask.id}`);
       }
       if (unblockedTasks.length > 0) {
@@ -885,7 +960,11 @@ export class PackStore {
         : isUnfiltered ? Math.max(reader.lastReadSeq, session.head) : reader.lastReadSeq;
       if (next !== reader.lastReadSeq) { reader.lastReadSeq = next; reader.updatedAt = nowIso(); this.saveSession(session, undefined, false); }
     }
-    return { posts, head: session.head };
+    return {
+      posts,
+      head: session.head,
+      ...(opts.digest ? { digest: buildReadDigest(session, reader?.name ?? agentName) } : {}),
+    };
   }
 
   manageChannel(sessionId: string | undefined, input: ManageChannelInput): ManageChannelResult {
@@ -898,7 +977,7 @@ export class PackStore {
     let channel: Channel;
 
     if (input.op === "create") {
-      if (session.channels[chName]) {
+      if (Object.hasOwn(session.channels, chName)) {
         channel = session.channels[chName];
         if (input.topic !== undefined) channel.topic = input.topic;
         channel.archived = false;
@@ -909,8 +988,8 @@ export class PackStore {
         if (cKey) { addUnique(channel.subscribers, session.members[cKey].name); addUnique(session.members[cKey].channels, chName); }
       }
     } else {
+      if (!Object.hasOwn(session.channels, chName)) throw new PackStoreError(`Channel not found: #${chName}`, 404);
       channel = session.channels[chName];
-      if (!channel) throw new PackStoreError(`Channel not found: #${chName}`, 404);
       if (input.op === "subscribe" || input.op === "unsubscribe") {
         if (!input.member?.trim()) throw new PackStoreError(`Member name is required for ${input.op}`, 400);
         const mName = normalizeMemberName(input.member);

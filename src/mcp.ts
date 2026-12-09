@@ -6,17 +6,17 @@ import { z } from "zod";
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
 import {
-  getActiveBlockers, getOwnershipMap, getRecentDecisions, getTaskBoardSummary, getUnresolvedDeps,
-  postMentionsMember, toCompactPost,
+  getActiveBlockers, getOpenProposals, getOwnershipMap, getRecentDecisions, getTaskBoardSummary,
+  toCompactPost,
 } from "./store.js";
 import type {
-  Member, MemberState, MyTaskSummary, OwnershipConflict, Post, ReadDigest, Session, UpdateMemberInput,
+  Member, MemberState, OwnershipConflict, Post, Session, UpdateMemberInput,
   UpdateTaskInput, WakeTarget,
 } from "./types.js";
 
 const sessionIdField = z.string().optional().describe("Session ID. Defaults to the active session.");
 const memberStateSchema = z.enum(["working", "waiting", "done", "dismissed"]);
-const postKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]);
+const postKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "proposal", "review"]);
 const postPrioritySchema = z.enum(["normal", "high", "urgent"]);
 const channelOpSchema = z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]);
 const taskStatusSchema = z.enum(["todo", "in_progress", "in_review", "blocked", "done"]);
@@ -43,7 +43,7 @@ const planThreadSchema = z.object({
 class ToolInputError extends Error {}
 
 const jsonResult = (payload: unknown): CallToolResult => ({
-  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  content: [{ type: "text", text: JSON.stringify(payload) }],
 });
 
 async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
@@ -57,53 +57,8 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
         : err instanceof ToolInputError
           ? { error: err.message, statusCode: 400 }
           : { error: "Internal server error" };
-    return { isError: true, content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
+    return { isError: true, content: [{ type: "text", text: JSON.stringify(body) }] };
   }
-}
-
-function buildReadDigest(session: Session, agent?: string): ReadDigest {
-  const memberStates: Record<string, MemberState> = {};
-  for (const m of Object.values(session.members)) memberStates[m.name] = m.state;
-  const cleanedAgent = agent?.trim().replace(/^@+/, "");
-  const member = cleanedAgent
-    ? Object.values(session.members).find((m) => m.name.toLowerCase() === cleanedAgent.toLowerCase())
-    : undefined;
-  const unreadCount = member
-    ? session.posts.filter((p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== member.name.toLowerCase()).length
-    : 0;
-  const pendingMentions = member
-    ? session.posts.filter((p) => p.seq > member.lastReadSeq && postMentionsMember(session, p, member.name, member)).map((p) => p.seq)
-    : [];
-  let myTasks: MyTaskSummary[] | undefined;
-  if (member) {
-    const lower = member.name.toLowerCase();
-    const list: MyTaskSummary[] = [];
-    for (const t of session.tasks ?? []) {
-      if (t.status === "done") continue;
-      const isAssignee = t.assignees.some((a) => a.toLowerCase() === lower);
-      const isReviewer = (t.reviewers ?? []).some((r) => r.toLowerCase() === lower);
-      if (!isAssignee && !isReviewer) continue;
-      const role = isAssignee && isReviewer ? "both" : isAssignee ? "assignee" : "reviewer";
-      list.push({
-        id: t.id,
-        title: t.title,
-        status: t.status,
-        role,
-        unresolvedDeps: getUnresolvedDeps(session, t),
-        ...(t.priority ? { priority: t.priority } : {}),
-      });
-    }
-    if (list.length > 0) myTasks = list;
-  }
-  return {
-    head: session.head,
-    unreadCount,
-    activeBlockers: getActiveBlockers(session),
-    pendingMentions,
-    memberStates,
-    taskSummary: getTaskBoardSummary(session),
-    ...(myTasks ? { myTasks } : {}),
-  };
 }
 
 interface StatusPayloadOptions {
@@ -139,6 +94,7 @@ function buildStatusPayload(session: Session, boardUrl: string, opts: StatusPayl
     sessionId: session.id, title: session.title, status: session.status, head: session.head,
     boardUrl, roster, states, unreadCounts, channels: Object.values(session.channels),
     activeBlockers: getActiveBlockers(session),
+    openProposals: getOpenProposals(session),
     decisions,
     decisionsTotal,
     ownershipMap: getOwnershipMap(session),
@@ -169,44 +125,30 @@ function stripTasksList<T extends { tasks?: unknown }>(res: T): Omit<T, "tasks">
   return rest;
 }
 
-function buildPostPreview(post: Post, maxLen = 100): string {
-  const singleLine = post.text.replace(/\s+/g, " ").trim();
-  const truncated = singleLine.length > maxLen ? `${singleLine.slice(0, maxLen - 3)}...` : singleLine;
-  return `#${post.seq} [${post.kind}] ${truncated}`;
-}
-
-function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: string): string {
-  if (wakeTargets.length === 0) return "No wakeups needed. No other pack members were mentioned.";
+function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: string): string | undefined {
+  if (wakeTargets.length === 0) return undefined;
 
   const withThread = wakeTargets.filter((t): t is WakeTarget & { threadId: string } => Boolean(t.threadId?.trim()));
   const withoutThread = wakeTargets.filter((t) => !t.threadId?.trim());
-  const preview = buildPostPreview(post);
+  const taskNote = post.taskId ? ` [task ${post.taskId}${post.taskStatus ? ` -> ${post.taskStatus}` : ""}]` : "";
   const lines: string[] = [];
 
-  if (withThread.length > 0) {
-    lines.push(`Wake ${withThread.length} mentioned member(s) with t3_thread_send:`);
-    for (const t of withThread) {
-      const since = t.lastReadSeq ?? 0;
-      const readArgs = sessionId
-        ? `sessionId: ${JSON.stringify(sessionId)}, since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`
-        : `since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`;
-      const unreadNote = typeof t.unreadCount === "number" && t.unreadCount > 0 ? ` (${t.unreadCount} unread)` : "";
-      const taskNote = post.taskId ? ` [task ${post.taskId}${post.taskStatus ? ` -> ${post.taskStatus}` : ""}]` : "";
-      const msg = `Board update ${preview}${taskNote} from ${post.agent} on #${post.channel} (${t.reason})${unreadNote}. Run pack_read({ ${readArgs} }) to catch up.`;
-      if (t.state === "working") {
-        const steerNote = post.priority === "urgent"
-          ? 'currently active (urgent - use mode: "steer")'
-          : 'currently active - wait for their next read or use mode: "steer" only if urgent';
-        lines.push(`- @${t.name} (${t.reason}, state=working, ${steerNote}): t3_thread_send({ threadId: ${JSON.stringify(t.threadId)}, message: ${JSON.stringify(msg)}, mode: "steer" })`);
-      } else {
-        const stateNote = t.state ? `, state=${t.state}` : "";
-        lines.push(`- @${t.name} (${t.reason}${stateNote}): t3_thread_send({ threadId: ${JSON.stringify(t.threadId)}, message: ${JSON.stringify(msg)}, mode: "auto" })`);
-      }
+  for (const t of withThread) {
+    if (t.state === "working" && post.priority !== "urgent") {
+      lines.push(`- @${t.name} (working; reads on next turn)`);
+      continue;
     }
+    const since = t.lastReadSeq ?? 0;
+    const readArgs = sessionId
+      ? `sessionId: ${JSON.stringify(sessionId)}, since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`
+      : `since: ${since}, agent: ${JSON.stringify(t.name)}, compact: true`;
+    const mode = t.state === "working" ? "steer" : "auto";
+    const msg = `Board #${post.seq} [${post.kind}]${taskNote} from ${post.agent} on #${post.channel}. Run pack_read({ ${readArgs} }).`;
+    lines.push(`- @${t.name}: t3_thread_send({ threadId: ${JSON.stringify(t.threadId)}, message: ${JSON.stringify(msg)}, mode: ${JSON.stringify(mode)} })`);
   }
   if (withoutThread.length > 0) {
     const names = withoutThread.map((t) => `@${t.name}`).join(", ");
-    lines.push(`Missing threadId for ${names}. Ask alpha to register each threadId via pack_status({ action: "set_state", name, threadId }) or wake them manually.`);
+    lines.push(`Missing threadId for ${names}; register via pack_status set_state.`);
   }
   return lines.join("\n");
 }
@@ -236,9 +178,17 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         if (args.action === "create") {
           const { title, goalTitle, goalLine, tasks, threads } = args;
           const res = await hubClient.createSession({ title, goalTitle, goalLine, tasks, threads });
+          const parsedBoard = new URL(res.boardUrl);
+          const previewTarget = {
+            kind: "environment-port" as const,
+            port: Number(parsedBoard.port) || 43120,
+            protocol: parsedBoard.protocol === "https:" ? ("https" as const) : ("http" as const),
+            path: `${parsedBoard.pathname}${parsedBoard.search}`,
+          };
           return {
             ...res,
-            note: `Session "${res.session.title}" (${res.session.id}) is active. Alpha should open the Pack Board with preview_open({ url: "${res.boardUrl}" }) and print ${res.boardUrl} on its own line in the reply to the user so they can reopen it if they close the Preview Panel.`,
+            previewTarget,
+            note: `Session "${res.session.title}" (${res.session.id}) is active. Print ${res.boardUrl} on its own line in your reply, and open the board with preview_open({ target: ${JSON.stringify(previewTarget)} }).`,
           };
         }
         if (args.action === "list") {
@@ -301,7 +251,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         threadId: z.string().optional().describe("Updated T3 Code thread ID."),
         threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
         owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
-        compact: z.boolean().optional().describe('When true on "get", omit member briefs and the full tasks array (keeps taskSummary).'),
+        compact: z.boolean().optional().describe('Defaults to true on "get" (omits member briefs and full tasks array); pass false for full payload.'),
         activeOnly: z.boolean().optional().describe('When true on "get", filter roster to active members (working or waiting).'),
         decisionsLimit: z.number().int().min(0).optional().describe('Max recent decisions to return on "get". Defaults to 20; pass 0 for all.'),
       }).strict(),
@@ -312,7 +262,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         if (action === "get") {
           const res = await hubClient.getSession(args.sessionId);
           return buildStatusPayload(res.session, res.boardUrl, {
-            compact: args.compact,
+            compact: args.compact ?? true,
             activeOnly: args.activeOnly,
             decisionsLimit: args.decisionsLimit,
           });
@@ -332,9 +282,21 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           throw new ToolInputError('Provide at least one field: "state", "provider", "model", "threadId", "threadLink", or "owns".');
         }
 
-        const { member, ownershipConflicts } = await hubClient.updateMember(args.sessionId, name, patch);
+        const updated = await hubClient.updateMember(args.sessionId, name, patch);
+        if (updated.states && updated.taskSummary && updated.sessionId !== undefined && updated.head !== undefined && updated.boardUrl) {
+          return {
+            sessionId: updated.sessionId,
+            head: updated.head,
+            boardUrl: updated.boardUrl,
+            updatedMember: updated.member,
+            ...(updated.ownershipConflicts?.length ? { ownershipConflicts: updated.ownershipConflicts } : {}),
+            states: updated.states,
+            taskSummary: updated.taskSummary,
+            activeBlockersCount: updated.activeBlockersCount ?? 0,
+          };
+        }
         const sessionRes = await hubClient.getSession(args.sessionId);
-        return buildStatusDelta(sessionRes.session, sessionRes.boardUrl, member, ownershipConflicts);
+        return buildStatusDelta(sessionRes.session, sessionRes.boardUrl, updated.member, updated.ownershipConflicts);
       }),
   );
 
@@ -343,7 +305,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Post a message to the board",
       description:
-        "Post a message to the shared board. Parses @name, @all, and @#channel mentions plus [done]/[blocked]/[stall]/[decision]/[review] tags, supports structured metadata and atomic nextState updates, and returns wakeTargets and delta t3_thread_send wakeup hints.",
+        "Post a message to the shared board. Parses @name, @all, and @#channel mentions plus [done]/[blocked]/[stall]/[decision]/[proposal]/[review] tags, supports structured metadata and atomic nextState/taskStatus updates, and returns wakeTargets and slim wakeup_hint.",
       inputSchema: z.object({
         sessionId: sessionIdField,
         agent: z.string().min(1).describe("Sender roster name (for example alpha, builder, verifier)."),
@@ -367,7 +329,9 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           ...rest,
           screenshot: screenshot ? { path: screenshot.path, caption: screenshot.caption ?? "" } : undefined,
         });
-        return { ...res, wakeup_hint: buildWakeupHint(res.post, res.wakeTargets, sessionId) };
+        const { text: _text, ...compactPost } = toCompactPost(res.post);
+        const hint = buildWakeupHint(res.post, res.wakeTargets, sessionId);
+        return { ...res, post: compactPost, ...(hint ? { wakeup_hint: hint } : {}) };
       }),
   );
 
@@ -388,19 +352,16 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         mentionsOnly: z.boolean().optional().describe("Return only posts mentioning agent, @all, or a subscribed @#channel."),
         kind: postKindSchema.optional().describe("Filter posts by kind."),
         taskId: z.string().min(1).optional().describe("Filter posts linked to a Kanban task ID."),
-        compact: z.boolean().optional().describe("Return compact post objects and a concise session digest."),
+        compact: z.boolean().optional().describe("Defaults to true (compact posts + digest); pass false for full post objects."),
       }).strict(),
     },
     ({ sessionId, compact, ...opts }) =>
       runTool(async () => {
-        const res = await hubClient.readPosts(sessionId, opts);
-        const posts = compact ? res.posts.map(toCompactPost) : res.posts;
-        if (compact || opts.agent?.trim()) {
-          const sessionRes = await hubClient.getSession(sessionId);
-          const digest = buildReadDigest(sessionRes.session, opts.agent);
-          return { posts, head: res.head, count: posts.length, digest };
-        }
-        return { posts, head: res.head, count: posts.length };
+        const useCompact = compact !== false;
+        const wantDigest = useCompact || Boolean(opts.agent?.trim());
+        const res = await hubClient.readPosts(sessionId, { ...opts, digest: wantDigest });
+        const posts = useCompact ? res.posts.map(toCompactPost) : res.posts;
+        return { posts, head: res.head, count: posts.length, ...(res.digest ? { digest: res.digest } : {}) };
       }),
   );
 

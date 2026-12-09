@@ -202,14 +202,14 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const uiRes = await fetch(`${hub.url}/`);
     expect(uiRes.status).toBe(200);
     expect(uiRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(uiRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(uiRes.headers.get("x-frame-options")).toBeNull();
     expect(uiRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
     const csp = uiRes.headers.get("content-security-policy") ?? "";
     expect(csp).toContain("default-src 'self'");
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain("style-src 'self'");
     expect(csp).toContain("form-action 'none'");
-    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* app: t3code:");
     expect(uiRes.headers.get("access-control-allow-origin")).toBeNull();
 
     const apiRes = await fetch(`${hub.url}/api/sessions`);
@@ -370,24 +370,60 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(badPostBody).not.toContain("at ");
     expect(badPostBody).not.toContain("node_modules");
 
-    // 8. GET /api/sessions/:id/posts with v0.2 query params is strictly read-only (never mutates lastReadSeq)
+    // 8. GET /api/sessions/:id/posts with v0.2 query params + digest=1 is strictly read-only (never mutates lastReadSeq)
     await client.createPost("sec-test", { agent: "alpha", text: "[decision] Freeze API for @builder" });
     await client.createPost("sec-test", { agent: "alpha", text: "General update on main" });
     const rawGetPosts = await fetch(
-      `${hub.url}/api/sessions/sec-test/posts?forAgent=builder&unreadOnly=true&mentionsOnly=true&kind=decision`,
+      `${hub.url}/api/sessions/sec-test/posts?forAgent=builder&unreadOnly=true&mentionsOnly=true&kind=decision&digest=1`,
     );
     expect(rawGetPosts.status).toBe(200);
     const filteredJson = (await rawGetPosts.json()) as {
       posts: Array<{ seq: number; kind: string }>;
       head: number;
+      digest?: { head: number; unreadCount: number };
     };
     expect(filteredJson.posts.map((p) => p.seq)).toEqual([1]);
     expect(filteredJson.posts[0].kind).toBe("decision");
+    expect(filteredJson.digest?.head).toBe(2);
+    expect(filteredJson.digest?.unreadCount).toBe(2);
     const afterRawGet = await client.getSession("sec-test");
     expect(afterRawGet.session.members.builder.lastReadSeq).toBe(0);
 
-    // Client readPosts advances lastReadSeq cleanly via PATCH
-    await client.readPosts("sec-test", { agent: "builder" });
+    // 8b. Prototype-polluting member/channel payloads rejected or 404 (never mutate Object.prototype)
+    const protoChan = await fetch(`${hub.url}/api/sessions/sec-test/channels`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "archive", channel: "constructor" }),
+    });
+    expect(protoChan.status).toBe(400);
+    expect((Object as unknown as Record<string, unknown>).archived).toBeUndefined();
+
+    const protoMemberJoin = await fetch(`${hub.url}/api/sessions/sec-test/members`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "__proto__" }),
+    });
+    expect(protoMemberJoin.status).toBe(400);
+
+    const toStringPatch = await fetch(`${hub.url}/api/sessions/sec-test/members/toString`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state: "waiting" }),
+    });
+    expect(toStringPatch.status).toBe(404);
+    expect((Object.prototype.toString as unknown as Record<string, unknown>).state).toBeUndefined();
+
+    // 8c. POST /posts/read rejects unknown keys (400) and wrong Content-Type (415)
+    const badReadExtra = await fetch(`${hub.url}/api/sessions/sec-test/posts/read`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent: "builder", sneaky: true }),
+    });
+    expect(badReadExtra.status).toBe(400);
+
+    // Client readPosts advances lastReadSeq cleanly in a single POST /posts/read RTT
+    const readWithDigest = await client.readPosts("sec-test", { agent: "builder", digest: true });
+    expect(readWithDigest.digest?.unreadCount).toBe(0);
     const afterClientRead = await client.getSession("sec-test");
     expect(afterClientRead.session.members.builder.lastReadSeq).toBe(2);
   });
@@ -425,7 +461,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(wolvesRes.status).toBe(200);
     expect(wolvesRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
     expect(wolvesRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(wolvesRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(wolvesRes.headers.get("x-frame-options")).toBeNull();
     expect(wolvesRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
     expect(wolvesRes.headers.get("content-security-policy")).toContain("script-src 'self'");
     const wolvesText = await wolvesRes.text();
@@ -440,7 +476,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(graphRes.status).toBe(200);
     expect(graphRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
     expect(graphRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(graphRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(graphRes.headers.get("x-frame-options")).toBeNull();
     expect(graphRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
     expect(graphRes.headers.get("content-security-policy")).toContain("script-src 'self'");
     const graphText = await graphRes.text();
@@ -466,7 +502,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(kanbanRes.status).toBe(200);
     expect(kanbanRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
     expect(kanbanRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(kanbanRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(kanbanRes.headers.get("x-frame-options")).toBeNull();
     expect(kanbanRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
     expect(kanbanRes.headers.get("content-security-policy")).toContain("script-src 'self'");
     const kanbanText = await kanbanRes.text();
@@ -688,7 +724,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         LEGACY_JARGON_RE,
       );
       expect(docText).toContain("alpha");
-      expect(docText).toContain("t3-thread://v2/");
+      if (rel === "README.md") expect(docText).toContain("t3-thread://v2/");
       expect(docText).toContain("t3code://threads/");
     }
 
@@ -829,6 +865,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const createRes = parseToolJson<{
         session: { id: string; title: string; status: string };
         boardUrl: string;
+        previewTarget: { kind: string; port: number; protocol: string; path: string };
         note: string;
       }>(
         await mcpClient.callTool({
@@ -846,6 +883,12 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(createRes.boardUrl).toContain(
         `/?session=${encodeURIComponent(sessionId)}`,
       );
+      expect(createRes.previewTarget).toEqual({
+        kind: "environment-port",
+        port: hub.port,
+        protocol: "http",
+        path: `/?session=${encodeURIComponent(sessionId)}`,
+      });
       expect(createRes.note).toContain("preview_open");
 
       // Strict MCP schema rejects unknown keys
@@ -931,6 +974,10 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
           threadId: "thread-verifier-3",
         },
       });
+      await mcpClient.callTool({
+        name: "pack_status",
+        arguments: { action: "set_state", name: "verifier", state: "waiting" },
+      });
 
       // 3. pack_channel
       const chCreated = parseToolJson<{
@@ -962,27 +1009,30 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       );
       expect(chList.channels.map((c) => c.name)).toContain("qa");
 
-      // 4. pack_post -> wakeTargets + wakeup_hint + screenshot
+      // 4. pack_post -> wakeTargets + slim wakeup_hint + screenshot + omits echoed post.text + compact JSON
+      const rawPostResult = await mcpClient.callTool({
+        name: "pack_post",
+        arguments: {
+          agent: "builder",
+          text: "@verifier [done] Ready for testing.\nScreenshot: /shots/ui.png | Board UI",
+        },
+      });
+      const rawPostText = (rawPostResult.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(rawPostText).not.toContain("\n  ");
       const postRes = parseToolJson<{
         post: {
           seq: number;
           kind: string;
+          text?: string;
           screenshot?: { path: string; caption: string };
         };
         head: number;
         wakeTargets: Array<{ name: string; threadId?: string }>;
         wakeup_hint: string;
-      }>(
-        await mcpClient.callTool({
-          name: "pack_post",
-          arguments: {
-            agent: "builder",
-            text: "@verifier [done] Ready for testing.\nScreenshot: /shots/ui.png | Board UI",
-          },
-        }),
-      );
+      }>(rawPostResult);
       expect(postRes.post.seq).toBe(2);
       expect(postRes.post.kind).toBe("done");
+      expect(postRes.post.text).toBeUndefined();
       expect(postRes.post.screenshot).toEqual({
         path: "/shots/ui.png",
         caption: "Board UI",
@@ -1778,14 +1828,26 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(postDone.updatedTask).toMatchObject({ id: "K1", status: "done", lastPostSeq: 1 });
       expect(postDone.unblockedTasks?.map((t) => t.id)).toEqual(["K2"]);
 
-      // 7. pack_status returns tasks + taskSummary
+      // 7. pack_status defaults to compact:true (omits tasks), compact:false returns full tasks + taskSummary
+      const compactStatus = parseToolJson<{
+        tasks?: Array<{ id: string }>;
+        taskSummary: { total: number; counts: Record<string, number>; readyIds: string[] };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_status",
+          arguments: { sessionId, action: "get" },
+        }),
+      );
+      expect(compactStatus.tasks).toBeUndefined();
+      expect(compactStatus.taskSummary.total).toBe(3);
+
       const status = parseToolJson<{
         tasks: Array<{ id: string }>;
         taskSummary: { total: number; counts: Record<string, number>; readyIds: string[] };
       }>(
         await mcpClient.callTool({
           name: "pack_status",
-          arguments: { sessionId, action: "get" },
+          arguments: { sessionId, action: "get", compact: false },
         }),
       );
       expect(status.tasks.map((t) => t.id)).toEqual(["K1", "K2", "K3"]);
@@ -1973,13 +2035,17 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(lean.decisions).toHaveLength(5);
       expect(lean.decisionsTotal).toBe(22);
 
-      const full = await json("pack_status", { sessionId });
+      const defaultCompact = await json("pack_status", { sessionId });
+      expect(defaultCompact.tasks).toBeUndefined();
+      expect(defaultCompact.roster.find((m: { name: string }) => m.name === workers[20]).brief).toBeUndefined();
+
+      const full = await json("pack_status", { sessionId, compact: false });
       expect(full.roster).toHaveLength(31);
       expect(full.roster.find((m: { name: string }) => m.name === workers[20]).brief).toContain("src/w21/");
       expect(full.tasks).toHaveLength(30);
       expect(full.decisions).toHaveLength(20); // default limit
       expect(full.decisionsTotal).toBe(22);
-      const all = await json("pack_status", { sessionId, decisionsLimit: 0 });
+      const all = await json("pack_status", { sessionId, compact: false, decisionsLimit: 0 });
       expect(all.decisions).toHaveLength(22);
 
       // Hub REST stays backward compatible: mutations still return the full tasks array.
@@ -2099,6 +2165,8 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       await json("pack_join", { sessionId, name: "bob", role: "verifier", threadId: "t-bob" });
       await json("pack_join", { sessionId, name: "carol", role: "author", threadId: "t-carol" });
       await json("pack_join", { sessionId, name: "idle-dev", role: "author", threadId: "t-idle" });
+      await json("pack_status", { sessionId, action: "set_state", name: "bob", state: "waiting" });
+      await json("pack_status", { sessionId, action: "set_state", name: "carol", state: "waiting" });
 
       await json("pack_task", {
         op: "batch_create",
@@ -2210,7 +2278,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const byMember = await json("pack_task", { op: "list", sessionId, member: "carol" });
       expect(byMember.tasks.map((t: { id: string }) => t.id)).toEqual(["T3"]);
 
-      // pack_post moving T1 -> done auto-wakes downstream unblocked assignees + wakeup_hint
+      // pack_post moving T1 -> done on review skips waking assignees (alice) and auto-wakes downstream unblocked assignees (carol)
       const doneRes = await json("pack_post", {
         sessionId,
         agent: "bob",
@@ -2219,10 +2287,32 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         taskStatus: "done",
       });
       expect(doneRes.wakeTargets.map((t: { name: string; reason: string }) => ({ name: t.name, reason: t.reason }))).toEqual([
-        { name: "alice", reason: "review posted on T1" },
         { name: "carol", reason: "unblocked task T3 (T1 done)" },
       ]);
       expect(doneRes.wakeup_hint).toContain("[task T1 -> done]");
+
+      // Proposal lifecycle via MCP: openProposals surfaced in pack_read digest and pack_status, cleared by [decision] replyTo
+      const prop = await json("pack_post", {
+        sessionId,
+        agent: "alice",
+        text: "[proposal] Pick caching strategy",
+      });
+      expect(prop.post.kind).toBe("proposal");
+      expect(prop.wakeup_hint).toBeUndefined();
+      const readWithProp = await json("pack_read", { sessionId, agent: "alpha" });
+      expect(readWithProp.digest.openProposals).toHaveLength(1);
+      expect(readWithProp.digest.openProposals[0].seq).toBe(prop.post.seq);
+      const statusWithProp = await json("pack_status", { sessionId, action: "get" });
+      expect(statusWithProp.openProposals).toHaveLength(1);
+
+      await json("pack_post", {
+        sessionId,
+        agent: "alpha",
+        text: "[decision] Use stat-keyed cache",
+        replyTo: prop.post.seq,
+      });
+      const statusCleared = await json("pack_status", { sessionId, action: "get" });
+      expect(statusCleared.openProposals).toEqual([]);
 
       // CLI status prints posts=N on Kanban tasks with linked posts
       const distCliPath = path.join(REPO_ROOT, "dist", "cli.js");

@@ -11,10 +11,12 @@ import {
   findOwnershipConflicts,
   findTaskOwnershipConflicts,
   getActiveBlockers,
+  getOpenProposals,
   getOwnershipMap,
   getRecentDecisions,
   getTaskBoardSummary,
   getUnresolvedDeps,
+  buildReadDigest,
   normalizeChannelName,
   normalizeMemberName,
   normalizeOwnPath,
@@ -1477,5 +1479,72 @@ describe("PackStore & security sanitization", () => {
         reason: "unblocked task T2 (T1 done)",
       }),
     ]);
+
+    // 5. review + taskStatus: "done" skips waking assignees (only wakes unblocked downstream)
+    store.batchCreateTasks(session.id, {
+      items: [
+        { id: "T3", title: "Reviewable", assignees: ["alice"], reviewers: ["rev1"], status: "in_review" },
+        { id: "T4", title: "After T3", assignees: ["downstream"], blockedBy: ["T3"] },
+      ],
+    });
+    const approvedDone = store.createPost(session.id, {
+      agent: "rev1",
+      text: "[approved] Clean",
+      kind: "review",
+      taskId: "T3",
+      taskStatus: "done",
+    });
+    expect(approvedDone.wakeTargets.map((t) => t.name)).toEqual(["downstream"]);
+  });
+
+  it("rejects prototype-polluting keys and guards member/channel lookups with Object.hasOwn", () => {
+    for (const bad of ["__proto__", "constructor", "prototype", "CONSTRUCTOR"]) {
+      expect(() => normalizeChannelName(bad)).toThrow(PackStoreError);
+      expect(() => normalizeMemberName(bad)).toThrow(PackStoreError);
+      expect(() => sanitizeTaskId(bad)).toThrow(PackStoreError);
+    }
+    for (const bad of ["__proto__", "constructor", "prototype"]) {
+      expect(() => sanitizeSessionId(bad)).toThrow(PackStoreError);
+    }
+
+    const session = store.createSession({ id: "proto-guard", title: "Proto Guard" });
+    // Inherited Object.prototype keys like "toString" must not resolve as existing members or channels.
+    expect(() => store.updateMember(session.id, "toString", { state: "waiting" })).toThrow(PackStoreError);
+    expect(() => store.manageChannel(session.id, { op: "archive", channel: "toString" })).toThrow(PackStoreError);
+    expect((Object.prototype.toString as unknown as Record<string, unknown>).state).toBeUndefined();
+    expect((Object.prototype.toString as unknown as Record<string, unknown>).archived).toBeUndefined();
+    expect((Object as unknown as Record<string, unknown>).archived).toBeUndefined();
+
+    // Posting to a channel named "toString" creates an own channel cleanly without crashing.
+    const post = store.createPost(session.id, { agent: "alpha", channel: "toString", text: "Safe own channel" });
+    expect(post.post.channel).toBe("tostring");
+  });
+
+  it("parses [proposal] with proper precedence and tracks openProposals until ratified by [decision] replyTo", () => {
+    expect(parsePostText("[proposal] Option A vs B", "alice").inferredKind).toBe("proposal");
+    expect(parsePostText("[decision] Pick A over [proposal]", "alpha").inferredKind).toBe("decision");
+    expect(parsePostText("[proposal] Needs [review]", "alice").inferredKind).toBe("proposal");
+
+    const session = store.createSession({ id: "proposal-test", title: "Proposal Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "alice", role: "author" });
+    store.joinMember(session.id, { name: "bob", role: "author" });
+
+    const p1 = store.createPost(session.id, { agent: "alice", text: "[proposal] Use compact JSON" });
+    store.createPost(session.id, { agent: "bob", text: "Agreed, saves ~30% tokens", replyTo: p1.post.seq });
+
+    const openBefore = getOpenProposals(store.getSession(session.id));
+    expect(openBefore).toHaveLength(1);
+    expect(openBefore[0]).toMatchObject({ seq: p1.post.seq, agent: "alice", replyCount: 1 });
+    expect(buildReadDigest(store.getSession(session.id), "alpha").openProposals).toHaveLength(1);
+
+    // Ratify via [decision] with replyTo -> clears openProposals
+    store.createPost(session.id, {
+      agent: "alpha",
+      text: "[decision] Compact JSON ratified",
+      replyTo: p1.post.seq,
+    });
+    expect(getOpenProposals(store.getSession(session.id))).toEqual([]);
+    expect(buildReadDigest(store.getSession(session.id), "alpha").openProposals).toEqual([]);
   });
 });
