@@ -59,7 +59,7 @@
     tab: "overview",
     channel: "all",
     mentionFilter: "all",
-    selectedNode: null,
+    selectedMember: null,
     flashSeq: null,
     sseConnected: false,
     hasConnectedOnce: false,
@@ -96,7 +96,24 @@
     const n = String(name || "").trim();
     return n.toLowerCase() === "coordinator" ? "alpha" : (n || (isAlpha(name, role) ? "alpha" : "member"));
   };
-  const safeThreadLink = (raw) => (typeof raw === "string" && THREAD_LINK_RE.test(raw.trim()) ? raw.trim() : null);
+  const validateThreadLink = (raw) => (typeof raw === "string" && THREAD_LINK_RE.test(raw.trim()) ? raw.trim() : null);
+  const copyText = (text, btn) => {
+    const done = () => {
+      const prev = btn.textContent;
+      btn.textContent = "Copied";
+      btn.classList.add("is-copied");
+      setTimeout(() => { btn.textContent = prev; btn.classList.remove("is-copied"); }, 1800);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {});
+    } else {
+      const ta = el("textarea", "sr-only", text);
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); done(); } catch {}
+      ta.remove();
+    }
+  };
   const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
   const normState = (raw) => (/^(working|waiting|done|dismissed)$/.test(String(raw || "").toLowerCase()) ? String(raw).toLowerCase() : "waiting");
   const getCoat = (name, role) => {
@@ -283,6 +300,72 @@
     return row;
   }
 
+  function buildMemberInspector(member, opts = {}) {
+    const alpha = isAlpha(member.name, member.role);
+    const st = normState(member.state);
+    const label = displayName(member.name, member.role);
+    const box = el("section", `member-inspector${opts.embedded ? " is-embedded" : ""}`, null, { "aria-label": `${label} inspector` });
+
+    const top = el("div", "inspector-top");
+    const ident = el("div", "inspector-ident");
+    ident.appendChild(createWolfSvg(member.name, member.role, st, alpha ? 48 : 39, alpha ? 32 : 26));
+    const info = el("div", "roster-info");
+    const line = el("div", "roster-name-line");
+    line.appendChild(el("strong", "roster-name", label));
+    const roleText = alpha ? "alpha" : String(member.role || "").trim();
+    if (roleText && roleText !== label.toLowerCase()) line.appendChild(el("span", "roster-role", roleText));
+    const stateEl = el("span", `state-label is-${st}`);
+    stateEl.append(el("span", "state-dot"), document.createTextNode(st));
+    line.appendChild(stateEl);
+    info.appendChild(line);
+
+    const sub = [];
+    const model = [member.provider, member.model].filter(Boolean).join(" / ");
+    if (model) sub.push(model);
+    if (Array.isArray(member.channels) && member.channels.length) sub.push(member.channels.map((c) => `#${c}`).join(" "));
+    if (member.lastPostSeq > 0) sub.push(`last #${member.lastPostSeq}`);
+    if (sub.length) info.appendChild(el("div", "roster-model", sub.join("  |  ")));
+    ident.appendChild(info);
+
+    const actions = el("div", "graph-inspector-actions");
+    const validLink = validateThreadLink(member.threadLink);
+    const copyValue = validLink || (typeof member.threadId === "string" && member.threadId.trim() ? member.threadId.trim() : null);
+    if (copyValue) {
+      const copyBtn = el("button", "btn-link", "Copy link", { type: "button", title: validLink ? "Copy t3-thread link" : "Copy thread ID" });
+      copyBtn.addEventListener("click", () => copyText(copyValue, copyBtn));
+      actions.appendChild(copyBtn);
+    }
+    const mBtn = el("button", "btn-link", "View mentions", { type: "button" });
+    mBtn.addEventListener("click", () => { state.mentionFilter = member.name; setTab("mentions"); });
+    actions.appendChild(mBtn);
+    if (opts.closable) {
+      const closeBtn = el("button", "btn-link", "Close", { type: "button", "aria-label": "Close inspector" });
+      closeBtn.addEventListener("click", () => { state.selectedMember = null; renderView(); });
+      actions.appendChild(closeBtn);
+    }
+
+    top.append(ident, actions);
+    box.appendChild(top);
+
+    const recent = getPosts(state.session)
+      .filter((p) => p.agent === member.name || (Array.isArray(p.mentions) && p.mentions.includes(member.name)))
+      .slice(-3)
+      .reverse();
+    if (recent.length > 0) {
+      const list = el("div", "inspector-recent");
+      for (const p of recent) {
+        const item = el("div", "inspector-item");
+        const seqBtn = el("button", "post-seq-btn", `#${p.seq}`, { type: "button", title: "View in Board" });
+        seqBtn.addEventListener("click", () => { state.channel = "all"; state.flashSeq = p.seq; setTab("board"); });
+        const snippet = String(p.text || "").replace(/\s+/g, " ").trim();
+        item.append(seqBtn, el("span", "inspector-snippet", snippet.length > 110 ? `${snippet.slice(0, 110)}...` : snippet));
+        list.appendChild(item);
+      }
+      box.appendChild(list);
+    }
+    return box;
+  }
+
   function renderOverview(container) {
     const session = state.session;
     const members = getMembers(session);
@@ -315,11 +398,11 @@
           const chips = el("div", "chip-row");
           for (const mName of assigned) {
             const m = membersMap.get(mName);
-            const href = safeThreadLink(m?.threadLink);
             const label = displayName(mName, m?.role);
-            const chip = href ? el("a", "member-chip is-linked", null, { href, title: `Open ${label} chat in T3 Code` }) : el("span", "member-chip");
+            const selected = state.selectedMember === mName;
+            const chip = el("button", `member-chip is-clickable${selected ? " is-selected" : ""}`, null, { type: "button", title: `Inspect ${label}` });
             chip.append(createWolfSvg(mName, m?.role, m?.state || "done", 21, 14), el("span", "", label));
-            if (href) chip.appendChild(el("span", "thread-arrow", "\u2197"));
+            chip.addEventListener("click", () => { state.selectedMember = state.selectedMember === mName ? null : mName; renderView(); });
             chips.appendChild(chip);
           }
           row.appendChild(chips);
@@ -339,10 +422,11 @@
       for (const m of members) {
         const alpha = isAlpha(m.name, m.role);
         const st = normState(m.state);
-        const href = safeThreadLink(m.threadLink);
         const label = displayName(m.name, m.role);
-        const cls = `roster-row${href ? " is-linked" : ""}${st === "dismissed" ? " is-dismissed" : ""}`;
-        const row = href ? el("a", cls, null, { href, title: `Open ${label} chat in T3 Code` }) : el("div", cls);
+        const selected = state.selectedMember === m.name;
+        const cls = `roster-row is-clickable${selected ? " is-selected" : ""}${st === "dismissed" ? " is-dismissed" : ""}`;
+        const row = el("button", cls, null, { type: "button", title: `Inspect ${label}` });
+        row.addEventListener("click", () => { state.selectedMember = state.selectedMember === m.name ? null : m.name; renderView(); });
 
         const left = el("div", "roster-left");
         left.appendChild(createWolfSvg(m.name, m.role, st, alpha ? 54 : 42, alpha ? 36 : 28));
@@ -361,13 +445,15 @@
         const stateEl = el("span", `state-label is-${st}`);
         stateEl.append(el("span", "state-dot"), document.createTextNode(st));
         right.appendChild(stateEl);
-        if (href) right.appendChild(el("span", "thread-arrow", "\u2197"));
         row.append(left, right);
         roster.appendChild(row);
       }
       rosterSec.appendChild(roster);
     }
     container.appendChild(rosterSec);
+
+    const inspected = state.selectedMember ? membersMap.get(state.selectedMember) : null;
+    if (inspected) container.appendChild(buildMemberInspector(inspected, { closable: true }));
   }
 
   function renderPackGraph(container) {
@@ -452,9 +538,8 @@
     for (const [mName, n] of pos.entries()) {
       const m = n.member;
       const st = normState(m.state);
-      const href = safeThreadLink(m.threadLink);
-      const nodeCls = `graph-node${n.alpha ? " is-alpha" : ""}${st === "working" ? " is-working" : ""}${state.selectedNode === mName ? " is-selected" : ""}`;
-      const holder = href ? svgEl("a", { href, class: nodeCls }) : svgEl("g", { class: nodeCls });
+      const nodeCls = `graph-node${n.alpha ? " is-alpha" : ""}${st === "working" ? " is-working" : ""}${state.selectedMember === mName ? " is-selected" : ""}`;
+      const holder = svgEl("g", { class: nodeCls, role: "button", tabindex: "0", "aria-label": `Inspect ${displayName(m.name, m.role)}` });
       const w = n.alpha ? 48 : 36;
       const h = n.alpha ? 32 : 24;
       const sprite = createWolfSvg(m.name, m.role, st, w, h);
@@ -466,32 +551,18 @@
       sub.textContent = st;
       holder.append(svgEl("circle", { class: "graph-node-circle", cx: n.x, cy: n.y, r: n.r }), sprite, label, sub);
 
+      const toggleSelect = () => { state.selectedMember = state.selectedMember === mName ? null : mName; renderView(); };
       holder.addEventListener("mouseenter", () => { for (const e of edgeEls) e.el.classList.toggle("is-dim", e.from !== mName && e.to !== mName); });
       holder.addEventListener("mouseleave", () => { for (const e of edgeEls) e.el.classList.remove("is-dim"); });
-      if (!href) holder.addEventListener("click", () => { state.selectedNode = state.selectedNode === mName ? null : mName; renderView(); });
+      holder.addEventListener("click", toggleSelect);
+      holder.addEventListener("keydown", (evt) => { if (evt.key === "Enter" || evt.key === " ") { evt.preventDefault(); toggleSelect(); } });
       nodesLayer.appendChild(holder);
     }
     svg.appendChild(nodesLayer);
     wrap.appendChild(svg);
 
-    const inspected = (state.selectedNode && pos.get(state.selectedNode)?.member) || alphaMember;
-    if (inspected) {
-      const bar = el("div", "graph-inspector");
-      const meta = el("div", "graph-inspector-meta");
-      meta.append(el("strong", "", displayName(inspected.name, inspected.role)), el("span", "roster-role", normState(inspected.state)));
-      const model = [inspected.provider, inspected.model].filter(Boolean).join(" / ");
-      if (model) meta.appendChild(el("span", "roster-model", model));
-      if (inspected.lastPostSeq > 0) meta.appendChild(el("span", "seq-tag", `last #${inspected.lastPostSeq}`));
-
-      const actions = el("div", "graph-inspector-actions");
-      const href = safeThreadLink(inspected.threadLink);
-      if (href) actions.appendChild(el("a", "btn-link", "Open chat \u2197", { href }));
-      const mBtn = el("button", "btn-link", "Mentions", { type: "button" });
-      mBtn.addEventListener("click", () => { state.mentionFilter = inspected.name; setTab("mentions"); });
-      actions.appendChild(mBtn);
-      bar.append(meta, actions);
-      wrap.appendChild(bar);
-    }
+    const inspected = (state.selectedMember && pos.get(state.selectedMember)?.member) || alphaMember;
+    if (inspected) wrap.appendChild(buildMemberInspector(inspected, { embedded: true }));
     container.appendChild(wrap);
   }
 

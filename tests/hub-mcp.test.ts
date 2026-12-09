@@ -361,9 +361,19 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).toContain("/api/sessions");
     expect(jsText).toContain("session_updated");
     expect(jsText).toContain("t3-thread:\\/\\/v2\\/");
+    expect(jsText).toContain("validateThreadLink");
+    expect(jsText).toContain("buildMemberInspector");
+    expect(jsText).toContain("Copy link");
+    expect(jsText).toContain("View mentions");
+    expect(jsText).toContain("navigator.clipboard");
     expect(jsText).toContain("alpha");
     expect(jsText).toContain("crispEdges");
     expect(jsText).toContain("0 0 24 16");
+    // No raw anchor href navigation to t3-thread:// (avoids OS protocol popup in Preview Panel)
+    expect(jsText).not.toMatch(/setAttribute\s*\(\s*["']href["']/);
+    expect(jsText).not.toMatch(/href\s*:\s*/);
+    expect(jsText).not.toMatch(/\.href\s*=/);
+    expect(jsText).not.toMatch(/el\(\s*["']a["']/);
     // Strict DOM safety & read-only board checks
     expect(jsText).not.toContain("innerHTML");
     expect(jsText).not.toContain("outerHTML");
