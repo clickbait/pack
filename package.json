@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Cross-provider Wolf Pack swarm MCP server and live Pack Board UI for T3 Code",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/clickbait/t3-pack.git"
+  },
+  "homepage": "https://github.com/clickbait/t3-pack#readme",
+  "bugs": {
+    "url": "https://github.com/clickbait/t3-pack/issues"
+  },
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -29,6 +37,7 @@
   },
   "scripts": {
     "build": "tsc && node --input-type=module -e \"import fs from 'node:fs'; if (fs.existsSync('src/ui')) { fs.mkdirSync('dist/ui', { recursive: true }); fs.cpSync('src/ui', 'dist/ui', { recursive: true }); }\"",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "dev:hub": "tsx src/cli.ts hub",

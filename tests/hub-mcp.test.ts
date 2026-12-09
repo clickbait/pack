@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -364,6 +365,39 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).toContain("t3-thread:\\/\\/v2\\/");
     expect(jsText).toContain("t3code:\\/\\/threads\\/");
     expect(jsText).toContain("`t3code://threads/${envId}/${threadId}`");
+    // Execute actual toT3CodeDeepLink from app.js against real %3A links & dangerous encodings
+    const helperMatch = jsText.match(
+      /const T3_THREAD_RE[\s\S]*?const UNSAFE_PCT_RE[^\n]+\n/,
+    );
+    const fnMatch = jsText.match(/function toT3CodeDeepLink\(raw\) \{[\s\S]*?\n  \}/);
+    expect(helperMatch && fnMatch).toBeTruthy();
+    const toT3CodeDeepLink = vm.runInNewContext(
+      `${helperMatch![0]}\n${fnMatch![0]}\ntoT3CodeDeepLink;`,
+    ) as (raw: unknown) => string | null;
+    expect(
+      toT3CodeDeepLink(
+        "t3-thread://v2/env-local/thread:delegated-task:command%3Amcp%3A5970d649",
+      ),
+    ).toBe("t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649");
+    expect(
+      toT3CodeDeepLink(
+        "t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649",
+      ),
+    ).toBe("t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649");
+    for (const bad of [
+      "javascript:alert(1)",
+      "t3-thread://v2/env/bad%00null",
+      "t3-thread://v2/env/%2e%2e",
+      "t3code://threads/env/%2E%2E",
+      "t3-thread://v2/env/a%2fb",
+      "t3code://threads/env/a%2Fb",
+      "t3-thread://v2/env/a%5cb",
+      "t3code://threads/env/a%5Cb",
+      "t3-thread://v2/../escape",
+      "t3-thread://v2/env/bad%ZZ",
+    ]) {
+      expect(toT3CodeDeepLink(bad), `toT3CodeDeepLink should reject ${bad}`).toBeNull();
+    }
     expect(jsText).toContain("Open chat");
     expect(jsText).toContain("buildMemberInspector");
     expect(jsText).toContain("Copy link");

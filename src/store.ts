@@ -13,8 +13,9 @@ export const DEFAULT_CHANNEL = "main";
 export const DEFAULT_LEAD = "alpha";
 
 const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const THREAD_LINK_RE = /^(?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/[A-Za-z0-9:._-]+$/;
-const MD_THREAD_LINK_RE = /^\[[^\]]*\]\(((?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/[A-Za-z0-9:._-]+)\)$/;
+const THREAD_LINK_RE = /^(?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+$/;
+const MD_THREAD_LINK_RE = /^\[[^\]]*\]\(((?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+)\)$/;
+const UNSAFE_PCT_RE = /%(?:00|2e|2f|5c)/i;
 const MEMBER_STATES = new Set<MemberState>(["working", "waiting", "done", "dismissed"]);
 const SESSION_STATUSES = new Set<SessionStatus>(["active", "closed"]);
 const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user"]);
@@ -47,7 +48,7 @@ export function sanitizeSessionId(raw: string): string {
 export function sanitizeThreadLink(raw: string): string {
   const trimmed = raw.trim();
   const url = trimmed.match(MD_THREAD_LINK_RE)?.[1] ?? trimmed;
-  if (!THREAD_LINK_RE.test(url) || url.includes("..") || url.includes("\0")) {
+  if (!THREAD_LINK_RE.test(url) || url.includes("..") || url.includes("\0") || UNSAFE_PCT_RE.test(url)) {
     throw new PackStoreError("Invalid threadLink: expected t3-thread://v2/<env>/<thread> or t3code://threads/<env>/<thread>", 400);
   }
   return url;

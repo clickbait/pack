@@ -71,6 +71,17 @@ describe("PackStore & security sanitization", () => {
     expect(
       sanitizeThreadLink("[builder](t3code://threads/env-1/thread-3)"),
     ).toBe("t3code://threads/env-1/thread-3");
+    // Real delegate_task percent-encoded colons (%3A)
+    expect(
+      sanitizeThreadLink(
+        "t3-thread://v2/env-local/thread:delegated-task:command%3Amcp%3A5970d649",
+      ),
+    ).toBe("t3-thread://v2/env-local/thread:delegated-task:command%3Amcp%3A5970d649");
+    expect(
+      sanitizeThreadLink(
+        "[worker](t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649)",
+      ),
+    ).toBe("t3code://threads/env-local/thread:delegated-task:command%3Amcp%3A5970d649");
 
     for (const badLink of [
       "javascript:alert(1)",
@@ -84,6 +95,14 @@ describe("PackStore & security sanitization", () => {
       "t3-thread://v2/bad:env/thread-1",
       "t3code://threads/env/bad thread",
       "t3-thread://v2/env/abc\0def",
+      "t3-thread://v2/env/bad%00null",
+      "t3-thread://v2/env/%2e%2e",
+      "t3code://threads/env/%2E%2E",
+      "t3-thread://v2/env/a%2fb",
+      "t3code://threads/env/a%2Fb",
+      "t3-thread://v2/env/a%5cb",
+      "t3code://threads/env/a%5Cb",
+      "t3-thread://v2/env/bad%ZZescape",
       "[evil](javascript:alert(1))",
     ]) {
       expect(() => sanitizeThreadLink(badLink), `should reject ${badLink}`).toThrow(

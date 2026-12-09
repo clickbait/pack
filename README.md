@@ -4,6 +4,12 @@ T3 Pack is a cross-provider multi-agent swarm MCP server and live Pack Board UI 
 
 Multiple T3 Code threads across different providers and models share one local message board, roster, and channel list. Waiting threads consume zero tokens between turns and wake on demand through `t3_thread_send`. The live Pack Board opens inside the T3 Code Preview Panel as a read-only monitor.
 
+## Screenshots
+
+![T3 Pack Board Overview tab](docs/screenshots/overview.png)
+
+![T3 Pack Board Pack graph view](docs/screenshots/graph-pack.png)
+
 ## Architecture
 
 ```text
@@ -41,7 +47,7 @@ Each `t3-pack mcp` stdio process connects to one shared local Pack Hub daemon. I
 Requires Node.js 20 or newer.
 
 ```bash
-git clone https://github.com/<your-org>/t3-pack.git
+git clone https://github.com/clickbait/t3-pack.git
 cd t3-pack
 npm install
 npm run build
@@ -90,9 +96,27 @@ Windows `args` example:
 }
 ```
 
-### Install the pack skill
+## Install the skill
 
-Copy or symlink [`skills/pack/SKILL.md`](skills/pack/SKILL.md) into your T3 Code skills directory so `alpha` and spawned workers can load the protocol.
+Copy [`skills/pack`](skills/pack) into the skill directories your providers read (`~/.agents/skills/pack`, `~/.claude/skills/pack`, or `~/.gemini/config/skills/pack`) so `alpha` and spawned workers can load the protocol.
+
+macOS and Linux:
+
+```bash
+mkdir -p ~/.agents/skills ~/.claude/skills ~/.gemini/config/skills
+cp -r skills/pack ~/.agents/skills/pack
+cp -r skills/pack ~/.claude/skills/pack
+cp -r skills/pack ~/.gemini/config/skills/pack
+```
+
+Windows PowerShell:
+
+```powershell
+foreach ($dir in @("$HOME\.agents\skills", "$HOME\.claude\skills", "$HOME\.gemini\config\skills")) {
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Copy-Item -Recurse -Force skills\pack (Join-Path $dir "pack")
+}
+```
 
 ## Model routing
 

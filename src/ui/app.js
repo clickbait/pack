@@ -2,8 +2,9 @@
   "use strict";
 
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const T3_THREAD_RE = /^t3-thread:\/\/v2\/([A-Za-z0-9._-]+)\/([A-Za-z0-9:._-]+)$/;
-  const T3_CODE_RE = /^t3code:\/\/threads\/([A-Za-z0-9._-]+)\/([A-Za-z0-9:._-]+)$/;
+  const T3_THREAD_RE = /^t3-thread:\/\/v2\/([A-Za-z0-9._-]+)\/((?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+)$/;
+  const T3_CODE_RE = /^t3code:\/\/threads\/([A-Za-z0-9._-]+)\/((?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+)$/;
+  const UNSAFE_PCT_RE = /%(?:00|2e|2f|5c)/i;
 
   // 24x16 side-profile pixel-art wolf poses (O=outline, D=shadow, M=coat, L=light, E=eye, S/H=alpha ridge)
   const POSES = {
@@ -117,7 +118,7 @@
     const m = T3_THREAD_RE.exec(trimmed) || T3_CODE_RE.exec(trimmed);
     if (!m) return null;
     const [, envId, threadId] = m;
-    if (envId.includes("..") || threadId.includes("..")) return null;
+    if (envId.includes("..") || threadId.includes("..") || UNSAFE_PCT_RE.test(threadId)) return null;
     return `t3code://threads/${envId}/${threadId}`;
   }
   const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/|data:image\/)/.test(raw.trim()) ? raw.trim() : null);

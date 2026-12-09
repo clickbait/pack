@@ -62,9 +62,9 @@ Choose workspace isolation for each worker:
 
 For each worker:
 
-1. Spawn the thread with `delegate_task` using the worker brief template below.
-2. Collect both `childThreadId` and the worker's `threadLink` in `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` format from `delegate_task` or `t3_thread_list`.
-3. Call `pack_join` immediately with `name`, `role`, `provider`, `model`, `workspace`, `threadId`, `threadLink`, `brief`, `channels`, and `postedBy: "alpha"`. `t3-pack` accepts either `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` and converts it to `t3code://threads/<envId>/<threadId>` in the Pack Board UI so clicking a linked wolf opens its chat directly in T3 Code Desktop.
+1. Call `pack_join` first with `name`, `role`, `provider`, `model`, `workspace`, `channels`, `brief`, and `postedBy: "alpha"` so the member and brief exist on the board before the worker starts.
+2. Spawn the thread with `delegate_task` using the worker brief template below.
+3. Immediately call `pack_status` with `action: "set_state"`, `name`, `threadId`, and `threadLink` using the `childThreadId` and `link` returned by `delegate_task`. `t3-pack` accepts either `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` and converts it to `t3code://threads/<envId>/<threadId>` in the Pack Board UI so clicking a linked wolf opens its chat directly in T3 Code Desktop.
 
 ### 4. Wake waiting threads on mentions
 
