@@ -1,0 +1,413 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import {
+  DEFAULT_CHANNEL,
+  PackStore,
+  PackStoreError,
+  normalizeChannelName,
+  normalizeMemberName,
+  parsePostText,
+} from "../src/store.js";
+
+describe("PackStore & text parsing", () => {
+  let tempDir: string;
+  let store: PackStore;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-pack-store-test-"));
+    store = new PackStore(tempDir);
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("normalizes member and channel names and rejects invalid values", () => {
+    expect(normalizeChannelName("#Backend")).toBe("backend");
+    expect(normalizeChannelName("  ##UI-Core ")).toBe("ui-core");
+    expect(normalizeMemberName("@coordinator")).toBe("coordinator");
+    expect(normalizeMemberName("  @@Builder ")).toBe("Builder");
+
+    expect(() => normalizeChannelName("   ")).toThrow(PackStoreError);
+    expect(() => normalizeChannelName("bad channel")).toThrow(PackStoreError);
+    expect(() => normalizeChannelName("bad/chan")).toThrow(PackStoreError);
+    expect(() => normalizeMemberName("bad name")).toThrow(PackStoreError);
+    expect(() => normalizeMemberName("bad\\name")).toThrow(PackStoreError);
+  });
+
+  it("parses @mentions, @all, @#channel, kinds, and Screenshot lines", () => {
+    const parsed = parsePostText(
+      [
+        "@Verifier @BUILDER @all please check @#backend and email dev@example.com",
+        "[done] Build verified.",
+        "Screenshot: /tmp/board.png | Live Pack Board capture",
+      ].join("\n"),
+      "coordinator",
+      ["coordinator", "builder", "verifier"],
+    );
+
+    expect(parsed.mentions).toEqual(["verifier", "builder"]);
+    expect(parsed.channelMentions).toEqual(["backend"]);
+    expect(parsed.broadcast).toBe(true);
+    expect(parsed.inferredKind).toBe("done");
+    expect(parsed.screenshot).toEqual({
+      path: "/tmp/board.png",
+      caption: "Live Pack Board capture",
+    });
+
+    expect(
+      parsePostText("@coordinator [blocked] missing token", "builder").inferredKind,
+    ).toBe("blocker");
+    expect(
+      parsePostText("@coordinator [stall] no reply in 10m", "monitor").inferredKind,
+    ).toBe("stall");
+    expect(parsePostText("Looks great, ship it", "user").inferredKind).toBe("user");
+    expect(parsePostText("Quick update", "builder").inferredKind).toBe("message");
+  });
+
+  it("creates, lists, resolves, updates, and closes sessions", () => {
+    const session1 = store.createSession({
+      id: "session-alpha",
+      title: "First Session",
+      goalTitle: "Ship v1",
+      goalLine: "Build core modules",
+    });
+
+    expect(session1.id).toBe("session-alpha");
+    expect(session1.title).toBe("First Session");
+    expect(session1.status).toBe("active");
+    expect(session1.head).toBe(0);
+    expect(session1.channels[DEFAULT_CHANNEL]).toBeDefined();
+    expect(session1.plan?.goalTitle).toBe("Ship v1");
+
+    expect(() => store.createSession({ id: "session-alpha" })).toThrowError(
+      /already exists/,
+    );
+    expect(() => store.createSession({ id: "active" })).toThrow(PackStoreError);
+    expect(() => store.createSession({ id: "../escape" })).toThrow(PackStoreError);
+
+    const session2 = store.createSession({
+      title: "Second Session",
+      setActive: false,
+    });
+
+    const list = store.listSessions();
+    expect(list.activeSessionId).toBe("session-alpha");
+    expect(list.sessions.map((s) => s.id)).toContain("session-alpha");
+    expect(list.sessions.map((s) => s.id)).toContain(session2.id);
+
+    expect(store.resolveSessionId()).toBe("session-alpha");
+    expect(store.resolveSessionId("active")).toBe("session-alpha");
+    expect(store.resolveSessionId(session2.id)).toBe(session2.id);
+
+    const updated = store.updateSession("session-alpha", {
+      title: "First Session Revised",
+      goalLine: "Build & verify core modules",
+      threads: [
+        {
+          id: "t1",
+          title: "Backend",
+          goal: "Store + Hub",
+          members: ["builder", "hub"],
+        },
+      ],
+      tasks: { builder: ["types.ts", "store.ts"] },
+    });
+
+    expect(updated.title).toBe("First Session Revised");
+    expect(updated.plan?.goalLine).toBe("Build & verify core modules");
+    expect(updated.plan?.threads).toHaveLength(1);
+    expect(updated.plan?.tasks).toEqual({ builder: ["types.ts", "store.ts"] });
+
+    const closed = store.updateSession("session-alpha", { status: "closed" });
+    expect(closed.status).toBe("closed");
+    expect(closed.closedAt).toBeTruthy();
+
+    const reopened = store.updateSession("session-alpha", { status: "active" });
+    expect(reopened.status).toBe("active");
+    expect(reopened.closedAt).toBeUndefined();
+  });
+
+  it("joins members with default working state, subscribes channels, posts briefs, and updates state", () => {
+    const session = store.createSession({ id: "join-test", title: "Join Test" });
+
+    const coordRes = store.joinMember(session.id, {
+      name: "coordinator",
+      role: "coordinator",
+      provider: "claude",
+      model: "claude-opus-4",
+      threadId: "thread-coord",
+    });
+    expect(coordRes.member.state).toBe("working");
+    expect(coordRes.member.channels).toEqual(["main"]);
+    expect(coordRes.briefPost).toBeUndefined();
+    expect(coordRes.head).toBe(0);
+
+    const builderRes = store.joinMember(session.id, {
+      name: "builder",
+      role: "author",
+      provider: "gemini",
+      model: "gemini-2.5-pro",
+      threadId: "thread-builder",
+      workspace: "/repo/wt-builder",
+      channels: ["backend", "#api"],
+      brief: "Own src/store.ts and notify @coordinator when ready.",
+      postedBy: "coordinator",
+    });
+
+    expect(builderRes.member.state).toBe("working");
+    expect(builderRes.member.channels).toEqual(["main", "backend", "api"]);
+    expect(builderRes.head).toBe(1);
+    expect(builderRes.briefPost).toBeDefined();
+    expect(builderRes.briefPost?.kind).toBe("brief");
+    expect(builderRes.briefPost?.agent).toBe("coordinator");
+    expect(builderRes.briefPost?.mentions).toEqual(["builder", "coordinator"]);
+
+    const loaded = store.getSession(session.id);
+    expect(loaded.channels.backend.subscribers).toContain("builder");
+    expect(loaded.channels.api.subscribers).toContain("builder");
+    expect(loaded.members.coordinator.lastPostSeq).toBe(1);
+    expect(loaded.members.coordinator.lastReadSeq).toBe(1);
+
+    const patched = store.updateMember(session.id, "BUILDER", {
+      state: "waiting",
+      model: "gemini-2.5-flash",
+      channels: ["backend"],
+    });
+    expect(patched.name).toBe("builder");
+    expect(patched.state).toBe("waiting");
+    expect(patched.model).toBe("gemini-2.5-flash");
+    expect(patched.channels).toEqual(["main", "backend"]);
+
+    const afterPatch = store.getSession(session.id);
+    expect(afterPatch.channels.api.subscribers).not.toContain("builder");
+    expect(afterPatch.channels.backend.subscribers).toContain("builder");
+  });
+
+  it("computes wakeTargets for @name, @#channel, and @all while excluding sender and dismissed members", () => {
+    const session = store.createSession({ id: "wake-test", title: "Wake Test" });
+
+    store.joinMember(session.id, {
+      name: "coordinator",
+      role: "coordinator",
+      provider: "claude",
+      model: "sonnet",
+      threadId: "t-coord",
+    });
+    store.joinMember(session.id, {
+      name: "builder",
+      provider: "gemini",
+      model: "pro",
+      threadId: "t-builder",
+      channels: ["backend"],
+    });
+    store.joinMember(session.id, {
+      name: "verifier",
+      provider: "codex",
+      model: "o3",
+      threadId: "t-verifier",
+      channels: ["qa"],
+    });
+    store.joinMember(session.id, {
+      name: "retired",
+      provider: "claude",
+      threadId: "t-retired",
+      channels: ["backend"],
+      state: "dismissed",
+    });
+
+    // Direct mention (including self-mention, which must be excluded)
+    const direct = store.createPost(session.id, {
+      agent: "builder",
+      text: "@verifier @builder @retired [done] Store implemented.\nScreenshot: ./captures/pass.png | All green",
+    });
+    expect(direct.post.seq).toBe(1);
+    expect(direct.post.kind).toBe("done");
+    expect(direct.post.screenshot).toEqual({
+      path: "./captures/pass.png",
+      caption: "All green",
+    });
+    expect(direct.wakeTargets).toEqual([
+      {
+        name: "verifier",
+        threadId: "t-verifier",
+        provider: "codex",
+        model: "o3",
+        reason: "mentioned directly (@verifier)",
+      },
+    ]);
+
+    // Channel mention
+    const chanMention = store.createPost(session.id, {
+      agent: "coordinator",
+      text: "@#backend please check the new schema",
+    });
+    expect(chanMention.wakeTargets).toEqual([
+      {
+        name: "builder",
+        threadId: "t-builder",
+        provider: "gemini",
+        model: "pro",
+        reason: "channel mention (@#backend)",
+      },
+    ]);
+
+    // Broadcast @all (excludes sender coordinator and dismissed retired)
+    const broadcast = store.createPost(session.id, {
+      agent: "coordinator",
+      text: "@all freeze edits for release cut",
+    });
+    expect(broadcast.post.broadcast).toBe(true);
+    expect(broadcast.wakeTargets.map((t) => t.name).sort()).toEqual([
+      "builder",
+      "verifier",
+    ]);
+    expect(broadcast.wakeTargets.every((t) => t.reason === "broadcast (@all)")).toBe(
+      true,
+    );
+  });
+
+  it("reads posts with since, seqs, channel, limit, and tracks lastReadSeq & unread counts", () => {
+    const session = store.createSession({ id: "read-test", title: "Read Test" });
+    store.joinMember(session.id, { name: "coordinator" });
+    store.joinMember(session.id, { name: "builder" });
+    store.manageChannel(session.id, {
+      op: "create",
+      channel: "ui",
+      creator: "coordinator",
+    });
+
+    store.createPost(session.id, { agent: "coordinator", text: "Post 1 on main" });
+    store.createPost(session.id, {
+      agent: "coordinator",
+      text: "Post 2 on ui",
+      channel: "ui",
+    });
+    store.createPost(session.id, { agent: "builder", text: "Post 3 on main" });
+    store.createPost(session.id, {
+      agent: "coordinator",
+      text: "Post 4 on ui",
+      channel: "ui",
+    });
+
+    // Builder has lastReadSeq = 3 (from posting #3), so only #4 is unread
+    expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(1);
+
+    // Filter by channel
+    const uiOnly = store.readPosts(session.id, { channel: "ui" });
+    expect(uiOnly.posts.map((p) => p.seq)).toEqual([2, 4]);
+    expect(uiOnly.head).toBe(4);
+
+    // Filter by explicit seqs
+    const bySeqs = store.readPosts(session.id, { seqs: [1, 4] });
+    expect(bySeqs.posts.map((p) => p.seq)).toEqual([1, 4]);
+
+    // Limit without since returns last N
+    const lastTwo = store.readPosts(session.id, { limit: 2 });
+    expect(lastTwo.posts.map((p) => p.seq)).toEqual([3, 4]);
+
+    // Limit with since returns first N after since
+    const sinceOneLimitTwo = store.readPosts(session.id, { since: 1, limit: 2 });
+    expect(sinceOneLimitTwo.posts.map((p) => p.seq)).toEqual([2, 3]);
+
+    // Passing agent advances lastReadSeq
+    store.readPosts(session.id, { since: 3, agent: "builder" });
+    expect(store.getSession(session.id).members.builder.lastReadSeq).toBe(4);
+    expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(0);
+  });
+
+  it("manages channels (create, list, subscribe, unsubscribe, archive)", () => {
+    const session = store.createSession({ id: "chan-test", title: "Channel Test" });
+    store.joinMember(session.id, { name: "coordinator" });
+    store.joinMember(session.id, { name: "ui" });
+
+    const created = store.manageChannel(session.id, {
+      op: "create",
+      channel: "design",
+      topic: "UI layout & tokens",
+      creator: "coordinator",
+    });
+    expect(created.channel?.name).toBe("design");
+    expect(created.channel?.topic).toBe("UI layout & tokens");
+    expect(created.channel?.subscribers).toEqual(["coordinator"]);
+
+    const subbed = store.manageChannel(session.id, {
+      op: "subscribe",
+      channel: "design",
+      member: "ui",
+    });
+    expect(subbed.channel?.subscribers).toEqual(["coordinator", "ui"]);
+    expect(store.getSession(session.id).members.ui.channels).toContain("design");
+
+    const unsubbed = store.manageChannel(session.id, {
+      op: "unsubscribe",
+      channel: "design",
+      member: "ui",
+    });
+    expect(unsubbed.channel?.subscribers).toEqual(["coordinator"]);
+    expect(store.getSession(session.id).members.ui.channels).not.toContain("design");
+
+    // Cannot archive main
+    expect(() =>
+      store.manageChannel(session.id, { op: "archive", channel: "main" }),
+    ).toThrow(PackStoreError);
+
+    // Archive design and block posts to it
+    const archived = store.manageChannel(session.id, {
+      op: "archive",
+      channel: "design",
+    });
+    expect(archived.channel?.archived).toBe(true);
+    expect(() =>
+      store.createPost(session.id, {
+        agent: "coordinator",
+        channel: "design",
+        text: "Should fail",
+      }),
+    ).toThrowError(/archived/);
+
+    const listed = store.manageChannel(session.id, { op: "list" });
+    expect(listed.channels.map((c) => c.name).sort()).toEqual(["design", "main"]);
+  });
+
+  it("persists atomically under sessions/ and reloads cleanly from disk (including index rebuild)", () => {
+    const session = store.createSession({ id: "persist-1", title: "Persist Check" });
+    store.joinMember(session.id, {
+      name: "coordinator",
+      role: "coordinator",
+      provider: "claude",
+      model: "opus",
+      brief: "Start the session",
+    });
+    store.createPost(session.id, {
+      agent: "coordinator",
+      text: "Persisted message #2",
+    });
+
+    // Stored under sessions/<id>.json with no stray .tmp files left behind
+    const rootFiles = fs.readdirSync(tempDir);
+    const sessionFiles = fs.readdirSync(path.join(tempDir, "sessions"));
+    expect(sessionFiles).toContain("persist-1.json");
+    expect(rootFiles.some((f) => f.endsWith(".tmp"))).toBe(false);
+    expect(sessionFiles.some((f) => f.endsWith(".tmp"))).toBe(false);
+
+    // Fresh store instance reloads exact state
+    const reloadedStore = new PackStore(tempDir);
+    const reloadedSession = reloadedStore.getSession("persist-1");
+    expect(reloadedSession.title).toBe("Persist Check");
+    expect(reloadedSession.head).toBe(2);
+    expect(reloadedSession.posts).toHaveLength(2);
+    expect(reloadedSession.members.coordinator.provider).toBe("claude");
+
+    // Deleting index.json triggers automatic rebuild from sessions/*.json
+    fs.unlinkSync(path.join(tempDir, "index.json"));
+    const rebuiltStore = new PackStore(tempDir);
+    const listed = rebuiltStore.listSessions();
+    expect(listed.activeSessionId).toBe("persist-1");
+    expect(listed.sessions).toHaveLength(1);
+    expect(listed.sessions[0].postCount).toBe(2);
+  });
+});
