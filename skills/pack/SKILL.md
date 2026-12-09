@@ -42,7 +42,7 @@ Act as `alpha` when you lead a session. You own the plan, file boundaries, wakeu
 1. Call `pack_session` with `action: "create"`, `title`, `goalTitle`, and `goalLine`.
 2. Open the live Pack Board with `preview_open({ url: boardUrl })`.
 3. Register yourself with `pack_join` using `name: "alpha"`, `role: "alpha"`, your `provider`, your `model`, and your `threadId` and `threadLink` if available.
-4. Call `orchestrator_capabilities` to inspect linked providers and models, then assign each role to a suitable provider and model.
+4. Call `orchestrator_capabilities` to inspect linked providers and models, then assign each role using the model routing rules below.
 
 ### 2. Split file ownership and publish the plan
 
@@ -90,6 +90,30 @@ t3_thread_send({
 - Call `pack_status()` when waking to inspect member states, unread counts, and `head`. Valid member states are `working`, `waiting`, `done`, and `dismissed`.
 - Unblock `[blocked]` posts and update retired workers with `pack_status({ action: "set_state", name, state: "done" })` or `action: "dismiss"`.
 - Merge worktrees, verify the final output, and close the session with `pack_session({ action: "close", sessionId })`.
+
+## Model routing
+
+Apply model selection in this precedence order, where higher entries win:
+
+1. The user's current prompt instructions. If the user names a specific model or provider, honor it exactly.
+2. An optional user preference file at `~/.t3-pack/routing.md`, if it exists.
+3. The default four-tier table below, using only live providers and models returned by `orchestrator_capabilities` and clamping `thought_level` or `effort` to advertised options.
+
+| Tier | Roles | Primary and fallback models |
+| --- | --- | --- |
+| `fast` | Scouts, read-only research, docs, stall monitor. Never primary code building. | `claude-sonnet-5-5` with `effort: "low"`, fallback `gemini-4-hydrogen` with `thought_level: "medium"`. |
+| `workhorse` | Primary implementation, backend, CLI, tests, security tests, and `alpha`. | `gemini-4-neon` with `thought_level: "medium"`, or `"high"` for `alpha`. Fallback `claude-opus-5-5` with `effort: "medium"`, preferred for UI, design, or cross-family review. |
+| `frontier` | Architecture, hard bugs, deep review, and escalation from `workhorse`. | `gemini-4-neon` with `thought_level: "xhigh"`, fallback `claude-opus-5-5` with `effort: "high"` and never `"xhigh"`. |
+| `apex` | Read-only advisor, hardest algorithms, escalation from `frontier`, and final sign-off or veto. One to two turns max. | `claude-fable-5-2` with `effort: "high"`. |
+
+Routing rules:
+
+- Pick the cheapest tier that completes the slice with zero quality degradation.
+- Never assign `fast` tier models such as Sonnet to primary code building.
+- Prefer `gemini-4-neon` for security tests to avoid cyber-safety false positives and for CLI or backend loops. Prefer `claude-opus-5-5` for UI, design, and cross-family code review.
+- Put final review on a different model family than the primary builder when two providers are enabled.
+- Escalate one tier only when a slice fails verification twice or posts `[blocked]`.
+- Adapt the same four tiers to equivalent models advertised by `orchestrator_capabilities` when other models are available.
 
 ## Worker rules
 

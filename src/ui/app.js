@@ -197,16 +197,19 @@
     return svg;
   }
 
-  function createCheckSvg(st) {
-    if (st === "done" || st === "dismissed") {
-      const s = svgEl("svg", { class: "status-icon", viewBox: "0 0 16 16", "aria-hidden": "true" });
+  function createStatusSlot(st, useDotOnly = false) {
+    const slot = el("span", "status-slot", null, { "aria-hidden": "true" });
+    if (!useDotOnly && (st === "done" || st === "dismissed")) {
+      const s = svgEl("svg", { class: "status-icon", viewBox: "0 0 16 16", width: 16, height: 16, "aria-hidden": "true" });
       s.append(
         svgEl("circle", { cx: 8, cy: 8, r: 6.5, fill: "rgba(110,168,110,0.16)", stroke: "#6ea86e", "stroke-width": 1.2 }),
         svgEl("path", { d: "M5.2 8.2L7.1 10.1L11 6", fill: "none", stroke: "#6ea86e", "stroke-width": 1.4, "stroke-linecap": "round", "stroke-linejoin": "round" }),
       );
-      return s;
+      slot.appendChild(s);
+    } else {
+      slot.appendChild(el("span", `status-dot${st === "done" ? " is-done" : st === "working" ? " is-working" : ""}`));
     }
-    return el("span", `status-dot${st === "working" ? " is-working" : ""}`);
+    return slot;
   }
 
   function createSearchSvg() {
@@ -494,11 +497,11 @@
     const deepLink = toT3CodeDeepLink(member.threadLink);
     if (deepLink) {
       const link = el("a", "wolf-pill is-linked", null, { href: deepLink, title: `Open ${label} chat in T3 Code` });
-      link.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "", label), el("span", "pill-arrow", "\u2197"));
+      link.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "wolf-pill-name", label), el("span", "pill-arrow", "\u2197"));
       return link;
     }
     const btn = el("button", `wolf-pill${state.selectedMember === member.name ? " is-selected" : ""}`, null, { type: "button", title: `Inspect ${label}` });
-    btn.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "", label));
+    btn.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "wolf-pill-name", label));
     btn.addEventListener("click", () => { state.selectedMember = state.selectedMember === member.name ? null : member.name; renderView(); });
     return btn;
   }
@@ -531,7 +534,9 @@
       const left = el("div", "collapse-left");
       const allDone = model.doneTasks === model.totalTasks;
       const anyWork = model.taskItems.some((t) => t.state === "working");
-      left.append(createCheckSvg(allDone ? "done" : anyWork ? "working" : "waiting"), el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", "tasks done"));
+      const headText = el("span", "collapse-label-group");
+      headText.append(el("span", "collapse-title", `${model.doneTasks} of ${model.totalTasks}`), el("span", "collapse-sub", "tasks done"));
+      left.append(createStatusSlot(allDone ? "done" : anyWork ? "working" : "waiting"), headText);
       head.append(left, el("span", "chevron", state.tasksOpen ? "\u2303" : "\u2304"));
       head.addEventListener("click", () => { state.tasksOpen = !state.tasksOpen; renderView(); });
       taskCard.appendChild(head);
@@ -545,7 +550,7 @@
           const tText = el("div", "task-text");
           tText.appendChild(el("div", "task-title", item.title));
           if (item.preview) tText.appendChild(el("div", "task-preview", item.preview));
-          tLeft.append(createCheckSvg(item.state), tText);
+          tLeft.append(createStatusSlot(item.state), tText);
           row.append(tLeft, makeWolfPill(item.member, item.state));
           list.appendChild(row);
         }
@@ -568,11 +573,9 @@
         const card = el("section", "card");
         const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(isOpen) });
         const left = el("div", "collapse-left");
-        left.append(
-          el("span", `status-dot${th.allDone ? " is-done" : th.anyWorking ? " is-working" : ""}`),
-          el("span", "collapse-title", th.title),
-          el("span", "collapse-sub", th.allDone ? "Done" : "Active"),
-        );
+        const tLabel = el("span", "collapse-label-group");
+        tLabel.append(el("span", "collapse-title", th.title), el("span", "collapse-sub", th.allDone ? "Done" : "Active"));
+        left.append(createStatusSlot(th.allDone ? "done" : th.anyWorking ? "working" : "waiting", true), tLabel);
         const right = el("div", "collapse-right");
         right.append(createProgressSvg(th.doneCount, th.total), el("span", "", `${th.doneCount}/${th.total}`), el("span", "chevron", isOpen ? "\u2303" : "\u2304"));
         head.append(left, right);
@@ -587,9 +590,9 @@
           if (th.goal) card.appendChild(el("div", "thread-goal", th.goal));
           const list = el("div", "task-list");
           for (const item of th.items) {
-            const row = el("div", "task-row");
+            const row = el("div", "task-row is-compact");
             const tLeft = el("div", "task-left");
-            tLeft.append(createCheckSvg(item.state), el("div", "task-title is-muted", item.title));
+            tLeft.append(createStatusSlot(item.state), el("div", "task-title is-muted", item.title));
             row.append(tLeft, makeWolfPill(item.member, item.state));
             list.appendChild(row);
           }
@@ -802,19 +805,74 @@
     if (state.playTimer) { clearInterval(state.playTimer); state.playTimer = null; }
   }
 
-  function hexPoints(cx, cy, r) {
-    const pts = [];
-    for (let i = 0; i < 6; i += 1) {
-      const a = (Math.PI / 3) * i;
-      pts.push(`${(cx + r * Math.cos(a)).toFixed(1)},${(cy + r * Math.sin(a)).toFixed(1)}`);
-    }
-    return pts.join(" ");
+  function rectAnchor(box, target, pad = 2) {
+    const dx = target.cx - box.cx;
+    const dy = target.cy - box.cy;
+    const dist = Math.hypot(dx, dy) || 1;
+    const scale = 1 / Math.max(Math.abs(dx) / (box.w / 2), Math.abs(dy) / (box.h / 2));
+    return {
+      x: box.cx + dx * scale + (dx / dist) * pad,
+      y: box.cy + dy * scale + (dy / dist) * pad,
+    };
+  }
+
+  function curvePath(a, b, offset) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const mx = (a.x + b.x) / 2 - (dy / dist) * offset;
+    const my = (a.y + b.y) / 2 + (dx / dist) * offset;
+    return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
   }
 
   function renderPackSubView(stage, session, postsUpTo, isAtHead) {
     const model = buildThreadsModel(session, postsUpTo, isAtHead);
     const threads = model.threads.slice(0, 6);
-    const svg = svgEl("svg", { class: "graph-svg", viewBox: "0 0 680 390", role: "img", "aria-label": "Pack territory graph" });
+    const svgW = 760;
+    const cardW = 316;
+    const gapX = 68;
+    const gapY = 74;
+    const alphaW = 224;
+    const alphaH = 128;
+
+    const cardHeight = (th) => (th.items.length > 3 ? 204 : 152);
+    const topThreads = threads.slice(0, 2);
+    const bottomThreads = threads.slice(2);
+    const topRowH = topThreads.length > 0 ? Math.max(...topThreads.map(cardHeight)) : 0;
+    const topY = 20;
+    const alphaY = topThreads.length > 0 ? topY + topRowH + gapY : 28;
+
+    const boxes = new Map();
+    const alphaBox = { id: "__alpha__", x: (svgW - alphaW) / 2, y: alphaY, w: alphaW, h: alphaH, cx: svgW / 2, cy: alphaY + alphaH / 2 };
+    boxes.set("__alpha__", alphaBox);
+
+    const placeRow = (rowThreads, startY) => {
+      const n = rowThreads.length;
+      const totalW = n * cardW + (n - 1) * gapX;
+      const startX = (svgW - totalW) / 2;
+      let maxH = 0;
+      rowThreads.forEach((th, idx) => {
+        const h = cardHeight(th);
+        if (h > maxH) maxH = h;
+        const x = startX + idx * (cardW + gapX);
+        boxes.set(th.id, { id: th.id, x, y: startY, w: cardW, h, cx: x + cardW / 2, cy: startY + h / 2 });
+      });
+      return maxH;
+    };
+
+    if (topThreads.length > 0) placeRow(topThreads, topY);
+    let bottomY = alphaY + alphaH + 24;
+    if (bottomThreads.length > 0) {
+      let curY = alphaY + alphaH + gapY;
+      for (let i = 0; i < bottomThreads.length; i += 2) {
+        const rowH = placeRow(bottomThreads.slice(i, i + 2), curY);
+        curY += rowH + 36;
+      }
+      bottomY = curY - 12;
+    }
+
+    const svgH = Math.max(360, bottomY);
+    const svg = svgEl("svg", { class: "graph-svg", viewBox: `0 0 ${svgW} ${svgH}`, role: "img", "aria-label": "Pack territory graph" });
 
     const defs = svgEl("defs");
     const waitMk = svgEl("marker", { id: "wait-arrow", viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 6, markerHeight: 6, orient: "auto" });
@@ -822,104 +880,122 @@
     defs.appendChild(waitMk);
     svg.appendChild(defs);
 
-    const r = 98;
-    const alphaPos = { x: 340, y: threads.length > 2 ? 200 : 272 };
-    const slots = threads.length === 1
-      ? [[340, 114]]
-      : threads.length === 2
-        ? [[190, 146], [490, 146]]
-        : threads.length === 3
-          ? [[154, 120], [526, 120], [340, 74]]
-          : [[154, 110], [526, 110], [154, 290], [526, 290], [340, 66], [340, 330]];
+    const memberBoxId = new Map();
+    if (model.alpha) memberBoxId.set(model.alpha.name, "__alpha__");
+    for (const th of threads) for (const it of th.items) memberBoxId.set(it.name, th.id);
 
-    const threadCenter = new Map();
-    const memberTerritory = new Map();
-    if (model.alpha) memberTerritory.set(model.alpha.name, alphaPos);
-    threads.forEach((th, idx) => {
-      const [tx, ty] = slots[idx] || [340, 110];
-      threadCenter.set(th.id, { x: tx, y: ty });
-      for (const it of th.items) memberTerritory.set(it.name, { x: tx, y: ty });
-    });
+    // Collect "Message just sent" edges and "Waiting on" edges; curve apart if both share a pair
+    const sentPairs = [];
+    const waitPairs = [];
+    const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+    const sentKeys = new Set();
+    const waitKeys = new Set();
 
-    // Determine "Message just sent" edge (latest post in postsUpTo) and "Waiting on" edges
-    const edgesG = svgEl("g");
     const lastPost = postsUpTo[postsUpTo.length - 1];
     if (lastPost) {
-      const fromPt = memberTerritory.get(lastPost.agent) || alphaPos;
-      const targets = lastPost.broadcast ? threads.map((t) => threadCenter.get(t.id)) : (lastPost.mentions || []).map((n) => memberTerritory.get(n)).filter(Boolean);
-      for (const toPt of targets) {
-        if (toPt && (toPt.x !== fromPt.x || toPt.y !== fromPt.y)) {
-          edgesG.appendChild(svgEl("line", { class: "edge-sent", x1: fromPt.x, y1: fromPt.y, x2: toPt.x, y2: toPt.y }));
+      const fromId = memberBoxId.get(lastPost.agent) || "__alpha__";
+      const targetIds = lastPost.broadcast
+        ? threads.map((t) => t.id)
+        : [...new Set((lastPost.mentions || []).map((n) => memberBoxId.get(n)).filter(Boolean))];
+      for (const toId of targetIds) {
+        if (toId && toId !== fromId && boxes.has(fromId) && boxes.has(toId)) {
+          sentPairs.push([fromId, toId]);
+          sentKeys.add(pairKey(fromId, toId));
         }
       }
     }
     for (const th of threads) {
       if (th.anyWorking) {
-        const toPt = threadCenter.get(th.id);
-        const dx = toPt.x - alphaPos.x;
-        const dy = toPt.y - alphaPos.y;
-        const d = Math.hypot(dx, dy) || 1;
-        edgesG.appendChild(svgEl("line", {
-          class: "edge-wait",
-          x1: (alphaPos.x + (dx / d) * 86).toFixed(1),
-          y1: (alphaPos.y + (dy / d) * 86).toFixed(1),
-          x2: (toPt.x - (dx / d) * 90).toFixed(1),
-          y2: (toPt.y - (dy / d) * 90).toFixed(1),
-          "marker-end": "url(#wait-arrow)",
-        }));
+        waitPairs.push(["__alpha__", th.id]);
+        waitKeys.add(pairKey("__alpha__", th.id));
       }
+    }
+
+    const edgesG = svgEl("g");
+    for (const [fromId, toId] of sentPairs) {
+      const a = boxes.get(fromId);
+      const b = boxes.get(toId);
+      const shared = waitKeys.has(pairKey(fromId, toId));
+      const p1 = rectAnchor(a, b, 2);
+      const p2 = rectAnchor(b, a, 2);
+      edgesG.appendChild(svgEl("path", { class: "edge-sent", d: curvePath(p1, p2, shared ? -12 : 0) }));
+    }
+    for (const [fromId, toId] of waitPairs) {
+      const a = boxes.get(fromId);
+      const b = boxes.get(toId);
+      const shared = sentKeys.has(pairKey(fromId, toId));
+      const p1 = rectAnchor(a, b, 2);
+      const p2 = rectAnchor(b, a, 7);
+      edgesG.appendChild(svgEl("path", { class: "edge-wait", d: curvePath(p1, p2, shared ? 12 : 0), "marker-end": "url(#wait-arrow)" }));
     }
     svg.appendChild(edgesG);
 
-    // Draw Thread territory hexagons
+    // Draw Thread territory rounded cards
     for (const th of threads) {
-      const { x, y } = threadCenter.get(th.id);
+      const b = boxes.get(th.id);
       const g = svgEl("g");
-      const polyCls = `hex-poly${th.allDone ? " is-done" : th.anyWorking ? " is-working" : ""}`;
-      g.appendChild(svgEl("polygon", { class: polyCls, points: hexPoints(x, y, r) }));
+      const cardCls = `territory-card${th.allDone ? " is-done" : th.anyWorking ? " is-working" : ""}`;
+      g.appendChild(svgEl("rect", { class: cardCls, x: b.x, y: b.y, width: b.w, height: b.h, rx: 14 }));
 
-      const tTitle = svgEl("text", { class: "hex-title", x, y: y - 54 });
-      tTitle.textContent = truncate(th.title, 20);
-      const tSub = svgEl("text", { class: "hex-sub", x, y: y - 38 });
+      const tTitle = svgEl("text", { class: "territory-title", x: b.cx, y: b.y + 26 });
+      tTitle.textContent = truncate(th.title, 30);
+      const titleTip = svgEl("title");
+      titleTip.textContent = th.title;
+      tTitle.appendChild(titleTip);
+
+      const tSub = svgEl("text", { class: "territory-sub", x: b.cx, y: b.y + 44 });
       tSub.textContent = `${th.doneCount}/${th.total}`;
       g.append(tTitle, tSub);
 
-      const shown = th.items.slice(0, 5);
+      const shown = th.items.slice(0, 6);
+      const colStep = 94;
       shown.forEach((it, idx) => {
         const row = idx < 3 ? 0 : 1;
         const colsInRow = row === 0 ? Math.min(shown.length, 3) : shown.length - 3;
         const col = row === 0 ? idx : idx - 3;
-        const wx = x + (col - (colsInRow - 1) / 2) * 48;
-        const wy = y - 6 + row * 42;
+        const wx = b.cx + (col - (colsInRow - 1) / 2) * colStep;
+        const wy = b.y + 82 + row * 56;
+        const fullName = displayName(it.name, it.member.role);
+
         const clickG = svgEl("g", { class: "hex-click", role: "button", tabindex: "0" });
-        const sprite = createWolfSvg(it.name, it.member.role, it.state, 36, 24);
-        sprite.setAttribute("x", String(wx - 18));
-        sprite.setAttribute("y", String(wy - 14));
-        const lbl = svgEl("text", { class: `hex-wolf-label${it.state === "working" ? " is-active" : ""}`, x: wx, y: wy + 18 });
-        lbl.textContent = truncate(displayName(it.name, it.member.role), 10);
+        const tip = svgEl("title");
+        tip.textContent = `${fullName} (${it.state})`;
+        clickG.appendChild(tip);
+        const sprite = createWolfSvg(it.name, it.member.role, it.state, 42, 28);
+        sprite.setAttribute("x", String(wx - 21));
+        sprite.setAttribute("y", String(wy - 16));
+        const lbl = svgEl("text", { class: `territory-wolf-label${it.state === "working" ? " is-active" : ""}`, x: wx, y: wy + 25 });
+        lbl.textContent = truncate(fullName, 11);
         clickG.append(sprite, lbl);
         clickG.addEventListener("click", () => { state.selectedMember = it.name; renderView(); });
         g.appendChild(clickG);
       });
-      if (th.items.length > 5) {
-        const more = svgEl("text", { class: "hex-sub", x: x + 44, y: y + 34 });
-        more.textContent = `+${th.items.length - 5}`;
+      if (th.items.length > 6) {
+        const more = svgEl("text", { class: "territory-sub", x: b.x + b.w - 22, y: b.y + b.h - 12 });
+        more.textContent = `+${th.items.length - 6}`;
         g.appendChild(more);
       }
       svg.appendChild(g);
     }
 
-    // Draw central Alpha territory hexagon
+    // Draw central Alpha rounded territory card
     const ag = svgEl("g", { class: "hex-click", role: "button", tabindex: "0" });
     const allDone = model.totalTasks > 0 && model.doneTasks === model.totalTasks;
     const alphaSt = model.alpha ? getStateAtSeq(model.alpha, postsUpTo, isAtHead) : "working";
-    ag.appendChild(svgEl("polygon", { class: `hex-poly${allDone ? " is-done" : alphaSt === "working" ? " is-working" : ""}`, points: hexPoints(alphaPos.x, alphaPos.y, r) }));
+    ag.appendChild(svgEl("rect", {
+      class: `territory-card is-alpha${allDone ? " is-done" : alphaSt === "working" ? " is-working" : ""}`,
+      x: alphaBox.x,
+      y: alphaBox.y,
+      width: alphaBox.w,
+      height: alphaBox.h,
+      rx: 14,
+    }));
     const alphaSprite = createWolfSvg(model.alpha?.name || "alpha", "alpha", alphaSt, 60, 40);
-    alphaSprite.setAttribute("x", String(alphaPos.x - 30));
-    alphaSprite.setAttribute("y", String(alphaPos.y - 28));
-    const aTitle = svgEl("text", { class: "hex-title", x: alphaPos.x, y: alphaPos.y + 30 });
+    alphaSprite.setAttribute("x", String(alphaBox.cx - 30));
+    alphaSprite.setAttribute("y", String(alphaBox.y + 18));
+    const aTitle = svgEl("text", { class: "territory-title", x: alphaBox.cx, y: alphaBox.y + 82 });
     aTitle.textContent = "Alpha";
-    const aSub = svgEl("text", { class: "hex-sub", x: alphaPos.x, y: alphaPos.y + 46 });
+    const aSub = svgEl("text", { class: "territory-sub", x: alphaBox.cx, y: alphaBox.y + 100 });
     aSub.textContent = `${model.doneTasks} of ${model.totalTasks} done`;
     ag.append(alphaSprite, aTitle, aSub);
     if (model.alpha) ag.addEventListener("click", () => { state.selectedMember = model.alpha.name; renderView(); });
@@ -970,8 +1046,8 @@
     const visibleWorkers = allWorkers.filter((m) => !state.hideInactive || !isRetired(getStateAtSeq(m, postsUpTo, isAtHead)));
     const cols = Math.min(Math.max(visibleWorkers.length, 1), 4);
     const rowsCount = Math.ceil(visibleWorkers.length / cols);
-    const svgW = 700;
-    const svgH = Math.max(250, 120 + rowsCount * 68);
+    const svgW = 760;
+    const svgH = Math.max(270, 146 + rowsCount * 82);
     const svg = svgEl("svg", { class: "graph-svg", viewBox: `0 0 ${svgW} ${svgH}`, role: "img", "aria-label": "Mentions communication graph" });
 
     const defs = svgEl("defs");
@@ -980,19 +1056,19 @@
     defs.appendChild(mk);
     svg.appendChild(defs);
 
-    const pillW = 122;
-    const pillH = 28;
+    const pillW = 142;
+    const pillH = 30;
     const pos = new Map();
-    if (alpha) pos.set(alpha.name, { x: svgW / 2, y: 42, w: 132, h: 32, member: alpha, alpha: true });
+    if (alpha) pos.set(alpha.name, { x: svgW / 2, y: 44, w: 146, h: 34, member: alpha, alpha: true });
 
-    const colGap = 156;
+    const colGap = 180;
     visibleWorkers.forEach((w, idx) => {
       const rIdx = Math.floor(idx / cols);
       const cIdx = idx % cols;
       const countInRow = Math.min(cols, visibleWorkers.length - rIdx * cols);
       const startX = svgW / 2 - ((countInRow - 1) * colGap) / 2;
-      const stagger = cIdx % 2 === 1 ? 12 : 0;
-      pos.set(w.name, { x: startX + cIdx * colGap, y: 120 + rIdx * 66 + stagger, w: pillW, h: pillH, member: w, alpha: false });
+      const stagger = cIdx % 2 === 1 ? 14 : 0;
+      pos.set(w.name, { x: startX + cIdx * colGap, y: 132 + rIdx * 80 + stagger, w: pillW, h: pillH, member: w, alpha: false });
     });
 
     // Draw edges
@@ -1003,19 +1079,10 @@
         const a = pos.get(from);
         const b = pos.get(to);
         if (!a || !b) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.hypot(dx, dy) || 1;
-        const ux = dx / dist;
-        const uy = dy / dist;
-        const sx = a.x + ux * (a.w / 2 - 4);
-        const sy = a.y + uy * (a.h / 2 + 1);
-        const ex = b.x - ux * (b.w / 2 + 2);
-        const ey = b.y - uy * (b.h / 2 + 3);
+        const p1 = rectAnchor({ cx: a.x, cy: a.y, w: a.w, h: a.h }, { cx: b.x, cy: b.y }, 2);
+        const p2 = rectAnchor({ cx: b.x, cy: b.y, w: b.w, h: b.h }, { cx: a.x, cy: a.y }, 5);
         const bend = map.has(`${to}->${from}`) ? 24 : 14;
-        const mx = (sx + ex) / 2 - uy * bend;
-        const my = (sy + ey) / 2 + ux * bend;
-        const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        const d = curvePath(p1, p2, bend);
         edgesLayer.appendChild(svgEl("path", {
           class: isAll ? "m-edge is-all" : "m-edge",
           d,
@@ -1023,9 +1090,15 @@
           "marker-end": "url(#m-arrow)",
         }));
         if (!isAll && count >= 2) {
-          const lx = (0.25 * sx + 0.5 * mx + 0.25 * ex).toFixed(1);
-          const ly = (0.25 * sy + 0.5 * my + 0.25 * ey).toFixed(1);
-          const lbl = svgEl("text", { class: "m-edge-count", x: lx, y: ly });
+          const dx = p2.x - p1.x;
+          const dy = p2.y - p1.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          const mx = (p1.x + p2.x) / 2 - (dy / dist) * bend;
+          const my = (p1.y + p2.y) / 2 + (dx / dist) * bend;
+          const lx = 0.25 * p1.x + 0.5 * mx + 0.25 * p2.x;
+          const ly = 0.25 * p1.y + 0.5 * my + 0.25 * p2.y;
+          edgesLayer.appendChild(svgEl("rect", { class: "m-edge-bg", x: (lx - 9).toFixed(1), y: (ly - 7).toFixed(1), width: 18, height: 14, rx: 4 }));
+          const lbl = svgEl("text", { class: "m-edge-count", x: lx.toFixed(1), y: (ly + 3.5).toFixed(1) });
           lbl.textContent = String(count);
           edgesLayer.appendChild(lbl);
         }
@@ -1042,7 +1115,11 @@
       const st = getStateAtSeq(m, postsUpTo, isAtHead);
       const inactive = isRetired(st);
       const unmentioned = postedNoMention.has(mName);
+      const fullName = displayName(m.name, m.role);
       const g = svgEl("g", { class: "hex-click", role: "button", tabindex: "0" });
+      const tip = svgEl("title");
+      tip.textContent = `${fullName} (${st})`;
+      g.appendChild(tip);
       g.appendChild(svgEl("rect", {
         class: `m-pill${n.alpha ? " is-alpha" : ""}${unmentioned ? " is-unmentioned" : ""}${inactive && !n.alpha ? " is-inactive" : ""}`,
         x: (n.x - n.w / 2).toFixed(1),
@@ -1052,10 +1129,10 @@
         rx: n.h / 2,
       }));
       const sprite = createWolfSvg(m.name, m.role, st, n.alpha ? 27 : 21, n.alpha ? 18 : 14);
-      sprite.setAttribute("x", String(n.x - n.w / 2 + 8));
+      sprite.setAttribute("x", String(n.x - n.w / 2 + 10));
       sprite.setAttribute("y", String(n.y - (n.alpha ? 9 : 7)));
-      const txt = svgEl("text", { class: `m-pill-text${inactive && !n.alpha ? " is-inactive" : ""}`, x: n.x - n.w / 2 + (n.alpha ? 40 : 34), y: n.y + 4 });
-      txt.textContent = truncate(displayName(m.name, m.role), 11);
+      const txt = svgEl("text", { class: `m-pill-text${inactive && !n.alpha ? " is-inactive" : ""}`, x: n.x - n.w / 2 + (n.alpha ? 44 : 38), y: n.y + 4 });
+      txt.textContent = truncate(fullName, 12);
       g.append(sprite, txt);
 
       const bCount = broadcastsBy.get(mName) || 0;

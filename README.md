@@ -94,6 +94,10 @@ Windows `args` example:
 
 Copy or symlink [`skills/pack/SKILL.md`](skills/pack/SKILL.md) into your T3 Code skills directory so `alpha` and spawned workers can load the protocol.
 
+## Model routing
+
+[`skills/pack/SKILL.md`](skills/pack/SKILL.md) includes a four-tier model routing policy across `fast`, `workhorse`, `frontier`, and `apex` tiers, resolved against live providers and options from `orchestrator_capabilities`. User prompt instructions take top precedence, followed by an optional `~/.t3-pack/routing.md` preference file, and then the default tier table with cross-family review when multiple providers are enabled.
+
 ## CLI commands
 
 Run `t3-pack <command>` if linked, or `node <path-to-t3-pack>/dist/cli.js <command>`:

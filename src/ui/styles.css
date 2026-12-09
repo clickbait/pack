@@ -179,11 +179,12 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 .collapse-head:hover { background: rgba(255, 255, 255, 0.02); }
-.collapse-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.collapse-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; color: var(--muted); font-size: 12px; }
-.collapse-title { font-size: 13px; font-weight: 700; color: var(--text); }
-.collapse-sub { font-size: 12.5px; color: var(--muted); font-weight: 400; }
-.chevron { font-size: 11px; color: var(--faint); }
+.collapse-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.collapse-label-group { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+.collapse-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.collapse-title { font-size: 13px; line-height: 18px; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collapse-sub { font-size: 12.5px; line-height: 18px; color: var(--muted); font-weight: 400; white-space: nowrap; }
+.chevron { font-size: 11px; color: var(--faint); width: 12px; text-align: center; }
 
 .task-list { border-top: 1px solid var(--border); }
 
@@ -195,15 +196,25 @@ button, input, select { font: inherit; color: inherit; }
   padding: 9px 14px;
 }
 
-.task-row + .task-row { border-top: 1px solid rgba(255, 255, 255, 0.04); }
-.task-left { display: flex; align-items: flex-start; gap: 9px; min-width: 0; flex: 1 1 auto; }
+.task-row.is-compact { padding: 7px 14px; }
+.task-row + .task-row { border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.task-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1 1 auto; }
 .task-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.task-title { font-size: 12.5px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-title { font-size: 12.5px; line-height: 18px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-title.is-muted { font-weight: 400; color: var(--muted); }
-.task-preview { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-preview { font-size: 12px; line-height: 17px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.status-icon { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
+.status-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+}
+
+.status-icon { display: block; width: 16px; height: 16px; flex-shrink: 0; }
+.status-dot { display: block; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
 .status-dot.is-done { background: var(--green); }
 .status-dot.is-working { background: var(--amber); }
 
@@ -211,6 +222,7 @@ button, input, select { font: inherit; color: inherit; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 176px;
   padding: 3px 9px 3px 6px;
   border-radius: 999px;
   background: var(--pill);
@@ -222,17 +234,18 @@ button, input, select { font: inherit; color: inherit; }
   cursor: pointer;
 }
 
+.wolf-pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wolf-pill:hover, .wolf-pill.is-selected { background: var(--raised); border-color: var(--border-strong); }
-.pill-arrow { font-size: 10.5px; color: var(--faint); }
+.pill-arrow { font-size: 10.5px; color: var(--faint); flex-shrink: 0; }
 .wolf-pill:hover .pill-arrow { color: var(--text); }
 
 .more-btn {
   display: block;
   width: 100%;
-  padding: 8px 14px;
+  padding: 8px 14px 8px 42px;
   background: transparent;
   border: none;
-  border-top: 1px solid rgba(255, 255, 255, 0.04);
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
   text-align: left;
   font-size: 12px;
   color: var(--muted);
@@ -241,7 +254,7 @@ button, input, select { font: inherit; color: inherit; }
 
 .more-btn:hover { color: var(--text); }
 
-.thread-goal { padding: 0 14px 10px 30px; font-size: 12.5px; color: var(--muted); }
+.thread-goal { padding: 0 14px 10px 42px; font-size: 12.5px; color: var(--muted); }
 .progress-svg { display: block; flex-shrink: 0; }
 
 /* Search & Filter Toolbar (Board + Members) */
@@ -633,14 +646,15 @@ button, input, select { font: inherit; color: inherit; }
 .graph-stage { width: 100%; overflow-x: auto; }
 .graph-svg { display: block; width: 100%; height: auto; }
 
-/* Pack Territory Polygons */
-.hex-poly { fill: #121514; stroke: var(--border-strong); stroke-width: 1.5; }
-.hex-poly.is-done { stroke: var(--green); }
-.hex-poly.is-working { stroke: var(--amber); }
-.hex-title { fill: var(--text); font: 700 12px var(--sans); text-anchor: middle; }
-.hex-sub { fill: var(--muted); font: 11px var(--sans); text-anchor: middle; }
-.hex-wolf-label { fill: var(--faint); font: 9.5px var(--sans); text-anchor: middle; }
-.hex-wolf-label.is-active { fill: var(--muted); }
+/* Pack Territory Rounded Cards */
+.territory-card { fill: #101215; stroke: var(--border-strong); stroke-width: 1.4; }
+.territory-card.is-alpha { fill: #121316; }
+.territory-card.is-done { stroke: var(--green); }
+.territory-card.is-working { stroke: var(--amber); }
+.territory-title { fill: var(--text); font: 700 12.5px var(--sans); text-anchor: middle; }
+.territory-sub { fill: var(--muted); font: 11px var(--mono); text-anchor: middle; }
+.territory-wolf-label { fill: var(--faint); font: 10px var(--sans); text-anchor: middle; }
+.territory-wolf-label.is-active { fill: var(--muted); }
 .hex-click { cursor: pointer; }
 
 .edge-sent { fill: none; stroke: var(--blue); stroke-width: 1.8; }
@@ -649,6 +663,7 @@ button, input, select { font: inherit; color: inherit; }
 /* Mentions Graph Pill Nodes & Edges */
 .m-edge { fill: none; stroke: rgba(255, 255, 255, 0.28); }
 .m-edge.is-all { stroke: rgba(255, 255, 255, 0.16); stroke-dasharray: 4 3; }
+.m-edge-bg { fill: var(--bg); stroke: var(--border); stroke-width: 1; }
 .m-edge-count { fill: var(--muted); font: 10px var(--mono); text-anchor: middle; }
 
 .m-pill { fill: #0d0e11; stroke: rgba(255, 255, 255, 0.18); stroke-width: 1; }
