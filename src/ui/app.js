@@ -67,6 +67,7 @@
     boardVisibleLimit: 80,
     expandAll: false,
     tasksOpen: true,
+    decisionsOpen: true,
     showAllTasks: false,
     openThreads: new Set(),
     threadsInitFor: null,
@@ -364,14 +365,19 @@
   const KIND_FILTERS = [["all", "All"], ["brief", "Briefs"], ["done", "Done"], ["blocker", "Blockers"], ["decision", "Decisions"], ["review", "Reviews"]];
   const kindMatches = (p, filter) => filter === "all" || p.kind === filter || (filter === "blocker" && p.kind === "stall") || (filter === "decision" && p.kind === "proposal");
 
-  // A decision thread is rooted at a [proposal] post or at the post a [decision] replies to.
-  // Options are the other replies to that root; the first [decision] reply closes it.
+  // Decision threads: a [proposal] opens one, replies are options, a [decision] reply closes it.
+  // Standalone [decision] posts (or amendments replying to another [decision]) stand as their own entry.
   function getDecisionThreads(posts) {
     const bySeq = new Map(posts.map((p) => [p.seq, p]));
     const roots = new Set();
+    const standalone = [];
     for (const p of posts) {
       if (p.kind === "proposal") roots.add(p.seq);
-      else if (p.kind === "decision" && bySeq.has(p.replyTo)) roots.add(p.replyTo);
+      else if (p.kind === "decision") {
+        const parent = bySeq.get(p.replyTo);
+        if (parent && parent.kind !== "decision") roots.add(parent.seq);
+        else standalone.push(p);
+      }
     }
     const threads = [];
     for (const seq of roots) {
@@ -379,10 +385,14 @@
       const decision = replies.find((p) => p.kind === "decision") || null;
       threads.push({ root: bySeq.get(seq), options: replies.filter((p) => p !== decision && p.kind !== "decision"), decision });
     }
-    // Open questions first, then newest.
-    return threads.sort((a, b) => Number(Boolean(a.decision)) - Number(Boolean(b.decision)) || b.root.seq - a.root.seq);
+    for (const d of standalone) threads.push({ root: d, options: [], decision: d });
+    return threads.sort((a, b) => Number(Boolean(a.decision)) - Number(Boolean(b.decision)) || (b.decision || b.root).seq - (a.decision || a.root).seq);
   }
   const oneLine = (s, n) => truncate(String(s || "").replace(/\s+/g, " ").trim(), n);
+  const cleanDecisionSummary = (raw) => {
+    const first = String(raw || "").split(/\r?\n/)[0].replace(/^(?:@[a-zA-Z0-9_-]+\s+|\[(?:proposal|decision)\]\s*)+/gi, "").trim();
+    return oneLine(first || raw, 120);
+  };
 
   function formatRelative(raw) {
     const t = Date.parse(String(raw || ""));
@@ -949,9 +959,6 @@
       container.appendChild(banner);
     }
 
-    const decisionThreads = getDecisionThreads(posts).slice(0, 5);
-    if (decisionThreads.length > 0) container.appendChild(buildDecisionsCard(decisionThreads, model));
-
     const postCounts = new Map();
     for (const p of posts) {
       if (typeof p.taskId !== "string" || !p.taskId) continue;
@@ -1056,6 +1063,9 @@
       container.appendChild(taskCard);
     }
 
+    const decisionThreads = getDecisionThreads(posts).slice(0, 5);
+    if (decisionThreads.length > 0) container.appendChild(buildDecisionsCard(decisionThreads, model));
+
     // Workstreams: plan threads joined with Kanban cards by workstream name or assigned thread members.
     const lc = (v) => String(v || "").toLowerCase();
     const planKeys = new Set();
@@ -1136,32 +1146,53 @@
     if (inspected) container.appendChild(buildMemberInspector(inspected));
   }
 
-  function decisionRow(p, model, label, cls) {
-    const row = el("div", `blocker-row ${cls}`, null, { role: "button", tabindex: "0", title: `Jump to #${p.seq} in Board` });
-    row.append(
-      el("span", "meta-mono", `#${p.seq}`),
-      el("span", `kind-badge is-${label === "OPTION" ? "message" : p.kind}`, label),
-      el("span", "blocker-agent", `@${displayName(p.agent, model.membersMap.get(p.agent)?.role)}`),
-      el("span", "blocker-text", oneLine(p.text, 160)),
-    );
-    activatable(row, () => jumpToPost(p.seq));
-    return row;
-  }
-
   function buildDecisionsCard(threads, model) {
-    const card = el("section", "card decision-card");
+    const card = el("section", "card");
     const open = threads.filter((t) => !t.decision).length;
-    const head = el("div", "blocker-head");
-    head.appendChild(el("span", "decision-title", open > 0 ? `Decisions · ${open} open` : "Decisions"));
+    const head = el("button", "collapse-head", null, { type: "button", "aria-expanded": String(state.decisionsOpen) });
+    const left = el("div", "collapse-left");
+    const headText = el("span", "collapse-label-group");
+    headText.append(
+      el("span", "collapse-title", "Decisions"),
+      el("span", "collapse-sub", open > 0 ? `${open} open` : `${threads.length} decided`),
+    );
+    left.append(createStatusSlot(open > 0 ? "working" : "done"), headText);
+    head.append(left, el("span", "chevron", state.decisionsOpen ? "⌃" : "⌄"));
+    head.addEventListener("click", () => { state.decisionsOpen = !state.decisionsOpen; renderView(); });
     card.appendChild(head);
-    for (const t of threads) {
-      const group = el("div", `decision-group${t.decision ? " is-decided" : ""}`);
-      group.appendChild(decisionRow(t.root, model, t.root.kind === "proposal" ? "PROPOSAL" : "QUESTION", "decision-root"));
-      for (const o of t.options) group.appendChild(decisionRow(o, model, "OPTION", "decision-option"));
-      group.appendChild(t.decision
-        ? decisionRow(t.decision, model, "DECIDED", "decision-chosen")
-        : el("div", "decision-pending", "Waiting for a [decision] reply"));
-      card.appendChild(group);
+
+    if (state.decisionsOpen) {
+      const list = el("div", "task-list");
+      for (const t of threads) {
+        const lead = t.decision || t.root;
+        const decided = Boolean(t.decision);
+        const summary = cleanDecisionSummary(lead.text);
+        const row = el("div", "task-row is-clickable", null, { role: "button", tabindex: "0", title: `Jump to #${lead.seq} in Board` });
+        activatable(row, () => jumpToPost(lead.seq));
+
+        const rLeft = el("div", "task-left");
+        const line = el("div", "task-line");
+        line.append(
+          el("span", "kb-id", `#${lead.seq}`),
+          el("span", "task-title", summary, { title: summary }),
+          el("span", `task-cue ${decided ? "is-done" : "is-in_progress"}`, decided ? "Decided" : "Open"),
+        );
+        rLeft.append(createStatusSlot(decided ? "done" : "working"), line);
+        row.appendChild(rLeft);
+
+        const right = el("div", "task-right");
+        if (t.options.length > 0) {
+          const tip = t.options.map((o) => `#${o.seq} @${o.agent}`).join("\n");
+          right.appendChild(el("span", "meta-mono", `${t.options.length} ${t.options.length === 1 ? "option" : "options"}`, { title: tip }));
+        }
+        const m = model.membersMap.get(lead.agent);
+        const pill = m ? makeWolfPill(m, memberStateLabel(m, model.blockedSet)) : el("span", "meta-mono", `@${lead.agent}`);
+        pill.addEventListener("click", (e) => e.stopPropagation());
+        right.appendChild(pill);
+        row.appendChild(right);
+        list.appendChild(row);
+      }
+      card.appendChild(list);
     }
     return card;
   }

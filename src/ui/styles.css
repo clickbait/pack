@@ -228,14 +228,6 @@ button.stat-cell:hover { background: var(--surface-elevated); }
 .blocker-row:hover { background: var(--surface-elevated); }
 .blocker-agent { font-weight: 600; color: var(--text); white-space: nowrap; }
 .blocker-text { flex: 1 1 auto; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.decision-card { border-left: 2px solid var(--accent); padding: 8px 6px 6px; }
-.decision-title { font-size: 12.5px; font-weight: 600; color: var(--accent); }
-.decision-group { padding: 2px 0 6px; }
-.decision-group + .decision-group { border-top: 1px solid var(--border); padding-top: 6px; }
-.decision-group.is-decided .decision-root .blocker-text, .decision-group.is-decided .decision-option .blocker-text { opacity: 0.7; }
-.decision-option, .decision-chosen, .decision-pending { padding-left: 28px; }
-.decision-chosen .blocker-text { color: var(--text); }
-.decision-pending { font: 500 10.5px/20px var(--mono); color: var(--amber); }
 
 /* Threads and task rows */
 .collapse-head { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 14px; background: transparent; border: none; text-align: left; cursor: pointer; transition: background-color 0.15s var(--ease); }
