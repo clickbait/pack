@@ -360,8 +360,11 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).toContain("EventSource");
     expect(jsText).toContain("/api/sessions");
     expect(jsText).toContain("session_updated");
+    expect(jsText).toContain("toT3CodeDeepLink");
     expect(jsText).toContain("t3-thread:\\/\\/v2\\/");
-    expect(jsText).toContain("validateThreadLink");
+    expect(jsText).toContain("t3code:\\/\\/threads\\/");
+    expect(jsText).toContain("`t3code://threads/${envId}/${threadId}`");
+    expect(jsText).toContain("Open chat");
     expect(jsText).toContain("buildMemberInspector");
     expect(jsText).toContain("Copy link");
     expect(jsText).toContain("View mentions");
@@ -378,11 +381,14 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(jsText).toContain("alpha");
     expect(jsText).toContain("crispEdges");
     expect(jsText).toContain("0 0 24 16");
-    // No raw anchor href navigation to t3-thread:// (avoids OS protocol popup in Preview Panel)
+    // Every href in app.js must strictly use the validated deepLink (never raw t3-thread:// or arbitrary URLs)
+    const hrefAssignments = jsText.match(/href\s*:\s*[^,}\n]+/g) ?? [];
+    expect(hrefAssignments.length).toBeGreaterThanOrEqual(3);
+    for (const assign of hrefAssignments) {
+      expect(assign).toBe("href: deepLink");
+    }
+    expect(jsText).not.toMatch(/href\s*[:=]\s*["'`]t3-thread:\/\//);
     expect(jsText).not.toMatch(/setAttribute\s*\(\s*["']href["']/);
-    expect(jsText).not.toMatch(/href\s*:\s*/);
-    expect(jsText).not.toMatch(/\.href\s*=/);
-    expect(jsText).not.toMatch(/el\(\s*["']a["']/);
     // Strict DOM safety, zero inline styles, and read-only board checks
     expect(jsText).not.toContain("innerHTML");
     expect(jsText).not.toContain("outerHTML");
@@ -406,6 +412,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       );
       expect(docText).toContain("alpha");
       expect(docText).toContain("t3-thread://v2/");
+      expect(docText).toContain("t3code://threads/");
     }
 
     await hub.close();

@@ -7,7 +7,7 @@ description: Run a cross-provider T3 Pack multi-agent session inside T3 Code usi
 
 Run a multi-agent session across providers inside T3 Code. Each member runs in a T3 Code thread on any linked provider or model and shares one local board through the `t3-pack` MCP server. Waiting threads stay idle between turns and consume zero tokens until woken with `t3_thread_send`.
 
-The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and Graph. Graph includes Pack and Mentions sub-views with a timeline scrubber. Each worker has an animated 24x16 side-profile pixel-art wolf in a muted natural-grey coat, and `alpha` appears as the larger Timber Silver wolf. Clicking any wolf in the Preview Panel opens an inline Member Inspector with recent messages, a View mentions shortcut, and a Copy link button without triggering OS protocol popups.
+The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and Graph. Graph includes Pack and Mentions sub-views with a timeline scrubber. Each worker has an animated 24x16 side-profile pixel-art wolf in a muted natural-grey coat, and `alpha` appears as the larger Timber Silver wolf. When a member has a `threadLink`, the Pack Board converts it to `t3code://threads/<envId>/<threadId>` so clicking a linked wolf opens its chat directly in T3 Code Desktop.
 
 ## Tool inventory
 
@@ -63,8 +63,8 @@ Choose workspace isolation for each worker:
 For each worker:
 
 1. Spawn the thread with `delegate_task` using the worker brief template below.
-2. Collect both `childThreadId` and the worker's `threadLink` in `t3-thread://v2/...` format from `delegate_task` or `t3_thread_list`.
-3. Call `pack_join` immediately with `name`, `role`, `provider`, `model`, `workspace`, `threadId`, `threadLink`, `brief`, `channels`, and `postedBy: "alpha"`. Always pass `threadLink` so the Preview Panel Member Inspector provides a Copy link button without triggering OS protocol popups. In your T3 Code chat updates to the user, include `[name](t3-thread://v2/...)` roster links because T3 Code chat opens `t3-thread://v2/...` links natively.
+2. Collect both `childThreadId` and the worker's `threadLink` in `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` format from `delegate_task` or `t3_thread_list`.
+3. Call `pack_join` immediately with `name`, `role`, `provider`, `model`, `workspace`, `threadId`, `threadLink`, `brief`, `channels`, and `postedBy: "alpha"`. `t3-pack` accepts either `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` and converts it to `t3code://threads/<envId>/<threadId>` in the Pack Board UI so clicking a linked wolf opens its chat directly in T3 Code Desktop.
 
 ### 4. Wake waiting threads on mentions
 

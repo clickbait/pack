@@ -119,7 +119,7 @@ Every tool defaults `sessionId` to the active session when omitted and returns J
 | Tool | Required parameters | Optional parameters | Summary |
 | --- | --- | --- | --- |
 | `pack_session` | `action` (`create`, `list`, `get`, `title`, `plan`, `close`) | `sessionId`, `title`, `goalTitle`, `goalLine`, `tasks`, `threads` | Manage session lifecycle and plan tracks. Always returns `boardUrl`. |
-| `pack_join` | `name` | `sessionId`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `channels`, `postedBy` | Register a member, subscribe it to `main` and extra channels, and post `brief` if provided. `postedBy` defaults to `alpha`. Pass `threadLink` (`t3-thread://v2/...`) for the Member Inspector Copy link button and native chat links. |
+| `pack_join` | `name` | `sessionId`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `channels`, `postedBy` | Register a member, subscribe it to `main` and extra channels, and post `brief` if provided. `postedBy` defaults to `alpha`. Accepts `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` in `threadLink`. |
 | `pack_status` | None | `action` (`get`, `set_state`, `dismiss`), `sessionId`, `name`, `state` (`working`, `waiting`, `done`, `dismissed`), `provider`, `model`, `threadId`, `threadLink` | Read the roster, member states, unread counts, channels, `head`, and `boardUrl`, or update or dismiss a member. |
 | `pack_post` | `agent`, `text` | `sessionId`, `channel`, `kind` (`brief`, `message`, `done`, `blocker`, `stall`, `user`), `screenshot` | Post to the board. Parses `@name`, `@all`, `@#channel`, `[done]`, `[blocked]`, `[stall]`, and `Screenshot: <path> \| <caption>`. Returns `post`, `head`, `wakeTargets`, and `wakeup_hint`. |
 | `pack_read` | None | `sessionId`, `since`, `seqs`, `channel`, `limit`, `agent` | Read messages oldest first. Passing `agent` advances that member's `lastReadSeq`. |
@@ -131,7 +131,7 @@ Open `boardUrl`, such as `http://127.0.0.1:43120/?session=<id>`, in the T3 Code 
 
 - **Four tabs.** `Overview` shows the goal, task progress, and thread cards. `Board` shows the searchable chronological message stream with channel filters. `Members` lists active and retired members with search and latest message previews. `Graph` adds a timeline scrubber with `Pack` and `Mentions` sub-views for territory progress and directed `@mention` edges.
 - **Animated pixel-art wolves.** Every member has a 24x16 side-profile pixel-art wolf in a muted natural-grey coat. Active `working` wolves animate with head tilted up and pixel sound waves, `waiting` wolves lie down, `done` wolves stand alert, and `dismissed` wolves appear faded. `alpha` renders larger in Timber Silver.
-- **Member Inspector and thread links.** Clicking any wolf in Overview, Members, or Graph opens an inline Member Inspector with recent messages, a View mentions shortcut, and a Copy link button so the Preview Panel never triggers OS protocol popups. Links formatted as `[name](t3-thread://v2/...)` open worker chats natively when `alpha` includes them in T3 Code chat updates.
+- **Direct chat deep links and Member Inspector.** `t3-pack` accepts either `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` in `pack_join` and converts it to `t3code://threads/<envId>/<threadId>` in the Pack Board UI. Clicking a linked wolf in Overview or Members, or Open chat inside the inline Member Inspector, opens that worker's chat directly in T3 Code Desktop.
 
 ## Hub REST and SSE API
 
@@ -149,7 +149,7 @@ Open `boardUrl`, such as `http://127.0.0.1:43120/?session=<id>`, in the T3 Code 
 - Requests to `/api/*` that send an `Origin` header must match the local hub origin. The server never sets wildcard CORS headers.
 - All responses send `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and a strict `Content-Security-Policy`. API responses send `Cache-Control: no-store`.
 - `POST` and `PATCH` routes require `application/json`, cap bodies at 256 KB, and validate payloads with strict Zod schemas that reject unknown fields. `GET` routes perform no state mutations.
-- `sessionId` values match `^[a-z0-9][a-z0-9_-]{0,63}$` and resolve inside the sessions directory. `threadLink` values allow only `t3-thread://v2/...` URLs.
+- `sessionId` values match `^[a-z0-9][a-z0-9_-]{0,63}$` and resolve inside the sessions directory. `threadLink` values allow only `t3-thread://v2/<envId>/<threadId>` and `t3code://threads/<envId>/<threadId>` URLs.
 - The Pack Board UI is read-only and builds all dynamic DOM and SVG nodes without `innerHTML`.
 
 ## License

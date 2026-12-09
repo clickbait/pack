@@ -2,7 +2,8 @@
   "use strict";
 
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const THREAD_LINK_RE = /^t3-thread:\/\/v2\/[A-Za-z0-9:._/-]+$/;
+  const T3_THREAD_RE = /^t3-thread:\/\/v2\/([A-Za-z0-9._-]+)\/([A-Za-z0-9:._-]+)$/;
+  const T3_CODE_RE = /^t3code:\/\/threads\/([A-Za-z0-9._-]+)\/([A-Za-z0-9:._-]+)$/;
 
   // 24x16 side-profile pixel-art wolf poses (O=outline, D=shadow, M=coat, L=light, E=eye, S/H=alpha ridge)
   const POSES = {
@@ -110,7 +111,15 @@
     const n = String(name || "").trim();
     return n.toLowerCase() === "coordinator" ? "alpha" : (n || (isAlpha(name, role) ? "alpha" : "member"));
   };
-  const validateThreadLink = (raw) => (typeof raw === "string" && THREAD_LINK_RE.test(raw.trim()) ? raw.trim() : null);
+  function toT3CodeDeepLink(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    const m = T3_THREAD_RE.exec(trimmed) || T3_CODE_RE.exec(trimmed);
+    if (!m) return null;
+    const [, envId, threadId] = m;
+    if (envId.includes("..") || threadId.includes("..")) return null;
+    return `t3code://threads/${envId}/${threadId}`;
+  }
   const safeImageSrc = (raw) => (typeof raw === "string" && /^(https?:\/\/|\/|data:image\/)/.test(raw.trim()) ? raw.trim() : null);
   const normState = (raw) => (/^(working|waiting|done|dismissed)$/.test(String(raw || "").toLowerCase()) ? String(raw).toLowerCase() : "waiting");
   const isRetired = (st) => st === "done" || st === "dismissed";
@@ -441,10 +450,13 @@
     ident.appendChild(info);
 
     const actions = el("div", "inspector-actions");
-    const validLink = validateThreadLink(member.threadLink);
-    const copyVal = validLink || (typeof member.threadId === "string" && member.threadId.trim() ? member.threadId.trim() : null);
+    const deepLink = toT3CodeDeepLink(member.threadLink);
+    if (deepLink) {
+      actions.appendChild(el("a", "btn-chip is-open-chat", "Open chat \u2197", { href: deepLink, title: `Open ${label} chat in T3 Code` }));
+    }
+    const copyVal = deepLink || (typeof member.threadId === "string" && member.threadId.trim() ? member.threadId.trim() : null);
     if (copyVal) {
-      const copyBtn = el("button", "btn-chip", "Copy link", { type: "button", title: validLink ? "Copy t3-thread link" : "Copy thread ID" });
+      const copyBtn = el("button", "btn-chip", "Copy link", { type: "button", title: deepLink ? "Copy t3code deep link" : "Copy thread ID" });
       copyBtn.addEventListener("click", () => copyText(copyVal, copyBtn));
       actions.appendChild(copyBtn);
     }
@@ -479,6 +491,12 @@
 
   function makeWolfPill(member, st) {
     const label = displayName(member.name, member.role);
+    const deepLink = toT3CodeDeepLink(member.threadLink);
+    if (deepLink) {
+      const link = el("a", "wolf-pill is-linked", null, { href: deepLink, title: `Open ${label} chat in T3 Code` });
+      link.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "", label), el("span", "pill-arrow", "\u2197"));
+      return link;
+    }
     const btn = el("button", `wolf-pill${state.selectedMember === member.name ? " is-selected" : ""}`, null, { type: "button", title: `Inspect ${label}` });
     btn.append(createWolfSvg(member.name, member.role, st, 24, 16), el("span", "", label));
     btn.addEventListener("click", () => { state.selectedMember = state.selectedMember === member.name ? null : member.name; renderView(); });
@@ -712,8 +730,13 @@
       const alpha = isAlpha(m.name, m.role);
       const st = normState(m.state);
       const label = displayName(m.name, m.role);
-      const row = el("button", `member-row${retired ? " is-retired" : ""}${state.selectedMember === m.name ? " is-selected" : ""}`, null, { type: "button" });
-      row.addEventListener("click", () => { state.selectedMember = state.selectedMember === m.name ? null : m.name; renderView(); });
+      const deepLink = toT3CodeDeepLink(m.threadLink);
+      const selected = state.selectedMember === m.name;
+      const rowCls = `member-row${retired ? " is-retired" : ""}${selected ? " is-selected" : ""}${deepLink ? " is-linked" : ""}`;
+      const row = deepLink
+        ? el("a", rowCls, null, { href: deepLink, title: `Open ${label} chat in T3 Code` })
+        : el("button", rowCls, null, { type: "button" });
+      if (!deepLink) row.addEventListener("click", () => { state.selectedMember = state.selectedMember === m.name ? null : m.name; renderView(); });
 
       const tile = el("div", `avatar-tile${alpha ? " is-alpha" : ""}${retired ? " is-retired" : ""}`);
       tile.appendChild(createWolfSvg(m.name, m.role, st, alpha ? 38 : 30, alpha ? 25 : 20));
@@ -739,7 +762,13 @@
       body.appendChild(top);
       if (last) body.appendChild(el("div", "member-preview", String(last.text || "").replace(/\s+/g, " ").trim()));
       row.append(tile, body);
-      return row;
+
+      if (!deepLink) return row;
+      const rowWrap = el("div", `member-row-wrap${retired ? " is-retired" : ""}${selected ? " is-selected" : ""}`);
+      const detailsBtn = el("button", "details-btn", "Details", { type: "button", title: `Inspect ${label}` });
+      detailsBtn.addEventListener("click", () => { state.selectedMember = state.selectedMember === m.name ? null : m.name; renderView(); });
+      rowWrap.append(row, detailsBtn);
+      return rowWrap;
     };
 
     const fillMembers = () => {

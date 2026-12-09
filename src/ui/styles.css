@@ -30,6 +30,7 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+a { color: inherit; text-decoration: none; }
 button, input, select { font: inherit; color: inherit; }
 
 .sr-only {
@@ -222,6 +223,8 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 .wolf-pill:hover, .wolf-pill.is-selected { background: var(--raised); border-color: var(--border-strong); }
+.pill-arrow { font-size: 10.5px; color: var(--faint); }
+.wolf-pill:hover .pill-arrow { color: var(--text); }
 
 .more-btn {
   display: block;
@@ -384,6 +387,31 @@ button, input, select { font: inherit; color: inherit; }
 /* Members Tab */
 .member-list { display: flex; flex-direction: column; gap: 4px; }
 
+.member-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+}
+
+.member-row-wrap:hover, .member-row-wrap.is-selected { background: var(--surface); }
+.member-row-wrap .member-row { flex: 1 1 auto; min-width: 0; }
+.member-row-wrap .member-row:hover { background: transparent; }
+
+.details-btn {
+  flex-shrink: 0;
+  margin-right: 8px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: transparent;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.details-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--raised); }
+
 .member-row {
   width: 100%;
   display: flex;
@@ -472,6 +500,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 .btn-chip:hover { border-color: var(--border-strong); }
+.btn-chip.is-open-chat { border-color: var(--border-strong); font-weight: 600; }
 .btn-chip.is-copied { color: var(--green-bright); border-color: var(--green); }
 .seq-btn { background: transparent; border: none; padding: 0; font: 11px var(--mono); color: var(--faint); cursor: pointer; flex-shrink: 0; }
 .seq-btn:hover { color: var(--text); }

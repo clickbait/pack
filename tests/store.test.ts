@@ -58,23 +58,37 @@ describe("PackStore & security sanitization", () => {
     }
   });
 
-  it("normalizes valid t3-thread links and rejects unsafe schemes", () => {
-    expect(sanitizeThreadLink("t3-thread://v2/proj:abc/thread-1")).toBe(
-      "t3-thread://v2/proj:abc/thread-1",
+  it("normalizes valid t3-thread and t3code links and rejects unsafe schemes or bad segments", () => {
+    expect(sanitizeThreadLink("t3-thread://v2/env-1.local/thread:abc_1")).toBe(
+      "t3-thread://v2/env-1.local/thread:abc_1",
     );
     expect(
-      sanitizeThreadLink("[builder](t3-thread://v2/proj:abc/thread-2)"),
-    ).toBe("t3-thread://v2/proj:abc/thread-2");
+      sanitizeThreadLink("[builder](t3-thread://v2/env-1/thread-2)"),
+    ).toBe("t3-thread://v2/env-1/thread-2");
+    expect(sanitizeThreadLink("t3code://threads/env-1.local/thread:abc_2")).toBe(
+      "t3code://threads/env-1.local/thread:abc_2",
+    );
+    expect(
+      sanitizeThreadLink("[builder](t3code://threads/env-1/thread-3)"),
+    ).toBe("t3code://threads/env-1/thread-3");
 
     for (const badLink of [
       "javascript:alert(1)",
       "data:text/html,<script>alert(1)</script>",
+      "http://127.0.0.1/chat",
       "https://evil.example/chat",
       "t3-thread://v2/../escape",
-      "t3-thread://v2/abc\0def",
+      "t3code://threads/../escape",
+      "t3-thread://v2/env/a/extra",
+      "t3code://threads/env/a/extra",
+      "t3-thread://v2/bad:env/thread-1",
+      "t3code://threads/env/bad thread",
+      "t3-thread://v2/env/abc\0def",
       "[evil](javascript:alert(1))",
     ]) {
-      expect(() => sanitizeThreadLink(badLink)).toThrow(PackStoreError);
+      expect(() => sanitizeThreadLink(badLink), `should reject ${badLink}`).toThrow(
+        PackStoreError,
+      );
     }
   });
 
