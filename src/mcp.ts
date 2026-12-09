@@ -5,14 +5,29 @@ import { z } from "zod";
 
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
-import { getActiveBlockers, getOwnershipMap, getRecentDecisions, postMentionsMember } from "./store.js";
-import type { CompactPost, MemberState, Post, ReadDigest, Session, UpdateMemberInput, WakeTarget } from "./types.js";
+import { getActiveBlockers, getOwnershipMap, getRecentDecisions, getTaskBoardSummary, postMentionsMember } from "./store.js";
+import type { CompactPost, MemberState, Post, ReadDigest, Session, UpdateMemberInput, UpdateTaskInput, WakeTarget } from "./types.js";
 
 const sessionIdField = z.string().optional().describe("Session ID. Defaults to the active session.");
 const memberStateSchema = z.enum(["working", "waiting", "done", "dismissed"]);
 const postKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]);
 const postPrioritySchema = z.enum(["normal", "high", "urgent"]);
 const channelOpSchema = z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]);
+const taskStatusSchema = z.enum(["todo", "in_progress", "in_review", "blocked", "done"]);
+const taskOpSchema = z.enum(["create", "batch_create", "claim", "unclaim", "update", "list", "get", "delete"]);
+const batchTaskItemSchema = z.object({
+  id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  status: taskStatusSchema.optional(),
+  assignees: z.array(z.string().min(1)).optional(),
+  reviewers: z.array(z.string().min(1)).optional(),
+  owns: z.array(z.string().min(1)).optional(),
+  blockedBy: z.array(z.string().min(1)).optional(),
+  workstream: z.string().optional(),
+  priority: postPrioritySchema.optional(),
+  createdBy: z.string().min(1).optional(),
+}).strict();
 const tasksSchema = z.union([z.record(z.string(), z.array(z.string())), z.array(z.string())]);
 const planThreadSchema = z.object({
   id: z.string().optional(), name: z.string().optional(), title: z.string().optional(),
@@ -45,6 +60,8 @@ function toCompactPost(p: Post): CompactPost {
     seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
     ...(p.replyTo !== undefined ? { replyTo: p.replyTo } : {}),
     ...(p.priority !== undefined ? { priority: p.priority } : {}),
+    ...(p.taskId !== undefined ? { taskId: p.taskId } : {}),
+    ...(p.taskStatus !== undefined ? { taskStatus: p.taskStatus } : {}),
     ...(p.files?.length ? { files: p.files } : {}),
     ...(p.checks?.length ? { checks: p.checks } : {}),
     ...(p.contracts?.length ? { contracts: p.contracts } : {}),
@@ -74,6 +91,7 @@ function buildReadDigest(session: Session, agent?: string): ReadDigest {
     activeBlockers: getActiveBlockers(session),
     pendingMentions,
     memberStates,
+    taskSummary: getTaskBoardSummary(session),
   };
 }
 
@@ -96,6 +114,8 @@ function buildStatusPayload(session: Session, boardUrl: string) {
     activeBlockers: getActiveBlockers(session),
     decisions: getRecentDecisions(session),
     ownershipMap: getOwnershipMap(session),
+    taskSummary: getTaskBoardSummary(session),
+    tasks: session.tasks ?? [],
   };
 }
 
@@ -283,6 +303,8 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         contracts: z.array(z.string().min(1)).optional().describe("Exported interfaces, APIs, or decisions for peer agents."),
         priority: postPrioritySchema.optional().describe("Message priority: normal, high, or urgent."),
         nextState: memberStateSchema.optional().describe("Atomically update the sender state alongside this post."),
+        taskId: z.string().min(1).optional().describe("Kanban task ID linked to this post."),
+        taskStatus: taskStatusSchema.optional().describe("Atomically update the linked Kanban task status alongside this post."),
       }).strict(),
     },
     ({ sessionId, screenshot, ...rest }) =>
@@ -343,6 +365,116 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     },
     ({ sessionId, creator, ...rest }) =>
       runTool(() => hubClient.manageChannel(sessionId, { ...rest, creator: creator ?? (rest.op === "create" ? "alpha" : undefined) })),
+  );
+
+  server.registerTool(
+    "pack_task",
+    {
+      title: "Manage Kanban tasks",
+      description:
+        "Create, batch create, claim, unclaim, update, list, inspect, or delete Kanban task cards with multi-assignee support, ownership conflict checks, and dependency tracking.",
+      inputSchema: z.object({
+        op: taskOpSchema.describe("Task operation: create, batch_create, claim, unclaim, update, list, get, or delete."),
+        sessionId: sessionIdField,
+        taskId: z.string().min(1).optional().describe("Target task ID for get, update, claim, unclaim, or delete."),
+        id: z.string().min(1).optional().describe("Optional custom task ID for create."),
+        title: z.string().min(1).optional().describe("Task title. Required for create."),
+        description: z.string().optional().describe("Task description or acceptance notes."),
+        status: taskStatusSchema.optional().describe("Task status: todo, in_progress, in_review, blocked, or done."),
+        member: z.string().min(1).optional().describe("Single member name for claim, unclaim, or list filtering."),
+        members: z.array(z.string().min(1)).optional().describe("Multiple member names for claim or unclaim."),
+        assignees: z.array(z.string().min(1)).optional().describe("Assigned member names for create, update, claim, or unclaim."),
+        addAssignees: z.array(z.string().min(1)).optional().describe("Member names to add to assignees on update."),
+        removeAssignees: z.array(z.string().min(1)).optional().describe("Member names to remove from assignees on update."),
+        reviewers: z.array(z.string().min(1)).optional().describe("Reviewer member names."),
+        owns: z.array(z.string().min(1)).optional().describe("File or directory paths owned by this task."),
+        blockedBy: z.array(z.string().min(1)).optional().describe("Upstream task IDs that must finish before this task."),
+        workstream: z.string().optional().describe("Workstream label for grouping or filtering."),
+        priority: postPrioritySchema.optional().describe("Task priority: normal, high, or urgent."),
+        createdBy: z.string().min(1).optional().describe("Creator name for create or batch_create. Defaults to alpha."),
+        moveToInProgress: z.boolean().optional().describe("When claiming a ready todo task, move it to in_progress. Defaults to true."),
+        assignee: z.string().min(1).optional().describe("Filter tasks by assigned member on list."),
+        readyOnly: z.boolean().optional().describe("When true on list, return only todo tasks with zero unresolved dependencies."),
+        items: z.array(batchTaskItemSchema).optional().describe("Task definitions for batch_create."),
+      }).strict(),
+    },
+    (args) =>
+      runTool(async () => {
+        if (args.op === "list") {
+          return hubClient.listTasks(args.sessionId, {
+            status: args.status,
+            assignee: args.assignee ?? args.member,
+            workstream: args.workstream,
+            readyOnly: args.readyOnly,
+          });
+        }
+        if (args.op === "create") {
+          const title = args.title?.trim();
+          if (!title) throw new ToolInputError('A non-empty "title" is required for pack_task op "create".');
+          return hubClient.createTask(args.sessionId, {
+            ...(args.id ?? args.taskId ? { id: args.id ?? args.taskId } : {}),
+            title,
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.assignees !== undefined ? { assignees: args.assignees } : {}),
+            ...(args.reviewers !== undefined ? { reviewers: args.reviewers } : {}),
+            ...(args.owns !== undefined ? { owns: args.owns } : {}),
+            ...(args.blockedBy !== undefined ? { blockedBy: args.blockedBy } : {}),
+            ...(args.workstream !== undefined ? { workstream: args.workstream } : {}),
+            ...(args.priority !== undefined ? { priority: args.priority } : {}),
+            createdBy: args.createdBy ?? "alpha",
+          });
+        }
+        if (args.op === "batch_create") {
+          if (!args.items?.length) {
+            throw new ToolInputError('A non-empty "items" array is required for pack_task op "batch_create".');
+          }
+          return hubClient.batchCreateTasks(args.sessionId, {
+            items: args.items,
+            createdBy: args.createdBy ?? "alpha",
+          });
+        }
+
+        const targetId = (args.taskId ?? args.id)?.trim();
+        if (!targetId) throw new ToolInputError(`"taskId" is required for pack_task op "${args.op}".`);
+
+        if (args.op === "get") return hubClient.getTask(args.sessionId, targetId);
+        if (args.op === "delete") return hubClient.deleteTask(args.sessionId, targetId);
+
+        if (args.op === "claim" || args.op === "unclaim") {
+          const combined = [
+            ...(args.member ? [args.member] : []),
+            ...(args.members ?? []),
+            ...(args.assignees ?? []),
+          ];
+          if (combined.length === 0) {
+            throw new ToolInputError(`Provide "member", "members", or "assignees" for pack_task op "${args.op}".`);
+          }
+          const value = combined.length === 1 ? combined[0] : combined;
+          const patch: UpdateTaskInput = args.op === "claim"
+            ? { claimBy: value, ...(args.moveToInProgress !== undefined ? { moveToInProgress: args.moveToInProgress } : {}) }
+            : { unclaimBy: value };
+          return hubClient.updateTask(args.sessionId, targetId, patch);
+        }
+
+        const patch: UpdateTaskInput = {
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.description !== undefined ? { description: args.description } : {}),
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.assignees !== undefined ? { assignees: args.assignees } : {}),
+          ...(args.addAssignees !== undefined ? { addAssignees: args.addAssignees } : {}),
+          ...(args.removeAssignees !== undefined ? { removeAssignees: args.removeAssignees } : {}),
+          ...(args.reviewers !== undefined ? { reviewers: args.reviewers } : {}),
+          ...(args.owns !== undefined ? { owns: args.owns } : {}),
+          ...(args.blockedBy !== undefined ? { blockedBy: args.blockedBy } : {}),
+          ...(args.workstream !== undefined ? { workstream: args.workstream } : {}),
+          ...(args.priority !== undefined ? { priority: args.priority } : {}),
+        };
+        if (Object.keys(patch).length === 0) {
+          throw new ToolInputError('Provide at least one updatable field for pack_task op "update".');
+        }
+        return hubClient.updateTask(args.sessionId, targetId, patch);
+      }),
   );
 
   return server;

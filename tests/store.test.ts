@@ -9,15 +9,19 @@ import {
   PackStore,
   PackStoreError,
   findOwnershipConflicts,
+  findTaskOwnershipConflicts,
   getActiveBlockers,
   getOwnershipMap,
   getRecentDecisions,
+  getTaskBoardSummary,
+  getUnresolvedDeps,
   normalizeChannelName,
   normalizeMemberName,
   normalizeOwnPath,
   parsePostText,
   postMentionsMember,
   sanitizeSessionId,
+  sanitizeTaskId,
   sanitizeThreadLink,
 } from "../src/store.js";
 
@@ -831,5 +835,328 @@ describe("PackStore & security sanitization", () => {
     });
     expect(noMoreUnread.posts).toEqual([]);
     expect(store.getSession(session.id).members.scout.lastReadSeq).toBe(5);
+  });
+
+  it("creates Kanban tasks with T1/T2 auto-increment, custom ID validation, duplicate and traversal rejection", () => {
+    const session = store.createSession({ id: "task-ids", title: "Task IDs Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+
+    expect(sanitizeTaskId("T1")).toBe("T1");
+    expect(sanitizeTaskId("api_v2-01")).toBe("api_v2-01");
+    for (const badId of [
+      "",
+      "   ",
+      "../escape",
+      "a/b",
+      "a\\b",
+      "foo\0bar",
+      "-leading-dash",
+      "has space",
+      "T".repeat(33),
+    ]) {
+      expect(() => sanitizeTaskId(badId), `should reject ${badId}`).toThrow(PackStoreError);
+      expect(() =>
+        store.createTask(session.id, { id: badId, title: "Bad ID task" }),
+      ).toThrow(PackStoreError);
+    }
+
+    const t1 = store.createTask(session.id, { title: "First auto task" });
+    expect(t1.task?.id).toBe("T1");
+    expect(t1.task?.status).toBe("todo");
+    expect(t1.task?.createdBy).toBe("alpha");
+
+    const t2 = store.createTask(session.id, { title: "Second auto task" });
+    expect(t2.task?.id).toBe("T2");
+
+    const custom = store.createTask(session.id, {
+      id: "AUTH-01",
+      title: "Custom ID task",
+      priority: "high",
+      workstream: "backend",
+    });
+    expect(custom.task?.id).toBe("AUTH-01");
+    expect(custom.summary.total).toBe(3);
+
+    // Duplicate ID rejection (case-insensitive, 409)
+    try {
+      store.createTask(session.id, { id: "auth-01", title: "Duplicate task" });
+      expect.unreachable("Expected duplicate task ID to throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PackStoreError);
+      expect((err as PackStoreError).statusCode).toBe(409);
+    }
+
+    // Empty title rejected
+    expect(() => store.createTask(session.id, { title: "   " })).toThrow(PackStoreError);
+  });
+
+  it("loads legacy session JSON files without tasks or taskSeq seamlessly", () => {
+    const legacyDir = path.join(tempDir, "sessions");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacySession = {
+      id: "legacy-session",
+      title: "Legacy Pre-Kanban Session",
+      status: "active",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      head: 0,
+      channels: {
+        main: {
+          name: "main",
+          topic: "Main session board",
+          createdBy: "system",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          archived: false,
+          subscribers: [],
+        },
+      },
+      members: {},
+      posts: [],
+    };
+    fs.writeFileSync(
+      path.join(legacyDir, "legacy-session.json"),
+      JSON.stringify(legacySession, null, 2),
+      "utf8",
+    );
+
+    const freshStore = new PackStore(tempDir);
+    const loaded = freshStore.getSession("legacy-session");
+    expect(loaded.tasks).toEqual([]);
+    expect(loaded.taskSeq).toBe(0);
+
+    const emptyList = freshStore.listTasks("legacy-session");
+    expect(emptyList.tasks).toEqual([]);
+    expect(emptyList.summary).toEqual({
+      total: 0,
+      counts: { todo: 0, in_progress: 0, in_review: 0, blocked: 0, done: 0 },
+      readyIds: [],
+      blockedIds: [],
+      inReviewIds: [],
+    });
+
+    // Creating a task initializes taskSeq at T1 cleanly
+    const created = freshStore.createTask("legacy-session", { title: "First migrated task" });
+    expect(created.task?.id).toBe("T1");
+    expect(freshStore.getSession("legacy-session").taskSeq).toBe(1);
+  });
+
+  it("supports multi-assignee and multi-reviewer cards, claimBy/unclaimBy, and addAssignees/removeAssignees", () => {
+    const session = store.createSession({ id: "multi-assignee", title: "Multi-Assignee Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "alice", role: "author" });
+    store.joinMember(session.id, { name: "bob", role: "author" });
+    store.joinMember(session.id, { name: "carol", role: "verifier" });
+    store.joinMember(session.id, { name: "dave", role: "verifier" });
+
+    const created = store.createTask(session.id, {
+      title: "Build collaborative card",
+      assignees: ["@ALICE", "bob", "alice"],
+      reviewers: ["carol", "@dave", "CAROL"],
+    });
+    expect(created.task?.assignees).toEqual(["alice", "bob"]);
+    expect(created.task?.reviewers).toEqual(["carol", "dave"]);
+    expect(created.task?.status).toBe("todo");
+
+    // Claiming by a third member preserves existing assignees and moves ready todo -> in_progress
+    const claimed = store.updateTask(session.id, "T1", { claimBy: "carol" });
+    expect(claimed.task?.assignees).toEqual(["alice", "bob", "carol"]);
+    expect(claimed.task?.status).toBe("in_progress");
+
+    // Unclaiming one member removes only that member and stays in_progress
+    const unclaimedOne = store.updateTask(session.id, "T1", { unclaimBy: "bob" });
+    expect(unclaimedOne.task?.assignees).toEqual(["alice", "carol"]);
+    expect(unclaimedOne.task?.status).toBe("in_progress");
+
+    // Unclaiming remaining assignees on in_progress transitions card back to todo
+    const unclaimedRest = store.updateTask(session.id, "T1", { unclaimBy: ["alice", "carol"] });
+    expect(unclaimedRest.task?.assignees).toEqual([]);
+    expect(unclaimedRest.task?.status).toBe("todo");
+
+    // addAssignees and removeAssignees
+    const added = store.updateTask(session.id, "T1", { addAssignees: ["alice", "bob"] });
+    expect(added.task?.assignees).toEqual(["alice", "bob"]);
+    const removed = store.updateTask(session.id, "T1", { removeAssignees: ["ALICE"] });
+    expect(removed.task?.assignees).toEqual(["bob"]);
+
+    // Claiming with moveToInProgress: false keeps todo
+    const claimStayTodo = store.updateTask(session.id, "T1", {
+      claimBy: "alice",
+      moveToInProgress: false,
+    });
+    expect(claimStayTodo.task?.assignees).toEqual(["bob", "alice"]);
+    expect(claimStayTodo.task?.status).toBe("todo");
+  });
+
+  it("detects task ownership conflicts without penalizing co-assignees on the same card or done/dismissed records", () => {
+    const session = store.createSession({ id: "task-conflicts", title: "Task Conflicts Test" });
+    store.joinMember(session.id, {
+      name: "alice",
+      role: "author",
+      owns: ["src/ui/kanban.js"],
+    });
+    store.joinMember(session.id, {
+      name: "bob",
+      role: "author",
+      owns: ["src/ui/"],
+    });
+    store.joinMember(session.id, {
+      name: "charlie",
+      role: "author",
+      owns: ["src/store.ts"],
+    });
+    store.joinMember(session.id, {
+      name: "retired-dev",
+      role: "author",
+      owns: ["src/ui/kanban.js"],
+      state: "dismissed",
+    });
+    store.joinMember(session.id, {
+      name: "finished-dev",
+      role: "author",
+      owns: ["src/ui/kanban.js"],
+      state: "done",
+    });
+
+    // Co-assignees alice + bob on the SAME card do NOT conflict with each other or with done/dismissed members
+    const card1 = store.createTask(session.id, {
+      id: "UI-1",
+      title: "Kanban view",
+      assignees: ["alice", "bob"],
+      owns: ["src/ui/kanban.js"],
+    });
+    expect(card1.ownershipConflicts).toBeUndefined();
+
+    // Another non-done card with different assignees overlapping src/ui/ conflicts with task:UI-1 and active non-assignee charlie
+    const card2 = store.createTask(session.id, {
+      id: "UI-2",
+      title: "Overlapping card",
+      assignees: ["alice"],
+      owns: ["src/ui/kanban.js", "src/store.ts"],
+    });
+    expect(card2.ownershipConflicts).toEqual([
+      { member: "task:UI-1", path: "src/ui/kanban.js", conflictingPath: "src/ui/kanban.js" },
+      { member: "bob", path: "src/ui/kanban.js", conflictingPath: "src/ui" },
+      { member: "charlie", path: "src/store.ts", conflictingPath: "src/store.ts" },
+    ]);
+
+    // Marking UI-1 done removes it from conflict checks
+    store.updateTask(session.id, "UI-1", { status: "done" });
+    const conflictsAfterDone = findTaskOwnershipConflicts(
+      store.getSession(session.id),
+      "UI-2",
+      ["alice", "bob", "charlie"],
+      ["src/ui/kanban.js", "src/store.ts"],
+    );
+    expect(conflictsAfterDone).toEqual([]);
+  });
+
+  it("enforces task dependency DAG, batch forward refs, cycle rejection, unblockedTasks, and delete cleanup", () => {
+    const session = store.createSession({ id: "task-dag", title: "Task DAG Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+
+    // Batch create with forward/internal blockedBy references (T-B depends on T-A declared after it)
+    const batch = store.batchCreateTasks(session.id, {
+      items: [
+        { id: "T-C", title: "Step C", blockedBy: ["T-B"], workstream: "core" },
+        { id: "T-B", title: "Step B", blockedBy: ["T-A"], workstream: "core" },
+        { id: "T-A", title: "Step A", workstream: "core" },
+      ],
+    });
+    expect(batch.created?.map((t) => t.id)).toEqual(["T-C", "T-B", "T-A"]);
+    expect(batch.summary.readyIds).toEqual(["T-A"]);
+    expect(batch.summary.blockedIds.sort()).toEqual(["T-B", "T-C"]);
+
+    // readyOnly filter returns only T-A
+    const readyList = store.listTasks(session.id, { readyOnly: true });
+    expect(readyList.tasks.map((t) => t.id)).toEqual(["T-A"]);
+    expect(readyList.unresolvedDepsById).toEqual({
+      "T-C": ["T-B"],
+      "T-B": ["T-A"],
+      "T-A": [],
+    });
+
+    // getTask returns unresolvedDeps and blocksIds
+    const getA = store.getTask(session.id, "T-A");
+    expect(getA.unresolvedDeps).toEqual([]);
+    expect(getA.blocksIds).toEqual(["T-B"]);
+
+    const getB = store.getTask(session.id, "T-B");
+    expect(getB.unresolvedDeps).toEqual(["T-A"]);
+    expect(getB.blocksIds).toEqual(["T-C"]);
+
+    // Reject missing dependency
+    expect(() =>
+      store.createTask(session.id, { title: "Bad dep", blockedBy: ["MISSING-99"] }),
+    ).toThrowError(/unknown dependency/i);
+
+    // Reject self-cycle
+    expect(() =>
+      store.updateTask(session.id, "T-A", { blockedBy: ["T-A"] }),
+    ).toThrowError(/depend on itself/i);
+
+    // Reject transitive cycle: T-A -> T-C -> T-B -> T-A
+    expect(() =>
+      store.updateTask(session.id, "T-A", { blockedBy: ["T-C"] }),
+    ).toThrowError(/cycle/i);
+
+    // Transitioning T-A to done returns unblockedTasks: [T-B]
+    const doneA = store.updateTask(session.id, "T-A", { status: "done" });
+    expect(doneA.unblockedTasks?.map((t) => t.id)).toEqual(["T-B"]);
+    expect(doneA.summary.readyIds).toEqual(["T-B"]);
+    expect(doneA.summary.blockedIds).toEqual(["T-C"]);
+    expect(getUnresolvedDeps(store.getSession(session.id), doneA.tasks.find((t) => t.id === "T-B")!)).toEqual([]);
+
+    // Deleting T-B cleans dangling blockedBy ref on T-C
+    const deleted = store.deleteTask(session.id, "T-B");
+    expect(deleted.deletedId).toBe("T-B");
+    const cAfterDelete = store.getTask(session.id, "T-C");
+    expect(cAfterDelete.task.blockedBy).toBeUndefined();
+    expect(cAfterDelete.unresolvedDeps).toEqual([]);
+    expect(getTaskBoardSummary(store.getSession(session.id)).readyIds).toEqual(["T-C"]);
+  });
+
+  it("atomically links posts to tasks with taskId and taskStatus, returning updatedTask and unblockedTasks", () => {
+    const session = store.createSession({ id: "post-task", title: "Post Task Link Test" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha" });
+    store.joinMember(session.id, { name: "builder", role: "author" });
+
+    store.batchCreateTasks(session.id, {
+      items: [
+        { id: "T1", title: "Upstream task", assignees: ["builder"], status: "in_progress" },
+        { id: "T2", title: "Downstream task", blockedBy: ["T1"] },
+      ],
+    });
+
+    // Reject invalid / unknown taskId
+    expect(() =>
+      store.createPost(session.id, {
+        agent: "builder",
+        text: "Linking bad task",
+        taskId: "NOPE-99",
+      }),
+    ).toThrow(PackStoreError);
+
+    // Atomic post moving T1 -> done links lastPostSeq, updates status, and returns unblockedTasks: [T2]
+    const handoff = store.createPost(session.id, {
+      agent: "builder",
+      text: "@alpha [done] Finished T1",
+      taskId: "T1",
+      taskStatus: "done",
+      nextState: "done",
+    });
+    expect(handoff.post.seq).toBe(1);
+    expect(handoff.post.taskId).toBe("T1");
+    expect(handoff.post.taskStatus).toBe("done");
+    expect(handoff.memberState).toBe("done");
+    expect(handoff.updatedTask).toMatchObject({
+      id: "T1",
+      status: "done",
+      lastPostSeq: 1,
+    });
+    expect(handoff.unblockedTasks?.map((t) => t.id)).toEqual(["T2"]);
+
+    const reloaded = store.getTask(session.id, "T1");
+    expect(reloaded.task.status).toBe("done");
+    expect(reloaded.task.lastPostSeq).toBe(1);
   });
 });

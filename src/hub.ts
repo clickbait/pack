@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { PackStore, PackStoreError, findOwnershipConflicts } from "./store.js";
-import type { HubEvent, HubEventType, HubInfo, PostKind } from "./types.js";
+import { PackStore, PackStoreError, findOwnershipConflicts, getTaskBoardSummary } from "./store.js";
+import type { HubEvent, HubEventType, HubInfo, PostKind, TaskStatus } from "./types.js";
 
 export const DEFAULT_HUB_PORT = 43120;
 export const HUB_HOST = "127.0.0.1";
@@ -28,6 +28,7 @@ const STATIC_ASSETS: Record<string, [string, string]> = {
   "/app.js": ["app.js", "application/javascript; charset=utf-8"],
   "/wolves.js": ["wolves.js", "application/javascript; charset=utf-8"],
   "/graph.js": ["graph.js", "application/javascript; charset=utf-8"],
+  "/kanban.js": ["kanban.js", "application/javascript; charset=utf-8"],
 };
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +57,42 @@ const JoinMemberSchema = z.object({
 const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true }).extend({
   lastReadSeq: z.number().int().min(0).optional(),
 }).strict();
+const TaskStatusSchema = z.enum(["todo", "in_progress", "in_review", "blocked", "done"]);
+const MemberOrMembersSchema = z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]);
+const CreateTaskSchema = z.object({
+  id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  status: TaskStatusSchema.optional(),
+  assignees: z.array(z.string().min(1)).optional(),
+  reviewers: z.array(z.string().min(1)).optional(),
+  owns: z.array(z.string().min(1)).optional(),
+  blockedBy: z.array(z.string().min(1)).optional(),
+  workstream: z.string().optional(),
+  priority: z.enum(["normal", "high", "urgent"]).optional(),
+  createdBy: z.string().min(1).optional(),
+}).strict();
+const BatchCreateTasksSchema = z.object({
+  items: z.array(CreateTaskSchema).min(1),
+  createdBy: z.string().min(1).optional(),
+}).strict();
+const CreateOrBatchTasksSchema = z.union([BatchCreateTasksSchema, CreateTaskSchema]);
+const UpdateTaskSchema = z.object({
+  title: z.string().min(1).optional(),
+  description: z.string().optional(),
+  status: TaskStatusSchema.optional(),
+  assignees: z.array(z.string().min(1)).optional(),
+  addAssignees: z.array(z.string().min(1)).optional(),
+  removeAssignees: z.array(z.string().min(1)).optional(),
+  reviewers: z.array(z.string().min(1)).optional(),
+  owns: z.array(z.string().min(1)).optional(),
+  blockedBy: z.array(z.string().min(1)).optional(),
+  workstream: z.string().optional(),
+  priority: z.enum(["normal", "high", "urgent"]).optional(),
+  claimBy: MemberOrMembersSchema.optional(),
+  unclaimBy: MemberOrMembersSchema.optional(),
+  moveToInProgress: z.boolean().optional(),
+}).strict();
 const CreatePostSchema = z.object({
   agent: z.string().min(1), text: z.string().min(1), channel: z.string().optional(),
   kind: z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]).optional(),
@@ -66,6 +103,8 @@ const CreatePostSchema = z.object({
   contracts: z.array(z.string().min(1)).optional(),
   priority: z.enum(["normal", "high", "urgent"]).optional(),
   nextState: z.enum(["working", "waiting", "done", "dismissed"]).optional(),
+  taskId: z.string().min(1).optional(),
+  taskStatus: TaskStatusSchema.optional(),
 }).strict();
 const ManageChannelSchema = z.object({
   op: z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]),
@@ -320,6 +359,14 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
           const updated = store.getSession(sessionId);
           if (updated.members[result.post.agent]) broadcast("member_updated", { member: updated.members[result.post.agent], head: result.head }, sessionId);
           if (Object.keys(updated.channels).length !== prevCh) broadcast("channel_updated", { channels: Object.values(updated.channels) }, sessionId);
+          if (result.updatedTask) {
+            broadcast("task_updated", {
+              task: result.updatedTask,
+              tasks: updated.tasks ?? [],
+              unblockedTasks: result.unblockedTasks ?? [],
+              summary: getTaskBoardSummary(updated),
+            }, sessionId);
+          }
           return sendJson(res, 201, result);
         }
         return sendJson(res, 405, { error: "Method not allowed" });
@@ -338,6 +385,60 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
               if (matched) broadcast("member_updated", { member: matched }, sessionId);
             }
           }
+          return sendJson(res, 200, result);
+        }
+        return sendJson(res, 405, { error: "Method not allowed" });
+      }
+      if (sub === "tasks" && seg.length === 4) {
+        if (method === "GET") {
+          const rawStatus = url.searchParams.get("status")?.trim() || undefined;
+          return sendJson(res, 200, store.listTasks(store.resolveSessionId(rawId), {
+            status: rawStatus as TaskStatus | undefined,
+            assignee: url.searchParams.get("assignee")?.trim() || undefined,
+            workstream: url.searchParams.get("workstream")?.trim() || undefined,
+            readyOnly: parseBoolParam(url.searchParams.get("readyOnly"), "readyOnly"),
+          }));
+        }
+        if (method === "POST") {
+          const body = await readBody(req, CreateOrBatchTasksSchema);
+          const sessionId = store.resolveSessionId(rawId);
+          const result = "items" in body
+            ? store.batchCreateTasks(sessionId, body)
+            : store.createTask(sessionId, body);
+          broadcast("task_updated", {
+            ...(result.task ? { task: result.task } : {}),
+            tasks: result.tasks,
+            summary: result.summary,
+          }, sessionId);
+          return sendJson(res, 201, { ...result, boardUrl: boardUrl(sessionId) });
+        }
+        return sendJson(res, 405, { error: "Method not allowed" });
+      }
+      if (sub === "tasks" && seg.length === 5) {
+        const taskId = decodeSeg(seg[4]);
+        if (method === "GET") {
+          return sendJson(res, 200, store.getTask(store.resolveSessionId(rawId), taskId));
+        }
+        if (method === "PATCH") {
+          const body = await readBody(req, UpdateTaskSchema);
+          const sessionId = store.resolveSessionId(rawId);
+          const result = store.updateTask(sessionId, taskId, body);
+          broadcast("task_updated", {
+            ...(result.task ? { task: result.task } : {}),
+            tasks: result.tasks,
+            ...(result.unblockedTasks?.length ? { unblockedTasks: result.unblockedTasks } : {}),
+            summary: result.summary,
+          }, sessionId);
+          return sendJson(res, 200, result);
+        }
+        if (method === "DELETE") {
+          const sessionId = store.resolveSessionId(rawId);
+          const result = store.deleteTask(sessionId, taskId);
+          broadcast("task_updated", {
+            deletedId: result.deletedId,
+            tasks: result.tasks,
+            summary: result.summary,
+          }, sessionId);
           return sendJson(res, 200, result);
         }
         return sendJson(res, 405, { error: "Method not allowed" });

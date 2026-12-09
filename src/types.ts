@@ -3,7 +3,9 @@ export type SessionStatus = "active" | "closed";
 export type PostKind = "brief" | "message" | "done" | "blocker" | "stall" | "user" | "decision" | "review";
 export type PostPriority = "normal" | "high" | "urgent";
 export type ChannelOp = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
-export type HubEventType = "snapshot" | "session_updated" | "member_updated" | "post_created" | "channel_updated";
+export type TaskStatus = "todo" | "in_progress" | "in_review" | "blocked" | "done";
+export type TaskOp = "create" | "batch_create" | "claim" | "unclaim" | "update" | "list" | "get" | "delete";
+export type HubEventType = "snapshot" | "session_updated" | "member_updated" | "post_created" | "channel_updated" | "task_updated";
 
 export interface Channel {
   name: string;
@@ -51,6 +53,8 @@ export interface Post {
   checks?: string[];
   contracts?: string[];
   priority?: PostPriority;
+  taskId?: string;
+  taskStatus?: TaskStatus;
 }
 
 export interface CompactPost {
@@ -65,10 +69,37 @@ export interface CompactPost {
   checks?: string[];
   contracts?: string[];
   priority?: PostPriority;
+  taskId?: string;
+  taskStatus?: TaskStatus;
   mentions?: string[];
   channelMentions?: string[];
   broadcast?: boolean;
   screenshot?: PostScreenshot;
+}
+
+export interface TaskCard {
+  id: string;
+  title: string;
+  description?: string;
+  status: TaskStatus;
+  assignees: string[];
+  reviewers?: string[];
+  owns?: string[];
+  blockedBy?: string[];
+  workstream?: string;
+  priority?: PostPriority;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  lastPostSeq?: number;
+}
+
+export interface TaskBoardSummary {
+  total: number;
+  counts: Record<TaskStatus, number>;
+  readyIds: string[];
+  blockedIds: string[];
+  inReviewIds: string[];
 }
 
 export interface OwnershipConflict {
@@ -102,6 +133,7 @@ export interface ReadDigest {
   activeBlockers: ActiveBlocker[];
   pendingMentions: number[];
   memberStates: Record<string, MemberState>;
+  taskSummary: TaskBoardSummary;
 }
 
 export interface PlanThread {
@@ -134,6 +166,8 @@ export interface Session {
   channels: Record<string, Channel>;
   members: Record<string, Member>;
   posts: Post[];
+  tasks?: TaskCard[];
+  taskSeq?: number;
 }
 
 export interface SessionSummary {
@@ -199,12 +233,16 @@ export interface CreatePostInput {
   contracts?: string[];
   priority?: PostPriority;
   nextState?: MemberState;
+  taskId?: string;
+  taskStatus?: TaskStatus;
 }
 export interface CreatePostResult {
   post: Post;
   head: number;
   wakeTargets: WakeTarget[];
   memberState?: MemberState;
+  updatedTask?: TaskCard;
+  unblockedTasks?: TaskCard[];
 }
 export interface ReadPostsOptions {
   since?: number;
@@ -221,3 +259,74 @@ export interface ReadPostsOptions {
 export interface ReadPostsResult { posts: Post[]; head: number; }
 export interface ManageChannelInput { op: ChannelOp; channel?: string; topic?: string; member?: string; creator?: string; }
 export interface ManageChannelResult { channels: Channel[]; channel?: Channel; }
+
+export interface CreateTaskInput {
+  id?: string;
+  title: string;
+  description?: string;
+  status?: TaskStatus;
+  assignees?: string[];
+  reviewers?: string[];
+  owns?: string[];
+  blockedBy?: string[];
+  workstream?: string;
+  priority?: PostPriority;
+  createdBy?: string;
+}
+
+export interface BatchCreateTasksInput {
+  items: CreateTaskInput[];
+  createdBy?: string;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string;
+  status?: TaskStatus;
+  assignees?: string[];
+  addAssignees?: string[];
+  removeAssignees?: string[];
+  reviewers?: string[];
+  owns?: string[];
+  blockedBy?: string[];
+  workstream?: string;
+  priority?: PostPriority;
+  claimBy?: string | string[];
+  unclaimBy?: string | string[];
+  moveToInProgress?: boolean;
+}
+
+export interface ListTasksOptions {
+  status?: TaskStatus;
+  assignee?: string;
+  workstream?: string;
+  readyOnly?: boolean;
+}
+
+export interface TaskMutationResult {
+  task?: TaskCard;
+  created?: TaskCard[];
+  tasks: TaskCard[];
+  summary: TaskBoardSummary;
+  unblockedTasks?: TaskCard[];
+  ownershipConflicts?: OwnershipConflict[];
+  boardUrl?: string;
+}
+
+export interface TaskListResult {
+  tasks: TaskCard[];
+  summary: TaskBoardSummary;
+  unresolvedDepsById: Record<string, string[]>;
+}
+
+export interface TaskGetResult {
+  task: TaskCard;
+  unresolvedDeps: string[];
+  blocksIds: string[];
+}
+
+export interface TaskDeleteResult {
+  deletedId: string;
+  tasks: TaskCard[];
+  summary: TaskBoardSummary;
+}

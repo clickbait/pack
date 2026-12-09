@@ -30,6 +30,7 @@
 
       <nav class="tabbar" role="tablist" aria-label="Board views">
         <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="kanban"><span>Kanban</span><span id="tab-kanban-count" class="tab-count"></span><span id="tab-kanban-alert" class="tab-alert-dot" title="Blocked tasks" hidden></span></button>
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="board">
           <span>Board</span><span id="tab-board-count" class="tab-count"></span><span id="tab-board-alert" class="tab-alert-dot" title="Active blockers" hidden></span>
         </button>
@@ -45,6 +46,7 @@
 
   <script src="/wolves.js" defer></script>
   <script src="/graph.js" defer></script>
+  <script src="/kanban.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

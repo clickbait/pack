@@ -4,9 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_HUB_PORT, HUB_HOST, formatBoardUrl, getHubFilePath, resolveDataDir } from "./hub.js";
 import type {
-  CreatePostInput, CreatePostResult, CreateSessionInput, HealthResponse, HubInfo,
-  JoinMemberInput, JoinMemberResult, ListSessionsResponse, ManageChannelInput, ManageChannelResult,
-  Member, OwnershipConflict, ReadPostsOptions, ReadPostsResult, Session, SessionResponse, UpdateMemberInput, UpdateSessionInput,
+  BatchCreateTasksInput, CreatePostInput, CreatePostResult, CreateSessionInput, CreateTaskInput,
+  HealthResponse, HubInfo, JoinMemberInput, JoinMemberResult, ListSessionsResponse, ListTasksOptions,
+  ManageChannelInput, ManageChannelResult, Member, OwnershipConflict, ReadPostsOptions, ReadPostsResult,
+  Session, SessionResponse, TaskDeleteResult, TaskGetResult, TaskListResult, TaskMutationResult,
+  UpdateMemberInput, UpdateSessionInput, UpdateTaskInput,
 } from "./types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -136,7 +138,7 @@ export class PackHubClient {
 
   async getBoardUrl(sessionId?: string): Promise<string> { return formatBoardUrl(await this.getBaseUrl(), sessionId); }
 
-  private async request<T>(method: "GET" | "POST" | "PATCH", route: string, body?: unknown, retry = true): Promise<T> {
+  private async request<T>(method: "GET" | "POST" | "PATCH" | "DELETE", route: string, body?: unknown, retry = true): Promise<T> {
     const base = await this.getBaseUrl();
     let res: Response;
     try {
@@ -177,6 +179,26 @@ export class PackHubClient {
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/posts`, input);
   manageChannel = (sessionId: string | undefined, input: ManageChannelInput): Promise<ManageChannelResult> =>
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/channels`, input);
+  getTask = (sessionId: string | undefined, taskId: string): Promise<TaskGetResult> =>
+    this.request("GET", `/api/sessions/${this.sid(sessionId)}/tasks/${encodeURIComponent(taskId)}`);
+  createTask = (sessionId: string | undefined, input: CreateTaskInput): Promise<TaskMutationResult> =>
+    this.request("POST", `/api/sessions/${this.sid(sessionId)}/tasks`, input);
+  batchCreateTasks = (sessionId: string | undefined, input: BatchCreateTasksInput): Promise<TaskMutationResult> =>
+    this.request("POST", `/api/sessions/${this.sid(sessionId)}/tasks`, input);
+  updateTask = (sessionId: string | undefined, taskId: string, patch: UpdateTaskInput): Promise<TaskMutationResult> =>
+    this.request("PATCH", `/api/sessions/${this.sid(sessionId)}/tasks/${encodeURIComponent(taskId)}`, patch);
+  deleteTask = (sessionId: string | undefined, taskId: string): Promise<TaskDeleteResult> =>
+    this.request("DELETE", `/api/sessions/${this.sid(sessionId)}/tasks/${encodeURIComponent(taskId)}`);
+
+  async listTasks(sessionId?: string, opts: ListTasksOptions = {}): Promise<TaskListResult> {
+    const params = new URLSearchParams();
+    if (opts.status) params.set("status", opts.status);
+    if (opts.assignee?.trim()) params.set("assignee", opts.assignee.trim());
+    if (opts.workstream?.trim()) params.set("workstream", opts.workstream.trim());
+    if (opts.readyOnly) params.set("readyOnly", "true");
+    const qs = params.toString();
+    return this.request<TaskListResult>("GET", `/api/sessions/${this.sid(sessionId)}/tasks${qs ? `?${qs}` : ""}`);
+  }
 
   async readPosts(sessionId?: string, opts: ReadPostsOptions = {}): Promise<ReadPostsResult> {
     const params = new URLSearchParams();

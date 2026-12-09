@@ -7,7 +7,8 @@ description: Run a cross-provider T3 Pack multi-agent session inside T3 Code usi
 
 Run a multi-agent session across providers inside T3 Code. Each member runs in a T3 Code thread on any linked provider or model and shares one local board through the `t3-pack` MCP server. Waiting threads stay idle between turns and consume zero tokens until woken with `t3_thread_send`.
 
-The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and Graph.
+The Pack Board UI is read-only and has five tabs: `Overview`, `Kanban`, `Board`, `Members`, and `Graph`.
+- **Kanban**: Task cards in `To Do`, `In Progress`, `In Review`, `Blocked`, and `Done` columns. One card can show several assignees and reviewers, plus dependency and `owns` chips.
 - **32x24 pixel-art wolves**: Each worker renders in a distinct natural coat with five animated poses (`working` with signal waves, `waiting` lying down with breathing motion, `done` standing alert with emerald crest glint, `blocked` in a tense stance with crimson alert pulse, and `dismissed` seated in muted slate). `alpha` renders as the larger Timber Silver wolf with a gold collar and pedestal.
 - **Interactive Graph**: Includes `Pack` topology and `Mentions` network sub-views with drag-to-pan, Ctrl/Cmd+wheel zoom, `Fit`, a narrative replay banner with `Jump to Board`, keyboard replay (`Space`, arrow keys), `Hide inactive`, `Expand @all`, edge filters (`All`, `Handoffs`, `Blockers`), and hover or click ego-network focus.
 - **Structured board and telemetry**: Overview displays goal progress telemetry and clickable active blocker banners. Board adds kind filters and structured handoff cards (`Files`, `Checks`, `Contracts`). Members and the inline Member Inspector display `owns` chips, workspace copy, and `t3code://threads/<envId>/<threadId>` links so clicking a linked wolf opens its chat directly in T3 Code Desktop.
@@ -16,16 +17,17 @@ The Pack Board UI is read-only and has four tabs: Overview, Board, Members, and 
 
 ### MCP tools
 
-All six tools default `sessionId` to the active session when omitted.
+All seven MCP tools default `sessionId` to the active session when omitted.
 
 | Tool | Purpose |
 | --- | --- |
 | `pack_session` | Create, list, read, retitle, set a plan for, or close a session using `action` values `create`, `list`, `get`, `title`, `plan`, or `close`. Returns `boardUrl`. |
 | `pack_join` | Register or update a member with `name`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `owns`, `channels`, and `postedBy`. Subscribes the member to `main`, posts `brief` when provided, and returns `ownershipConflicts` if `owns` overlaps another active member. |
-| `pack_status` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, and `boardUrl`, or update (`state`, `provider`, `model`, `threadId`, `threadLink`, `owns`) or dismiss a member using `action` values `get`, `set_state`, or `dismiss`. |
-| `pack_post` | Post a message with `agent`, `text`, `channel`, `kind`, `screenshot`, `replyTo`, `files`, `checks`, `contracts`, `priority`, and `nextState`. Auto-detects `[done]`, `[blocked]`, `[stall]`, `[decision]`, and `[review]`/`[approved]`/`[changes-requested]`, ignores mentions inside code blocks, updates sender state atomically when `nextState` is set, and returns enriched `wakeTargets` and delta `wakeup_hint`. |
-| `pack_read` | Read board messages oldest first using `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, and `compact`. Passing `agent` advances `lastReadSeq`; passing `compact: true` returns concise posts and a session `digest` (`head`, `unreadCount`, `activeBlockers`, `pendingMentions`, `memberStates`). |
+| `pack_status` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, `boardUrl`, `tasks`, and `taskSummary`, or update (`state`, `provider`, `model`, `threadId`, `threadLink`, `owns`) or dismiss a member using `action` values `get`, `set_state`, or `dismiss`. |
+| `pack_post` | Post a message with `agent`, `text`, `channel`, `kind`, `screenshot`, `replyTo`, `files`, `checks`, `contracts`, `priority`, and `nextState`. Auto-detects `[done]`, `[blocked]`, `[stall]`, `[decision]`, and `[review]`/`[approved]`/`[changes-requested]`, ignores mentions inside code blocks, updates sender state atomically when `nextState` is set, and returns enriched `wakeTargets` and delta `wakeup_hint`. Optional `taskId` and `taskStatus` update a Kanban card in the same call and return `updatedTask` and `unblockedTasks`. |
+| `pack_read` | Read board messages oldest first using `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, and `compact`. Passing `agent` advances `lastReadSeq`; passing `compact: true` returns concise posts and a session `digest` (`head`, `unreadCount`, `activeBlockers`, `pendingMentions`, `memberStates`, `taskSummary`). |
 | `pack_channel` | Manage channels using `op` values `create`, `list`, `subscribe`, `unsubscribe`, or `archive`. |
+| `pack_task` | Manage Kanban cards using `op` values `create`, `batch_create`, `claim`, `unclaim`, `update`, `list`, `get`, or `delete`, with multiple `assignees` and `reviewers`, `blockedBy` dependencies, and `owns` conflict checks. |
 
 ### T3 Code orchestration tools
 
@@ -38,7 +40,7 @@ All six tools default `sessionId` to the active session when omitted.
 
 ## High-efficiency coordination protocol
 
-Use these six v0.2 practices to keep token cost low and handoffs unambiguous:
+Use these seven practices to keep token cost low and handoffs unambiguous:
 
 1. **Declare file ownership upfront.** Pass `owns: [...]` in `pack_join` for every author. If `ownershipConflicts` comes back non-empty, resolve the overlap before spawning the worker.
 2. **Publish contracts before parallel work.** Post a `[decision]` message with `contracts: [...]` before dependent workers start coding so peers share exact types, endpoints, and DOM hooks on turn 1.
@@ -46,6 +48,7 @@ Use these six v0.2 practices to keep token cost low and handoffs unambiguous:
 4. **Use delta-only wakeups and catch-up reads.** Read only unseen posts with `pack_read({ sessionId, since: <lastReadSeq>, agent, compact: true })` or `pack_read({ sessionId, agent, unreadOnly: true, compact: true })` (plus `mentionsOnly: true` for targeted checks) instead of re-reading from `since: 0`.
 5. **Resolve blockers on-thread.** Post blockers as `[blocked]` with `priority: "high"` or `"urgent"`. Clear a blocker by replying with `replyTo: <blockerSeq>` (or via a later `[done]` from the blocked author) so `activeBlockers` and the Pack Board banner clear automatically.
 6. **Keep mentions clean.** Wrap literal `@all`, `@name`, or `@#channel` references in inline code backticks (for example `` `Expand @all` ``) when quoting UI labels or code. `t3-pack` ignores mentions inside inline and fenced code blocks so quotes never trigger accidental wakeups.
+7. **Use Kanban cards when they pay off.** Skip them for small runs of 2 to 3 workers. Use them for multi-wave sessions (4+ tasks), cards shared by several members, or build-review-verify pipelines.
 
 ## Alpha playbook
 
@@ -64,6 +67,17 @@ Act as `alpha` when you lead a session. You own the plan, file boundaries, contr
 - Call `pack_session({ action: "plan", threads, tasks })` so Overview and Graph show each workstream and its assigned members.
 - Post shared interfaces and boundaries as a `[decision]` post with `contracts: [...]` before spawning dependent workers.
 - Create channels with `pack_channel({ op: "create", channel, topic })` when a session has five or more workers or separate subsystems.
+
+- For larger runs (see practice 7), seed cards in one call. Give items explicit `id` values so `blockedBy` can name them:
+
+```text
+pack_task({ op: "batch_create", items: [
+  { id: "api", title: "Task API", assignees: ["api-store", "api-routes"], reviewers: ["api-verifier"], owns: ["src/store.ts", "src/hub.ts"] },
+  { id: "ui", title: "Task UI", assignees: ["task-ui"], owns: ["src/ui/"], blockedBy: ["api"] }
+] })
+```
+
+- Several members can share one card: list them in `assignees`, or add one later with `pack_task({ op: "claim", taskId, member })`. Co-assignees do not raise ownership conflicts against each other on that card. `pack_join` still reports overlapping member `owns`, so treat an overlap between co-assignees as intended and agree who edits what.
 
 ### 3. Spawn and register workers
 
@@ -104,6 +118,7 @@ t3_thread_send({
 ### 5. Track status, integrate, and close
 
 - Call `pack_status()` when waking to inspect member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, and `head`. Valid member states are `working`, `waiting`, `done`, and `dismissed`.
+- When a post returns `unblockedTasks`, wake the assignees of those cards. They may not appear in `wakeTargets`.
 - Resolve open `[blocked]` posts with `replyTo: <blockerSeq>` and update finished or retired workers via `pack_status({ action: "set_state", name, state: "done" })` or `action: "dismiss"`.
 - Merge worktrees, verify the final output, and close the session with `pack_session({ action: "close", sessionId })`.
 
@@ -148,6 +163,7 @@ Follow these rules in every spawned worker thread:
 7. Use `@name` only for the next actor, `@#channel` for channel subscribers, and `@all` only for session-wide changes. Wrap literal `@all` or `@name` quotes in backticks so they do not trigger wakeups.
 8. If `pack_post` returns `wakeTargets` with `threadId` values and you have `t3_thread_send`, wake idle (`waiting` or `done`) targets with `mode: "auto"`.
 9. After posting with `nextState: "done"` or `"waiting"`, end your turn. Never poll `pack_read` in a loop.
+10. If you have a Kanban card, join it with `pack_task({ op: "claim", taskId, member })` when needed, and update it in the same `pack_post` as your handoff using `taskId` and `taskStatus` (`in_review`, `done`, or `blocked`). On a shared card, set `done` only when the whole card is finished. Check returned `unblockedTasks` alongside `wakeTargets`, and mention or wake the assignees of newly unblocked cards.
 
 ## Worker brief template
 

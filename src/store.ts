@@ -3,22 +3,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
-  ActiveBlocker, Channel, CreatePostInput, CreatePostResult, CreateSessionInput, DecisionSummary,
-  JoinMemberInput, JoinMemberResult, ListSessionsResponse, ManageChannelInput, ManageChannelResult,
-  Member, MemberState, OwnershipConflict, PackIndex, PlanThread, Post, PostKind, PostPriority,
-  PostScreenshot, ReadPostsOptions, ReadPostsResult, Session, SessionPlan, SessionStatus,
-  SessionSummary, UpdateMemberInput, UpdateSessionInput, WakeTarget,
+  ActiveBlocker, BatchCreateTasksInput, Channel, CreatePostInput, CreatePostResult, CreateSessionInput,
+  CreateTaskInput, DecisionSummary, JoinMemberInput, JoinMemberResult, ListSessionsResponse,
+  ListTasksOptions, ManageChannelInput, ManageChannelResult, Member, MemberState, OwnershipConflict,
+  PackIndex, PlanThread, Post, PostKind, PostPriority, PostScreenshot, ReadPostsOptions, ReadPostsResult,
+  Session, SessionPlan, SessionStatus, SessionSummary, TaskBoardSummary, TaskCard, TaskDeleteResult,
+  TaskGetResult, TaskListResult, TaskMutationResult, TaskStatus, UpdateMemberInput, UpdateSessionInput,
+  UpdateTaskInput, WakeTarget,
 } from "./types.js";
 
 export const DEFAULT_CHANNEL = "main";
 export const DEFAULT_LEAD = "alpha";
 
 const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const THREAD_LINK_RE = /^(?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+$/;
 const MD_THREAD_LINK_RE = /^\[[^\]]*\]\(((?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+)\)$/;
 const UNSAFE_PCT_RE = /%(?:00|2e|2f|5c)/i;
 const MEMBER_STATES = new Set<MemberState>(["working", "waiting", "done", "dismissed"]);
 const SESSION_STATUSES = new Set<SessionStatus>(["active", "closed"]);
+const TASK_STATUSES = new Set<TaskStatus>(["todo", "in_progress", "in_review", "blocked", "done"]);
 const POST_KINDS = new Set<PostKind>(["brief", "message", "done", "blocker", "stall", "user", "decision", "review"]);
 const POST_PRIORITIES = new Set<PostPriority>(["normal", "high", "urgent"]);
 const MEMBER_STRING_KEYS = ["role", "provider", "model", "threadId", "workspace", "brief"] as const;
@@ -43,6 +47,14 @@ export function sanitizeSessionId(raw: string): string {
   const id = raw.trim();
   if (!id || id === "active" || id.includes("..") || id.includes("\0") || !SESSION_ID_RE.test(id)) {
     throw new PackStoreError(`Invalid session id: "${raw}"`, 400);
+  }
+  return id;
+}
+
+export function sanitizeTaskId(raw: string): string {
+  const id = raw.trim();
+  if (!id || id.includes("..") || id.includes("\0") || !TASK_ID_RE.test(id)) {
+    throw new PackStoreError(`Invalid task id: "${raw}"`, 400);
   }
   return id;
 }
@@ -96,6 +108,152 @@ export function findOwnershipConflicts(session: Session, memberName: string, own
     }
   }
   return conflicts;
+}
+
+const getSessionTasks = (session: Session): TaskCard[] => (Array.isArray(session.tasks) ? session.tasks : []);
+
+export function findTaskOwnershipConflicts(
+  session: Session,
+  taskId: string | undefined,
+  assignees: string[],
+  owns?: string[],
+): OwnershipConflict[] {
+  if (!owns?.length) return [];
+  const normalized = normalizeOwns(owns);
+  if (!normalized.length) return [];
+  const selfLower = taskId?.toLowerCase();
+  const assigneeSet = new Set(assignees.map((a) => a.toLowerCase()));
+  const conflicts: OwnershipConflict[] = [];
+
+  for (const other of getSessionTasks(session)) {
+    if (selfLower && other.id.toLowerCase() === selfLower) continue;
+    if (other.status === "done") continue;
+    if (!other.owns?.length) continue;
+    const otherAssignees = new Set(other.assignees.map((a) => a.toLowerCase()));
+    const identicalNonEmpty = assigneeSet.size > 0 && assigneeSet.size === otherAssignees.size &&
+      [...assigneeSet].every((a) => otherAssignees.has(a));
+    if (identicalNonEmpty) continue;
+    const otherOwns = normalizeOwns(other.owns);
+    for (const p of normalized) {
+      for (const op of otherOwns) {
+        if (pathsOverlap(p, op)) {
+          conflicts.push({ member: `task:${other.id}`, path: p, conflictingPath: op });
+        }
+      }
+    }
+  }
+
+  for (const m of Object.values(session.members)) {
+    if (m.state === "dismissed" || m.state === "done") continue;
+    if (assigneeSet.has(m.name.toLowerCase())) continue;
+    if (!m.owns?.length) continue;
+    for (const p of normalized) {
+      for (const mp of m.owns) {
+        if (pathsOverlap(p, mp)) {
+          conflicts.push({ member: m.name, path: p, conflictingPath: mp });
+        }
+      }
+    }
+  }
+  return conflicts;
+}
+
+function validateTaskDag(tasks: TaskCard[]): void {
+  const byLower = new Map<string, TaskCard>();
+  for (const t of tasks) byLower.set(t.id.toLowerCase(), t);
+
+  for (const t of tasks) {
+    for (const dep of t.blockedBy ?? []) {
+      const depLower = dep.toLowerCase();
+      if (depLower === t.id.toLowerCase()) {
+        throw new PackStoreError(`Task ${t.id} cannot depend on itself`, 400);
+      }
+      if (!byLower.has(depLower)) {
+        throw new PackStoreError(`Task ${t.id} references unknown dependency: ${dep}`, 400);
+      }
+    }
+  }
+
+  const color = new Map<string, 0 | 1 | 2>();
+  for (const startId of byLower.keys()) {
+    if ((color.get(startId) ?? 0) !== 0) continue;
+    const frames: Array<{ idLower: string; deps: string[]; idx: number }> = [
+      { idLower: startId, deps: byLower.get(startId)!.blockedBy ?? [], idx: 0 },
+    ];
+    const pathIds: string[] = [byLower.get(startId)!.id];
+    color.set(startId, 1);
+
+    while (frames.length > 0) {
+      const top = frames[frames.length - 1];
+      if (top.idx < top.deps.length) {
+        const depLower = top.deps[top.idx++].toLowerCase();
+        const state = color.get(depLower) ?? 0;
+        if (state === 1) {
+          const start = pathIds.findIndex((s) => s.toLowerCase() === depLower);
+          const cycle = [...pathIds.slice(start), byLower.get(depLower)!.id].join(" -> ");
+          throw new PackStoreError(`Dependency cycle detected: ${cycle}`, 400);
+        }
+        if (state === 0) {
+          const depTask = byLower.get(depLower)!;
+          color.set(depLower, 1);
+          pathIds.push(depTask.id);
+          frames.push({ idLower: depLower, deps: depTask.blockedBy ?? [], idx: 0 });
+        }
+      } else {
+        frames.pop();
+        pathIds.pop();
+        color.set(top.idLower, 2);
+      }
+    }
+  }
+}
+
+export function getUnresolvedDeps(session: Session, task: TaskCard): string[] {
+  if (!task.blockedBy?.length) return [];
+  const byLower = new Map(getSessionTasks(session).map((t) => [t.id.toLowerCase(), t]));
+  const unresolved: string[] = [];
+  for (const dep of task.blockedBy) {
+    const target = byLower.get(dep.toLowerCase());
+    if (target && target.status !== "done") unresolved.push(target.id);
+  }
+  return unresolved;
+}
+
+export function getUnresolvedDepsMap(session: Session): Record<string, string[]> {
+  const map: Record<string, string[]> = {};
+  for (const t of getSessionTasks(session)) {
+    map[t.id] = getUnresolvedDeps(session, t);
+  }
+  return map;
+}
+
+export function getTaskBoardSummary(session: Session): TaskBoardSummary {
+  const tasks = getSessionTasks(session);
+  const counts: Record<TaskStatus, number> = {
+    todo: 0, in_progress: 0, in_review: 0, blocked: 0, done: 0,
+  };
+  const readyIds: string[] = [];
+  const blockedIds: string[] = [];
+  const inReviewIds: string[] = [];
+  const unresolvedMap = getUnresolvedDepsMap(session);
+
+  for (const t of tasks) {
+    counts[t.status] += 1;
+    const unresolved = unresolvedMap[t.id] ?? [];
+    if (t.status === "todo" && unresolved.length === 0) readyIds.push(t.id);
+    if (t.status === "blocked" || (t.status !== "done" && unresolved.length > 0)) blockedIds.push(t.id);
+    if (t.status === "in_review") inReviewIds.push(t.id);
+  }
+  return { total: tasks.length, counts, readyIds, blockedIds, inReviewIds };
+}
+
+function findNewlyUnblockedTasks(session: Session, completedTaskId: string): TaskCard[] {
+  const targetLower = completedTaskId.toLowerCase();
+  return getSessionTasks(session).filter((t) =>
+    t.status !== "done" &&
+    Boolean(t.blockedBy?.some((d) => d.toLowerCase() === targetLower)) &&
+    getUnresolvedDeps(session, t).length === 0,
+  );
 }
 
 export function getActiveBlockers(session: Session): ActiveBlocker[] {
@@ -339,6 +497,7 @@ export class PackStore {
     opts?: {
       kind?: PostKind; extraMentions?: string[]; screenshot?: PostScreenshot;
       replyTo?: number; files?: string[]; checks?: string[]; contracts?: string[]; priority?: PostPriority;
+      taskId?: string; taskStatus?: TaskStatus;
     },
   ): { post: Post; parsed: ParsedPostMetadata } {
     const parsed = parsePostText(text, agent, Object.keys(session.members));
@@ -358,6 +517,8 @@ export class PackStore {
       ...(checks ? { checks } : {}),
       ...(contracts ? { contracts } : {}),
       ...(opts?.priority !== undefined ? { priority: opts.priority } : {}),
+      ...(opts?.taskId !== undefined ? { taskId: opts.taskId } : {}),
+      ...(opts?.taskStatus !== undefined ? { taskStatus: opts.taskStatus } : {}),
     };
     session.posts.push(post);
     const senderKey = this.findMemberKey(session, agent);
@@ -391,6 +552,10 @@ export class PackStore {
     const resolvedId = this.resolveSessionId(id);
     const session = readJson<Session>(this.sessionPath(resolvedId));
     if (!session) throw new PackStoreError(`Session not found: ${resolvedId}`, 404);
+    if (!Array.isArray(session.tasks)) session.tasks = [];
+    if (typeof session.taskSeq !== "number" || !Number.isInteger(session.taskSeq) || session.taskSeq < 0) {
+      session.taskSeq = 0;
+    }
     return session;
   }
 
@@ -408,7 +573,7 @@ export class PackStore {
       id, title: input.title?.trim() || plan?.goalTitle?.trim() || "Pack Session",
       status: "active", createdAt: ts, updatedAt: ts, head: 0, ...(plan ? { plan } : {}),
       channels: { [DEFAULT_CHANNEL]: { name: DEFAULT_CHANNEL, topic: "Main session board", createdBy: "system", createdAt: ts, archived: false, subscribers: [] } },
-      members: {}, posts: [],
+      members: {}, posts: [], tasks: [], taskSeq: 0,
     };
     this.saveSession(session, input.setActive !== false);
     return session;
@@ -490,10 +655,17 @@ export class PackStore {
     if (input.kind !== undefined && !POST_KINDS.has(input.kind)) throw new PackStoreError(`Invalid post kind: "${String(input.kind)}"`, 400);
     if (input.priority !== undefined && !POST_PRIORITIES.has(input.priority)) throw new PackStoreError(`Invalid post priority: "${String(input.priority)}"`, 400);
     if (input.nextState !== undefined && !MEMBER_STATES.has(input.nextState)) throw new PackStoreError(`Invalid nextState: "${String(input.nextState)}"`, 400);
+    if (input.taskStatus !== undefined && !TASK_STATUSES.has(input.taskStatus)) throw new PackStoreError(`Invalid taskStatus: "${String(input.taskStatus)}"`, 400);
+    if (input.taskStatus !== undefined && !input.taskId?.trim()) throw new PackStoreError("taskId is required when taskStatus is provided", 400);
     if (input.replyTo !== undefined) {
       if (!Number.isInteger(input.replyTo) || input.replyTo < 1 || input.replyTo > session.head) {
         throw new PackStoreError(`Invalid replyTo: post #${String(input.replyTo)} does not exist (head is #${session.head})`, 400);
       }
+    }
+    let linkedTask: TaskCard | undefined;
+    if (input.taskId !== undefined) {
+      linkedTask = this.findTask(session, input.taskId);
+      if (!linkedTask) throw new PackStoreError(`Task not found: ${sanitizeTaskId(input.taskId)}`, 404);
     }
     const agent = normalizeMemberName(input.agent);
     const senderKey = this.findMemberKey(session, agent);
@@ -508,6 +680,7 @@ export class PackStore {
     const { post, parsed } = this.appendPost(session, canonicalAgent, chName, input.text, ts, {
       kind: input.kind, screenshot: input.screenshot, replyTo: input.replyTo,
       files: input.files, checks: input.checks, contracts: input.contracts, priority: input.priority,
+      taskId: linkedTask?.id, taskStatus: input.taskStatus,
     });
     let updatedMemberState: MemberState | undefined;
     if (input.nextState !== undefined && senderKey) {
@@ -515,10 +688,25 @@ export class PackStore {
       session.members[senderKey].updatedAt = ts;
       updatedMemberState = input.nextState;
     }
+    let unblockedTasks: TaskCard[] = [];
+    if (linkedTask) {
+      const prevStatus = linkedTask.status;
+      linkedTask.lastPostSeq = post.seq;
+      linkedTask.updatedAt = ts;
+      if (input.taskStatus !== undefined) linkedTask.status = input.taskStatus;
+      if (prevStatus !== "done" && linkedTask.status === "done") {
+        unblockedTasks = findNewlyUnblockedTasks(session, linkedTask.id);
+      }
+    }
     const wakeTargets = computeWakeTargets(session, canonicalAgent, parsed);
     session.updatedAt = ts;
     this.saveSession(session);
-    return { post, head: session.head, wakeTargets, ...(updatedMemberState !== undefined ? { memberState: updatedMemberState } : {}) };
+    return {
+      post, head: session.head, wakeTargets,
+      ...(updatedMemberState !== undefined ? { memberState: updatedMemberState } : {}),
+      ...(linkedTask ? { updatedTask: linkedTask } : {}),
+      ...(unblockedTasks.length ? { unblockedTasks } : {}),
+    };
   }
 
   readPosts(sessionId: string | undefined, opts: ReadPostsOptions = {}): ReadPostsResult {
@@ -613,5 +801,347 @@ export class PackStore {
     if (!key) return 0;
     const m = session.members[key];
     return session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== m.name.toLowerCase()).length;
+  }
+
+  private normalizeMemberList(session: Session, rawList?: string[]): string[] {
+    if (!rawList?.length) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawList) {
+      const cleaned = normalizeMemberName(raw);
+      const key = this.findMemberKey(session, cleaned);
+      const canonical = key ? session.members[key].name : cleaned;
+      const lower = canonical.toLowerCase();
+      if (!seen.has(lower)) { seen.add(lower); out.push(canonical); }
+    }
+    return out;
+  }
+
+  private findTask(session: Session, rawId: string): TaskCard | undefined {
+    const safe = sanitizeTaskId(rawId);
+    const lower = safe.toLowerCase();
+    return getSessionTasks(session).find((t) => t.id.toLowerCase() === lower);
+  }
+
+  private nextTaskId(session: Session, takenLower: Set<string>): string {
+    session.taskSeq = typeof session.taskSeq === "number" && Number.isInteger(session.taskSeq) && session.taskSeq >= 0
+      ? session.taskSeq : 0;
+    let id: string;
+    do {
+      session.taskSeq += 1;
+      id = `T${session.taskSeq}`;
+    } while (takenLower.has(id.toLowerCase()));
+    return id;
+  }
+
+  private canonicalizeBlockedBy(rawDeps: string[] | undefined, idMap: Map<string, string>): string[] | undefined {
+    if (!rawDeps?.length) return undefined;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawDeps) {
+      const safe = sanitizeTaskId(raw);
+      const lower = safe.toLowerCase();
+      const canonical = idMap.get(lower) ?? safe;
+      if (!seen.has(lower)) { seen.add(lower); out.push(canonical); }
+    }
+    return out.length ? out : undefined;
+  }
+
+  private buildTaskCard(
+    session: Session,
+    input: CreateTaskInput,
+    ts: string,
+    takenLower: Set<string>,
+    defaultCreatedBy: string,
+  ): TaskCard {
+    const title = input.title?.trim();
+    if (!title) throw new PackStoreError("Task title cannot be empty", 400);
+    if (input.status !== undefined && !TASK_STATUSES.has(input.status)) {
+      throw new PackStoreError(`Invalid task status: "${String(input.status)}"`, 400);
+    }
+    if (input.priority !== undefined && !POST_PRIORITIES.has(input.priority)) {
+      throw new PackStoreError(`Invalid task priority: "${String(input.priority)}"`, 400);
+    }
+    let id: string;
+    if (input.id !== undefined) {
+      id = sanitizeTaskId(input.id);
+      if (takenLower.has(id.toLowerCase())) {
+        throw new PackStoreError(`Task already exists: ${id}`, 409);
+      }
+    } else {
+      id = this.nextTaskId(session, takenLower);
+    }
+    takenLower.add(id.toLowerCase());
+
+    const assignees = this.normalizeMemberList(session, input.assignees);
+    const reviewers = this.normalizeMemberList(session, input.reviewers);
+    const owns = input.owns ? normalizeOwns(input.owns) : [];
+    const rawCreator = input.createdBy?.trim() ? normalizeMemberName(input.createdBy) : defaultCreatedBy;
+    const creatorKey = this.findMemberKey(session, rawCreator);
+    const createdBy = creatorKey ? session.members[creatorKey].name : rawCreator;
+    const blockedBy = input.blockedBy?.length ? input.blockedBy.map(sanitizeTaskId) : undefined;
+
+    return {
+      id,
+      title,
+      ...(input.description?.trim() ? { description: input.description } : {}),
+      status: input.status ?? "todo",
+      assignees,
+      ...(reviewers.length ? { reviewers } : {}),
+      ...(owns.length ? { owns } : {}),
+      ...(blockedBy ? { blockedBy } : {}),
+      ...(input.workstream?.trim() ? { workstream: input.workstream.trim() } : {}),
+      ...(input.priority !== undefined ? { priority: input.priority } : {}),
+      createdBy,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  }
+
+  createTask(sessionId: string | undefined, input: CreateTaskInput): TaskMutationResult {
+    const session = this.getSession(sessionId);
+    const ts = nowIso();
+    const existing = getSessionTasks(session);
+    const origSeq = session.taskSeq ?? 0;
+    const takenLower = new Set(existing.map((t) => t.id.toLowerCase()));
+    let card: TaskCard;
+    try {
+      card = this.buildTaskCard(session, input, ts, takenLower, DEFAULT_LEAD);
+      const idMap = new Map<string, string>(existing.map((t) => [t.id.toLowerCase(), t.id]));
+      idMap.set(card.id.toLowerCase(), card.id);
+      const canonDeps = this.canonicalizeBlockedBy(card.blockedBy, idMap);
+      if (canonDeps) card.blockedBy = canonDeps; else delete card.blockedBy;
+      const nextTasks = [...existing, card];
+      validateTaskDag(nextTasks);
+      session.tasks = nextTasks;
+    } catch (err) {
+      session.taskSeq = origSeq;
+      throw err;
+    }
+
+    const ownershipConflicts = card.status !== "done" && card.owns?.length
+      ? findTaskOwnershipConflicts(session, card.id, card.assignees, card.owns) : [];
+    session.updatedAt = ts;
+    this.saveSession(session);
+    return {
+      task: card,
+      tasks: session.tasks,
+      summary: getTaskBoardSummary(session),
+      ...(ownershipConflicts.length ? { ownershipConflicts } : {}),
+    };
+  }
+
+  batchCreateTasks(sessionId: string | undefined, input: BatchCreateTasksInput): TaskMutationResult {
+    if (!Array.isArray(input.items) || input.items.length === 0) {
+      throw new PackStoreError("Batch create requires at least one task item", 400);
+    }
+    const session = this.getSession(sessionId);
+    const ts = nowIso();
+    const existing = getSessionTasks(session);
+    const origSeq = session.taskSeq ?? 0;
+    const takenLower = new Set(existing.map((t) => t.id.toLowerCase()));
+    const defaultCreator = input.createdBy?.trim() ? normalizeMemberName(input.createdBy) : DEFAULT_LEAD;
+    const created: TaskCard[] = [];
+
+    try {
+      for (const item of input.items) {
+        created.push(this.buildTaskCard(session, item, ts, takenLower, defaultCreator));
+      }
+      const nextTasks = [...existing, ...created];
+      const idMap = new Map<string, string>(nextTasks.map((t) => [t.id.toLowerCase(), t.id]));
+      for (const card of created) {
+        const canonDeps = this.canonicalizeBlockedBy(card.blockedBy, idMap);
+        if (canonDeps) card.blockedBy = canonDeps; else delete card.blockedBy;
+      }
+      validateTaskDag(nextTasks);
+      session.tasks = nextTasks;
+    } catch (err) {
+      session.taskSeq = origSeq;
+      throw err;
+    }
+
+    const ownershipConflicts: OwnershipConflict[] = [];
+    const seenConflict = new Set<string>();
+    for (const card of created) {
+      if (card.status === "done" || !card.owns?.length) continue;
+      for (const c of findTaskOwnershipConflicts(session, card.id, card.assignees, card.owns)) {
+        const key = `${c.member}\0${c.path}\0${c.conflictingPath}`;
+        if (!seenConflict.has(key)) { seenConflict.add(key); ownershipConflicts.push(c); }
+      }
+    }
+
+    session.updatedAt = ts;
+    this.saveSession(session);
+    return {
+      created,
+      tasks: session.tasks,
+      summary: getTaskBoardSummary(session),
+      ...(ownershipConflicts.length ? { ownershipConflicts } : {}),
+    };
+  }
+
+  listTasks(sessionId: string | undefined, opts: ListTasksOptions = {}): TaskListResult {
+    const session = this.getSession(sessionId);
+    if (opts.status !== undefined && !TASK_STATUSES.has(opts.status)) {
+      throw new PackStoreError(`Invalid task status: "${String(opts.status)}"`, 400);
+    }
+    const allTasks = getSessionTasks(session);
+    const unresolvedDepsById = getUnresolvedDepsMap(session);
+    const summary = getTaskBoardSummary(session);
+    const assigneeLower = opts.assignee?.trim() ? normalizeMemberName(opts.assignee).toLowerCase() : undefined;
+    const wsLower = opts.workstream?.trim() ? opts.workstream.trim().toLowerCase() : undefined;
+
+    const tasks = allTasks.filter((t) => {
+      if (opts.status !== undefined && t.status !== opts.status) return false;
+      if (assigneeLower && !t.assignees.some((a) => a.toLowerCase() === assigneeLower)) return false;
+      if (wsLower && (t.workstream ?? "").toLowerCase() !== wsLower) return false;
+      if (opts.readyOnly && !(t.status === "todo" && (unresolvedDepsById[t.id]?.length ?? 0) === 0)) return false;
+      return true;
+    });
+    return { tasks, summary, unresolvedDepsById };
+  }
+
+  getTask(sessionId: string | undefined, taskId: string): TaskGetResult {
+    const session = this.getSession(sessionId);
+    const task = this.findTask(session, taskId);
+    if (!task) throw new PackStoreError(`Task not found: ${sanitizeTaskId(taskId)}`, 404);
+    const unresolvedDeps = getUnresolvedDeps(session, task);
+    const lower = task.id.toLowerCase();
+    const blocksIds = getSessionTasks(session)
+      .filter((t) => t.blockedBy?.some((d) => d.toLowerCase() === lower))
+      .map((t) => t.id);
+    return { task, unresolvedDeps, blocksIds };
+  }
+
+  updateTask(sessionId: string | undefined, taskId: string, patch: UpdateTaskInput): TaskMutationResult {
+    const session = this.getSession(sessionId);
+    const safeId = sanitizeTaskId(taskId);
+    const tasks = getSessionTasks(session);
+    const idx = tasks.findIndex((t) => t.id.toLowerCase() === safeId.toLowerCase());
+    if (idx < 0) throw new PackStoreError(`Task not found: ${safeId}`, 404);
+    const existing = tasks[idx];
+    const ts = nowIso();
+
+    if (patch.title !== undefined && !patch.title.trim()) {
+      throw new PackStoreError("Task title cannot be empty", 400);
+    }
+    if (patch.status !== undefined && !TASK_STATUSES.has(patch.status)) {
+      throw new PackStoreError(`Invalid task status: "${String(patch.status)}"`, 400);
+    }
+    if (patch.priority !== undefined && !POST_PRIORITIES.has(patch.priority)) {
+      throw new PackStoreError(`Invalid task priority: "${String(patch.priority)}"`, 400);
+    }
+
+    const next: TaskCard = {
+      ...existing,
+      assignees: [...existing.assignees],
+      ...(existing.reviewers ? { reviewers: [...existing.reviewers] } : {}),
+      ...(existing.owns ? { owns: [...existing.owns] } : {}),
+      ...(existing.blockedBy ? { blockedBy: [...existing.blockedBy] } : {}),
+    };
+
+    if (patch.title !== undefined) next.title = patch.title.trim();
+    if (patch.description !== undefined) {
+      if (patch.description.trim()) next.description = patch.description;
+      else delete next.description;
+    }
+    if (patch.workstream !== undefined) {
+      if (patch.workstream.trim()) next.workstream = patch.workstream.trim();
+      else delete next.workstream;
+    }
+    if (patch.priority !== undefined) next.priority = patch.priority;
+    if (patch.reviewers !== undefined) {
+      const revs = this.normalizeMemberList(session, patch.reviewers);
+      if (revs.length) next.reviewers = revs; else delete next.reviewers;
+    }
+    if (patch.owns !== undefined) {
+      const norm = normalizeOwns(patch.owns);
+      if (norm.length) next.owns = norm; else delete next.owns;
+    }
+    if (patch.assignees !== undefined) {
+      next.assignees = this.normalizeMemberList(session, patch.assignees);
+    }
+    if (patch.addAssignees?.length) {
+      next.assignees = this.normalizeMemberList(session, [...next.assignees, ...patch.addAssignees]);
+    }
+    if (patch.removeAssignees?.length) {
+      const rem = new Set(patch.removeAssignees.map((a) => normalizeMemberName(a).toLowerCase()));
+      next.assignees = next.assignees.filter((a) => !rem.has(a.toLowerCase()));
+    }
+    if (patch.claimBy !== undefined) {
+      const toClaim = Array.isArray(patch.claimBy) ? patch.claimBy : [patch.claimBy];
+      next.assignees = this.normalizeMemberList(session, [...next.assignees, ...toClaim]);
+    }
+    if (patch.unclaimBy !== undefined) {
+      const toUnclaim = Array.isArray(patch.unclaimBy) ? patch.unclaimBy : [patch.unclaimBy];
+      const rem = new Set(toUnclaim.map((a) => normalizeMemberName(a).toLowerCase()));
+      next.assignees = next.assignees.filter((a) => !rem.has(a.toLowerCase()));
+    }
+    if (patch.blockedBy !== undefined) {
+      const idMap = new Map<string, string>(tasks.map((t) => [t.id.toLowerCase(), t.id]));
+      const canonDeps = this.canonicalizeBlockedBy(patch.blockedBy, idMap);
+      if (canonDeps) next.blockedBy = canonDeps; else delete next.blockedBy;
+    }
+
+    const candidateTasks = [...tasks];
+    candidateTasks[idx] = next;
+    validateTaskDag(candidateTasks);
+
+    const prevStatus = existing.status;
+    if (patch.status !== undefined) {
+      next.status = patch.status;
+    } else if (patch.claimBy !== undefined) {
+      const unresolved = getUnresolvedDeps({ ...session, tasks: candidateTasks }, next);
+      if (next.status === "todo" && unresolved.length === 0 && patch.moveToInProgress !== false) {
+        next.status = "in_progress";
+      }
+    } else if (patch.unclaimBy !== undefined) {
+      if (next.status === "in_progress" && next.assignees.length === 0) {
+        next.status = "todo";
+      }
+    }
+
+    next.updatedAt = ts;
+    session.tasks = candidateTasks;
+
+    const unblockedTasks = prevStatus !== "done" && next.status === "done"
+      ? findNewlyUnblockedTasks(session, next.id) : [];
+    const ownershipConflicts = next.status !== "done" && next.owns?.length
+      ? findTaskOwnershipConflicts(session, next.id, next.assignees, next.owns) : [];
+
+    session.updatedAt = ts;
+    this.saveSession(session);
+    return {
+      task: next,
+      tasks: session.tasks,
+      summary: getTaskBoardSummary(session),
+      ...(unblockedTasks.length ? { unblockedTasks } : {}),
+      ...(ownershipConflicts.length ? { ownershipConflicts } : {}),
+    };
+  }
+
+  deleteTask(sessionId: string | undefined, taskId: string): TaskDeleteResult {
+    const session = this.getSession(sessionId);
+    const safeId = sanitizeTaskId(taskId);
+    const tasks = getSessionTasks(session);
+    const idx = tasks.findIndex((t) => t.id.toLowerCase() === safeId.toLowerCase());
+    if (idx < 0) throw new PackStoreError(`Task not found: ${safeId}`, 404);
+    const deletedId = tasks[idx].id;
+    const deletedLower = deletedId.toLowerCase();
+    const ts = nowIso();
+
+    const remaining = tasks.filter((_, i) => i !== idx);
+    for (const t of remaining) {
+      if (t.blockedBy?.some((d) => d.toLowerCase() === deletedLower)) {
+        const filtered = t.blockedBy.filter((d) => d.toLowerCase() !== deletedLower);
+        if (filtered.length) t.blockedBy = filtered; else delete t.blockedBy;
+        t.updatedAt = ts;
+      }
+    }
+
+    session.tasks = remaining;
+    session.updatedAt = ts;
+    this.saveSession(session);
+    return { deletedId, tasks: session.tasks, summary: getTaskBoardSummary(session) };
   }
 }

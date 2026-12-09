@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -399,11 +400,13 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const htmlText = await htmlRes.text();
     expect(htmlText).toContain("T3 Pack");
     expect(htmlText).toContain("Overview");
+    expect(htmlText).toContain("Kanban");
     expect(htmlText).toContain("Board");
     expect(htmlText).toContain("Members");
     expect(htmlText).toContain("Graph");
     expect(htmlText).toContain('src="/wolves.js"');
     expect(htmlText).toContain('src="/graph.js"');
+    expect(htmlText).toContain('src="/kanban.js"');
     expect(htmlText).toContain('src="/app.js"');
     expect(htmlText).not.toMatch(/<form\b/i);
     expect(htmlText).not.toMatch(LEGACY_JARGON_RE);
@@ -457,6 +460,125 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(graphText).toContain("panX");
     expect(graphText).toContain("panY");
     expect(graphText).toContain('"Fit"');
+
+    // Verify /kanban.js served with 200, application/javascript; charset=utf-8, and strict SECURITY_HEADERS / CSP
+    const kanbanRes = await fetch(`${hub.url}/kanban.js`);
+    expect(kanbanRes.status).toBe(200);
+    expect(kanbanRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+    expect(kanbanRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(kanbanRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(kanbanRes.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    expect(kanbanRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+    const kanbanText = await kanbanRes.text();
+    expect(kanbanText).toContain("window.PackKanban");
+    expect(kanbanText).toContain("renderKanban");
+    expect(kanbanText).toContain("summarizeTasks");
+    expect(kanbanText).not.toMatch(/\b(POST|PATCH|DELETE)\b/);
+
+    // Execute kanban.js in VM to verify syntax and PackKanban.summarizeTasks + renderKanban behavior
+    type StubNode = {
+      tag: string;
+      className: string;
+      text: string;
+      attrs: Record<string, string>;
+      children: StubNode[];
+      value: string;
+      classList: { contains: (c: string) => boolean; toggle: (c: string, on?: boolean) => void };
+      appendChild: (c: StubNode) => StubNode;
+      append: (...cs: StubNode[]) => void;
+      replaceChildren: (...cs: StubNode[]) => void;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: () => void;
+      scrollIntoView: () => void;
+    };
+    const makeNode = (tag: string, cls = "", text = "", attrs: Record<string, string> = {}): StubNode => {
+      const classes = new Set(cls.split(/\s+/).filter(Boolean));
+      const node: StubNode = {
+        tag,
+        className: cls,
+        text,
+        attrs: { ...attrs },
+        children: [],
+        value: attrs.value ?? "",
+        classList: {
+          contains: (c: string) => classes.has(c),
+          toggle: (c: string, on?: boolean) => {
+            if (on === undefined ? !classes.has(c) : on) classes.add(c);
+            else classes.delete(c);
+            node.className = [...classes].join(" ");
+          },
+        },
+        appendChild(c: StubNode) { this.children.push(c); return c; },
+        append(...cs: StubNode[]) { this.children.push(...cs); },
+        replaceChildren(...cs: StubNode[]) { this.children = [...cs]; },
+        setAttribute(k: string, v: string) { this.attrs[k] = v; },
+        addEventListener() { /* noop */ },
+        scrollIntoView() { /* noop */ },
+      };
+      return node;
+    };
+    const kanbanSandbox: Record<string, unknown> = {
+      window: {},
+      document: {
+        createTextNode: (t: string) => makeNode("#text", "", String(t)),
+      },
+      requestAnimationFrame: (fn: () => void) => fn(),
+    };
+    vm.runInNewContext(kanbanText, kanbanSandbox);
+    const packKanban = (kanbanSandbox.window as {
+      PackKanban: {
+        summarizeTasks: (tasks: unknown[]) => {
+          total: number;
+          counts: Record<string, number>;
+          readyIds: string[];
+          blockedIds: string[];
+        };
+        renderKanban: (container: StubNode, ctx: Record<string, unknown>) => void;
+      };
+    }).PackKanban;
+    expect(typeof packKanban.summarizeTasks).toBe("function");
+    expect(typeof packKanban.renderKanban).toBe("function");
+    const sampleTasks = [
+      { id: "T1", title: "Setup", status: "todo", assignees: ["alice", "bob"], workstream: "core" },
+      { id: "T2", title: "Blocked card", status: "todo", assignees: ["bob"], blockedBy: ["T1"], reviewers: ["carol"], owns: ["src/a.ts"], lastPostSeq: 2 },
+      { id: "T3", title: "Finished", status: "done", assignees: ["alice"] },
+    ];
+    const kSummary = packKanban.summarizeTasks(sampleTasks);
+    expect(kSummary.total).toBe(3);
+    expect(kSummary.readyIds).toEqual(["T1"]);
+    expect(kSummary.blockedIds).toEqual(["T2"]);
+    expect(kSummary.counts.done).toBe(1);
+    const rootContainer = makeNode("div", "kb-root");
+    packKanban.renderKanban(rootContainer, {
+      el: (tag: string, cls?: string, text?: string | null, attrs?: Record<string, string>) =>
+        makeNode(tag, cls ?? "", text ?? "", attrs ?? {}),
+      session: { tasks: sampleTasks },
+      state: {
+        kanbanQuery: "",
+        kanbanMember: "all",
+        kanbanWorkstream: "all",
+        kanbanReadyOnly: false,
+        flashTaskId: "T2",
+        selectedMember: null,
+      },
+      membersMap: new Map([
+        ["alice", { name: "alice", role: "author", state: "working" }],
+        ["bob", { name: "bob", role: "author", state: "waiting" }],
+      ]),
+      blockedSet: new Set(),
+      isRetired: () => false,
+      normState: (s: string) => s || "working",
+      displayName: (n: string) => n,
+      createWolfSvg: () => makeNode("svg", "wolf"),
+      createSearchSvg: () => makeNode("svg", "search"),
+      truncate: (s: string) => s,
+      formatRelative: () => "1m ago",
+      toggleMember: () => {},
+      jumpToTask: () => {},
+      jumpToPost: () => {},
+    });
+    expect(rootContainer.children.length).toBe(2); // toolbar + board
+    expect(rootContainer.children[1].children.length).toBe(5); // 5 Kanban columns
 
     const jsRes = await fetch(`${hub.url}/app.js`);
     expect(jsRes.status).toBe(200);
@@ -526,8 +648,8 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     }
     expect(jsText).not.toMatch(/href\s*[:=]\s*["'`]t3-thread:\/\//);
     expect(jsText).not.toMatch(/setAttribute\s*\(\s*["']href["']/);
-    // Strict DOM safety across ALL src/ui/* files (index.html, app.js, wolves.js, graph.js)
-    for (const uiFile of ["index.html", "app.js", "wolves.js", "graph.js"]) {
+    // Strict DOM safety across ALL src/ui/* files (index.html, app.js, wolves.js, graph.js, kanban.js)
+    for (const uiFile of ["index.html", "app.js", "wolves.js", "graph.js", "kanban.js"]) {
       const uiContent = fs.readFileSync(path.join(REPO_ROOT, "src", "ui", uiFile), "utf8");
       expect(uiContent, `${uiFile} must not use innerHTML`).not.toContain("innerHTML");
       expect(uiContent, `${uiFile} must not use outerHTML`).not.toContain("outerHTML");
@@ -537,6 +659,12 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(uiContent, `${uiFile} must not use document.write`).not.toContain("document.write");
       expect(uiContent, `${uiFile} must not use eval(`).not.toMatch(/\beval\s*\(/);
       expect(uiContent, `${uiFile} must have no legacy jargon`).not.toMatch(LEGACY_JARGON_RE);
+      expect(uiContent, `${uiFile} must have no em/en dashes or curly quotes`).not.toMatch(
+        DASH_OR_CURLY_RE,
+      );
+      expect(uiContent, `${uiFile} must have no banned AI buzzwords`).not.toMatch(
+        BANNED_UNSLOP_WORDS_RE,
+      );
       if (uiFile.endsWith(".js")) {
         expect(uiContent, `${uiFile} must not mutate .style.`).not.toContain(".style.");
         expect(uiContent, `${uiFile} must not set inline style attr`).not.toMatch(
@@ -545,6 +673,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }
     }
     expect(jsText).not.toContain("POST");
+    expect(jsText).not.toMatch(/\b(PATCH|DELETE)\b/);
 
     // $unslop checks on README.md and skills/pack/SKILL.md
     for (const rel of ["README.md", "skills/pack/SKILL.md"]) {
@@ -669,7 +798,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     }
   });
 
-  it("executes all 6 MCP tools end-to-end with alpha defaults and strict schema checks", async () => {
+  it("executes all 7 MCP tools end-to-end with alpha defaults and strict schema checks", async () => {
     const mcpServer = createPackMcpServer(client);
     const mcpClient = new Client({ name: "t3-pack-test-client", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -688,6 +817,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         "pack_read",
         "pack_session",
         "pack_status",
+        "pack_task",
       ]);
       for (const tool of tools) {
         expect(tool.name).not.toMatch(LEGACY_JARGON_RE);
@@ -989,6 +1119,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         "pack_read",
         "pack_session",
         "pack_status",
+        "pack_task",
       ]);
 
       const created = parseToolJson<{
@@ -1299,6 +1430,432 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         }),
       );
       expect(statusAfterResolve.activeBlockers).toEqual([]);
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
+    }
+  });
+
+  it("supports Hub REST /tasks endpoints, strict schema/security checks, and live SSE task_updated events", async () => {
+    const created = await client.createSession({ id: "kanban-rest", title: "Kanban REST Test" });
+    expect(created.session.id).toBe("kanban-rest");
+    await client.joinMember("kanban-rest", { name: "alpha", role: "alpha" });
+    await client.joinMember("kanban-rest", { name: "alice", role: "author" });
+    await client.joinMember("kanban-rest", { name: "bob", role: "author" });
+
+    const sse = new SseTestCollector();
+    await sse.connect(`${hub.url}/api/events`);
+
+    try {
+      await sse.waitFor((m) => m.event === "snapshot");
+
+      // Strict schema rejection on POST /tasks (unknown field -> 400)
+      const badCreate = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Strict task", sneakyExtra: 123 }),
+      });
+      expect(badCreate.status).toBe(400);
+
+      // Invalid taskId traversal rejected (400)
+      for (const badPath of [
+        "/api/sessions/kanban-rest/tasks/..%2Fevil",
+        "/api/sessions/kanban-rest/tasks/bad%00id",
+        "/api/sessions/kanban-rest/tasks/-bad-leading",
+      ]) {
+        const r = await rawHttpRequest({
+          port: hub.port,
+          path: badPath,
+          headers: { Host: `127.0.0.1:${hub.port}` },
+        });
+        expect(r.status).toBe(400);
+      }
+
+      // Unsupported HTTP methods return 405
+      const badMethodList = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks`, {
+        method: "DELETE",
+      });
+      expect(badMethodList.status).toBe(405);
+      const badMethodItem = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks/T1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "nope" }),
+      });
+      expect(badMethodItem.status).toBe(405);
+
+      // Single POST /tasks -> 201 + SSE task_updated
+      const singleRes = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Core API",
+          assignees: ["alice"],
+          workstream: "backend",
+          priority: "high",
+        }),
+      });
+      expect(singleRes.status).toBe(201);
+      const singleBody = (await singleRes.json()) as {
+        task: { id: string; title: string };
+        boardUrl: string;
+      };
+      expect(singleBody.task.id).toBe("T1");
+      expect(singleBody.boardUrl).toContain("/?session=kanban-rest");
+
+      const createEvt = await sse.waitFor(
+        (m) =>
+          m.event === "task_updated" &&
+          m.data.sessionId === "kanban-rest" &&
+          (m.data.data as { task?: { id?: string } }).task?.id === "T1",
+      );
+      expect((createEvt.data.data as { summary: { total: number } }).summary.total).toBe(1);
+
+      // Batch POST /tasks -> 201 + SSE task_updated
+      const batchRes = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: [
+            { id: "T2", title: "UI Wiring", blockedBy: ["T1"], workstream: "ui" },
+            { id: "T3", title: "E2E Tests", blockedBy: ["T2"], workstream: "qa" },
+          ],
+        }),
+      });
+      expect(batchRes.status).toBe(201);
+      const batchBody = (await batchRes.json()) as { created: Array<{ id: string }> };
+      expect(batchBody.created.map((t) => t.id)).toEqual(["T2", "T3"]);
+
+      const batchEvt = await sse.waitFor(
+        (m) =>
+          m.event === "task_updated" &&
+          m.data.sessionId === "kanban-rest" &&
+          (m.data.data as { tasks?: unknown[] }).tasks?.length === 3,
+      );
+      expect((batchEvt.data.data as { summary: { readyIds: string[] } }).summary.readyIds).toEqual([
+        "T1",
+      ]);
+
+      // GET /tasks is read-only and supports query filters
+      const listReady = await fetch(
+        `${hub.url}/api/sessions/kanban-rest/tasks?readyOnly=true&assignee=alice`,
+      );
+      expect(listReady.status).toBe(200);
+      const listReadyJson = (await listReady.json()) as {
+        tasks: Array<{ id: string }>;
+        unresolvedDepsById: Record<string, string[]>;
+      };
+      expect(listReadyJson.tasks.map((t) => t.id)).toEqual(["T1"]);
+      expect(listReadyJson.unresolvedDepsById.T2).toEqual(["T1"]);
+
+      // GET /tasks/:taskId
+      const getT2 = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks/T2`);
+      expect(getT2.status).toBe(200);
+      const getT2Json = (await getT2.json()) as {
+        task: { id: string };
+        unresolvedDeps: string[];
+        blocksIds: string[];
+      };
+      expect(getT2Json.unresolvedDeps).toEqual(["T1"]);
+      expect(getT2Json.blocksIds).toEqual(["T3"]);
+
+      // Strict PATCH /tasks/:taskId rejects unknown fields (400)
+      const badPatch = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks/T1`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ claimBy: "bob", unexpected: true }),
+      });
+      expect(badPatch.status).toBe(400);
+
+      // Valid PATCH /tasks/:taskId (multi-assignee claim) -> 200 + SSE task_updated
+      const patchRes = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks/T1`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ claimBy: "bob" }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchJson = (await patchRes.json()) as {
+        task: { id: string; assignees: string[]; status: string };
+      };
+      expect(patchJson.task.assignees).toEqual(["alice", "bob"]);
+      expect(patchJson.task.status).toBe("in_progress");
+
+      await sse.waitFor(
+        (m) =>
+          m.event === "task_updated" &&
+          (m.data.data as { task?: { id?: string; status?: string } }).task?.id === "T1" &&
+          (m.data.data as { task?: { status?: string } }).task?.status === "in_progress",
+      );
+
+      // Atomic POST /posts with taskId + taskStatus: "done" -> emits SSE task_updated with unblockedTasks
+      const atomicPost = await fetch(`${hub.url}/api/sessions/kanban-rest/posts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent: "alice",
+          text: "@alpha [done] Core API landed",
+          taskId: "T1",
+          taskStatus: "done",
+        }),
+      });
+      expect(atomicPost.status).toBe(201);
+      const atomicJson = (await atomicPost.json()) as {
+        updatedTask?: { id: string; status: string; lastPostSeq?: number };
+        unblockedTasks?: Array<{ id: string }>;
+      };
+      expect(atomicJson.updatedTask).toMatchObject({ id: "T1", status: "done", lastPostSeq: 1 });
+      expect(atomicJson.unblockedTasks?.map((t) => t.id)).toEqual(["T2"]);
+
+      const postTaskEvt = await sse.waitFor(
+        (m) =>
+          m.event === "task_updated" &&
+          (m.data.data as { task?: { id?: string; status?: string } }).task?.id === "T1" &&
+          (m.data.data as { task?: { status?: string } }).task?.status === "done",
+      );
+      expect(
+        (postTaskEvt.data.data as { unblockedTasks?: Array<{ id: string }> }).unblockedTasks?.map(
+          (t) => t.id,
+        ),
+      ).toEqual(["T2"]);
+
+      // DELETE /tasks/:taskId -> 200 + SSE task_updated with deletedId
+      const delRes = await fetch(`${hub.url}/api/sessions/kanban-rest/tasks/T2`, {
+        method: "DELETE",
+      });
+      expect(delRes.status).toBe(200);
+      const delJson = (await delRes.json()) as { deletedId: string; tasks: Array<{ id: string }> };
+      expect(delJson.deletedId).toBe("T2");
+      expect(delJson.tasks.map((t) => t.id)).toEqual(["T1", "T3"]);
+
+      await sse.waitFor(
+        (m) =>
+          m.event === "task_updated" &&
+          (m.data.data as { deletedId?: string }).deletedId === "T2",
+      );
+    } finally {
+      await sse.close();
+    }
+  });
+
+  it("executes full MCP pack_task workflow, atomic pack_post handoffs, pack_status/pack_read summaries, and CLI status output", async () => {
+    const mcpServer = createPackMcpServer(client);
+    const mcpClient = new Client({ name: "t3-pack-kanban-mcp-client", version: "0.2.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      mcpClient.connect(clientTransport),
+    ]);
+
+    try {
+      const created = parseToolJson<{ session: { id: string } }>(
+        await mcpClient.callTool({
+          name: "pack_session",
+          arguments: { action: "create", title: "Kanban MCP E2E", goalTitle: "Ship Kanban" },
+        }),
+      );
+      const sessionId = created.session.id;
+
+      for (const member of [
+        { name: "alpha", role: "alpha" },
+        { name: "alice", role: "author", owns: ["src/a.ts"] },
+        { name: "bob", role: "author", owns: ["src/b.ts"] },
+        { name: "carol", role: "verifier" },
+      ]) {
+        await mcpClient.callTool({
+          name: "pack_join",
+          arguments: { sessionId, ...member },
+        });
+      }
+
+      // 1. batch_create
+      const batch = parseToolJson<{
+        created: Array<{ id: string }>;
+        summary: { total: number; readyIds: string[]; blockedIds: string[] };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: {
+            op: "batch_create",
+            sessionId,
+            items: [
+              { id: "K1", title: "Backend schema", workstream: "core", priority: "high" },
+              { id: "K2", title: "UI board", blockedBy: ["K1"], workstream: "ui" },
+              { id: "K3", title: "Docs cleanup", blockedBy: ["K2"], workstream: "docs" },
+            ],
+          },
+        }),
+      );
+      expect(batch.created.map((t) => t.id)).toEqual(["K1", "K2", "K3"]);
+      expect(batch.summary.readyIds).toEqual(["K1"]);
+      expect(batch.summary.blockedIds.sort()).toEqual(["K2", "K3"]);
+
+      // 2. list with readyOnly
+      const readyList = parseToolJson<{ tasks: Array<{ id: string }> }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "list", sessionId, readyOnly: true },
+        }),
+      );
+      expect(readyList.tasks.map((t) => t.id)).toEqual(["K1"]);
+
+      // 3. claim by single member, then multiple members
+      const claimAlice = parseToolJson<{ task: { assignees: string[]; status: string } }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "claim", sessionId, taskId: "K1", member: "alice" },
+        }),
+      );
+      expect(claimAlice.task.assignees).toEqual(["alice"]);
+      expect(claimAlice.task.status).toBe("in_progress");
+
+      const claimMulti = parseToolJson<{ task: { assignees: string[]; status: string } }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "claim", sessionId, taskId: "K1", members: ["bob", "carol"] },
+        }),
+      );
+      expect(claimMulti.task.assignees).toEqual(["alice", "bob", "carol"]);
+
+      // list filtered by assignee
+      const bobList = parseToolJson<{ tasks: Array<{ id: string }> }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "list", sessionId, assignee: "bob" },
+        }),
+      );
+      expect(bobList.tasks.map((t) => t.id)).toEqual(["K1"]);
+
+      // 4. unclaim carol
+      const unclaimCarol = parseToolJson<{ task: { assignees: string[]; status: string } }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "unclaim", sessionId, taskId: "K1", member: "carol" },
+        }),
+      );
+      expect(unclaimCarol.task.assignees).toEqual(["alice", "bob"]);
+      expect(unclaimCarol.task.status).toBe("in_progress");
+
+      // 5. update with addAssignees / removeAssignees and cycle rejection
+      const updatedAssignees = parseToolJson<{ task: { assignees: string[] } }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: {
+            op: "update",
+            sessionId,
+            taskId: "K1",
+            addAssignees: ["carol"],
+            removeAssignees: ["bob"],
+          },
+        }),
+      );
+      expect(updatedAssignees.task.assignees).toEqual(["alice", "carol"]);
+
+      const cycleRes = await mcpClient.callTool({
+        name: "pack_task",
+        arguments: { op: "update", sessionId, taskId: "K1", blockedBy: ["K3"] },
+      });
+      expect(cycleRes.isError).toBe(true);
+
+      // 6. atomic pack_post with taskId + taskStatus: "done"
+      const postDone = parseToolJson<{
+        post: { seq: number; taskId?: string; taskStatus?: string };
+        updatedTask?: { id: string; status: string; lastPostSeq?: number };
+        unblockedTasks?: Array<{ id: string }>;
+      }>(
+        await mcpClient.callTool({
+          name: "pack_post",
+          arguments: {
+            sessionId,
+            agent: "alice",
+            text: "@alpha [done] Completed K1 schema",
+            taskId: "K1",
+            taskStatus: "done",
+          },
+        }),
+      );
+      expect(postDone.post.taskId).toBe("K1");
+      expect(postDone.post.taskStatus).toBe("done");
+      expect(postDone.updatedTask).toMatchObject({ id: "K1", status: "done", lastPostSeq: 1 });
+      expect(postDone.unblockedTasks?.map((t) => t.id)).toEqual(["K2"]);
+
+      // 7. pack_status returns tasks + taskSummary
+      const status = parseToolJson<{
+        tasks: Array<{ id: string }>;
+        taskSummary: { total: number; counts: Record<string, number>; readyIds: string[] };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_status",
+          arguments: { sessionId, action: "get" },
+        }),
+      );
+      expect(status.tasks.map((t) => t.id)).toEqual(["K1", "K2", "K3"]);
+      expect(status.taskSummary.total).toBe(3);
+      expect(status.taskSummary.counts.done).toBe(1);
+      expect(status.taskSummary.readyIds).toEqual(["K2"]);
+
+      // 8. pack_read compact returns digest.taskSummary + compact post taskId/taskStatus
+      const compactRead = parseToolJson<{
+        posts: Array<{ seq: number; taskId?: string; taskStatus?: string }>;
+        digest: { taskSummary: { total: number; counts: Record<string, number>; readyIds: string[] } };
+      }>(
+        await mcpClient.callTool({
+          name: "pack_read",
+          arguments: { sessionId, since: 0, agent: "carol", compact: true },
+        }),
+      );
+      expect(compactRead.posts[0]).toMatchObject({ seq: 1, taskId: "K1", taskStatus: "done" });
+      expect(compactRead.digest.taskSummary.total).toBe(3);
+      expect(compactRead.digest.taskSummary.counts.done).toBe(1);
+      expect(compactRead.digest.taskSummary.readyIds).toEqual(["K2"]);
+
+      // 9. get + delete
+      const gotK2 = parseToolJson<{
+        task: { id: string };
+        unresolvedDeps: string[];
+        blocksIds: string[];
+      }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "get", sessionId, taskId: "K2" },
+        }),
+      );
+      expect(gotK2.unresolvedDeps).toEqual([]);
+      expect(gotK2.blocksIds).toEqual(["K3"]);
+
+      const deletedK3 = parseToolJson<{ deletedId: string; summary: { total: number } }>(
+        await mcpClient.callTool({
+          name: "pack_task",
+          arguments: { op: "delete", sessionId, taskId: "K3" },
+        }),
+      );
+      expect(deletedK3.deletedId).toBe("K3");
+      expect(deletedK3.summary.total).toBe(2);
+
+      // 10. CLI status (text and --json) prints Kanban task summary / taskSummary
+      const distCliPath = path.join(REPO_ROOT, "dist", "cli.js");
+      expect(fs.existsSync(distCliPath)).toBe(true);
+
+      const textOut = execFileSync(
+        process.execPath,
+        [distCliPath, "status", sessionId, "--data-dir", tempDir, "--port", String(hub.port)],
+        { encoding: "utf8" },
+      );
+      expect(textOut).toContain("Tasks: 1/2 done");
+      expect(textOut).toContain("Kanban Tasks (1/2 done;");
+      expect(textOut).toContain("K1 [done] Backend schema");
+      expect(textOut).toContain("K2 [todo] UI board");
+
+      const jsonOut = execFileSync(
+        process.execPath,
+        [distCliPath, "status", sessionId, "--data-dir", tempDir, "--port", String(hub.port), "--json"],
+        { encoding: "utf8" },
+      );
+      const parsedCli = JSON.parse(jsonOut) as {
+        taskSummary: { total: number; counts: Record<string, number>; readyIds: string[] };
+      };
+      expect(parsedCli.taskSummary.total).toBe(2);
+      expect(parsedCli.taskSummary.counts.done).toBe(1);
+      expect(parsedCli.taskSummary.readyIds).toEqual(["K2"]);
     } finally {
       await mcpClient.close();
       await mcpServer.close();

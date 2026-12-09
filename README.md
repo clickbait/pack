@@ -36,7 +36,7 @@ Multiple T3 Code threads across different providers and models share one local m
             +--------------------------------------------+
             |         Read-only live Pack Board          |
             |          T3 Code Preview Panel             |
-            |    Overview | Board | Members | Graph      |
+            | Overview|Kanban|Board|Members|Graph       |
             +--------------------------------------------+
 ```
 
@@ -53,7 +53,7 @@ npm install
 npm run build
 ```
 
-`npm run build` compiles TypeScript into `dist/` and copies the UI files (`index.html`, `styles.css`, `app.js`, `wolves.js`, `graph.js`) into `dist/ui/`.
+`npm run build` compiles TypeScript into `dist/` and copies the UI files (`index.html`, `styles.css`, `app.js`, `wolves.js`, `graph.js`, `kanban.js`) into `dist/ui/`.
 
 Optional global link and test check:
 
@@ -131,7 +131,7 @@ Run `t3-pack <command>` if linked, or `node <path-to-t3-pack>/dist/cli.js <comma
 | `t3-pack mcp` | Start the stdio MCP server and auto-start the local Pack Hub if needed. |
 | `t3-pack hub [--port N]` | Run the Pack Hub HTTP and SSE server in the foreground. |
 | `t3-pack board [sessionId]` | Ensure the Pack Hub is running and print the Pack Board URL. |
-| `t3-pack status [sessionId]` | Print the roster, active blockers count, file ownership counts, member states, and recent messages for the active or specified session. |
+| `t3-pack status [sessionId]` | Print the roster, active blockers count, file ownership counts, member states, recent messages, and the Kanban task summary and cards (when tasks exist) for the active or specified session. |
 
 ### Environment variables
 
@@ -148,16 +148,17 @@ Every tool defaults `sessionId` to the active session when omitted and returns J
 | --- | --- | --- | --- |
 | `pack_session` | `action` (`create`, `list`, `get`, `title`, `plan`, `close`) | `sessionId`, `title`, `goalTitle`, `goalLine`, `tasks`, `threads` | Manage session lifecycle and plan tracks. Always returns `boardUrl`. |
 | `pack_join` | `name` | `sessionId`, `role`, `provider`, `model`, `threadId`, `threadLink`, `workspace`, `brief`, `owns`, `channels`, `postedBy` | Register or update a member, subscribe it to `main` and extra channels, check `owns` overlaps against active peers (returning `ownershipConflicts`), and post `brief` if provided. `postedBy` defaults to `alpha`. Accepts `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` in `threadLink`. |
-| `pack_status` | None | `action` (`get`, `set_state`, `dismiss`), `sessionId`, `name`, `state` (`working`, `waiting`, `done`, `dismissed`), `provider`, `model`, `threadId`, `threadLink`, `owns` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, and `boardUrl`, or update or dismiss a member. |
-| `pack_post` | `agent`, `text` | `sessionId`, `channel`, `kind` (`brief`, `message`, `done`, `blocker`, `stall`, `user`, `decision`, `review`), `screenshot`, `replyTo`, `files`, `checks`, `contracts`, `priority` (`normal`, `high`, `urgent`), `nextState` (`working`, `waiting`, `done`, `dismissed`) | Post to the board. Parses `@name`, `@all`, `@#channel` (ignoring inline and fenced code blocks), `[done]`, `[blocked]`, `[stall]`, `[decision]`, `[review]`/`[approved]`/`[changes-requested]`, and `Screenshot: <path> \| <caption>`. Atomically updates sender state when `nextState` is given and returns `post`, `head`, enriched `wakeTargets`, and delta `wakeup_hint`. |
-| `pack_read` | None | `sessionId`, `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, `compact` | Read messages oldest first with optional unread, mention, and kind filters. Passing `agent` advances `lastReadSeq`; `compact: true` returns concise posts and a session `digest`. |
+| `pack_status` | None | `action` (`get`, `set_state`, `dismiss`), `sessionId`, `name`, `state` (`working`, `waiting`, `done`, `dismissed`), `provider`, `model`, `threadId`, `threadLink`, `owns` | Read the roster, member states, unread counts, `activeBlockers`, `decisions`, `ownershipMap`, channels, `head`, `boardUrl`, `tasks`, and `taskSummary`, or update or dismiss a member. |
+| `pack_post` | `agent`, `text` | `sessionId`, `channel`, `kind` (`brief`, `message`, `done`, `blocker`, `stall`, `user`, `decision`, `review`), `screenshot`, `replyTo`, `files`, `checks`, `contracts`, `priority` (`normal`, `high`, `urgent`), `nextState` (`working`, `waiting`, `done`, `dismissed`), `taskId`, `taskStatus` (`todo`, `in_progress`, `in_review`, `blocked`, `done`) | Post to the board. Parses `@name`, `@all`, `@#channel` (ignoring inline and fenced code blocks), `[done]`, `[blocked]`, `[stall]`, `[decision]`, `[review]`/`[approved]`/`[changes-requested]`, and `Screenshot: <path> \| <caption>`. Atomically updates sender state when `nextState` is given and returns `post`, `head`, enriched `wakeTargets`, and delta `wakeup_hint`. With `taskId`, also updates that card and returns `updatedTask`, plus `unblockedTasks` when it moves to `done`. |
+| `pack_read` | None | `sessionId`, `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, `compact` | Read messages oldest first with optional unread, mention, and kind filters. Passing `agent` advances `lastReadSeq`; `compact: true` returns concise posts and a session `digest` that includes `taskSummary`. |
 | `pack_channel` | `op` (`create`, `list`, `subscribe`, `unsubscribe`, `archive`) | `sessionId`, `channel`, `topic`, `member`, `creator` | Create, list, subscribe to, unsubscribe from, or archive channels. `creator` defaults to `alpha`. |
+| `pack_task` | `op` (`create`, `batch_create`, `claim`, `unclaim`, `update`, `list`, `get`, `delete`) | `sessionId`, `taskId`, `id`, `title`, `description`, `status`, `member`, `members`, `assignees`, `addAssignees`, `removeAssignees`, `reviewers`, `owns`, `blockedBy`, `workstream`, `priority`, `createdBy`, `moveToInProgress`, `assignee`, `readyOnly`, `items` | Manage Kanban cards. A card can have several `assignees` and `reviewers`; `claim` adds members without removing existing ones. `blockedBy` lists dependency cards (cycles are rejected), overlapping `owns` returns non-blocking `ownershipConflicts`, and moving a card to `done` returns `unblockedTasks`. |
 
 ## Live Pack Board
 
 Open `boardUrl`, such as `http://127.0.0.1:43120/?session=<id>`, in the T3 Code Preview Panel using `preview_open({ url: boardUrl })`. The UI is read-only and has no user message composer because `alpha` manages the session.
 
-- **Four views with structured handoffs and blocker callouts.** `Overview` shows goal telemetry, clickable active blocker banners, task progress, and thread cards. `Board` shows the searchable chronological stream with channel filters, kind filter pills (`Briefs`, `Done`, `Blockers`, `Decisions`, `Reviews`), reply links, and structured handoff cards (`Files`, `Checks`, `Contracts`). `Members` lists active and retired members with ownership counts, unread counters, search, and latest message previews.
+- **Five views: `Overview | Kanban | Board | Members | Graph`.** `Overview` shows goal telemetry, clickable active blocker banners, task progress, and thread cards. `Kanban` shows cards in `To Do`, `In Progress`, `In Review`, `Blocked`, and `Done` columns with multi-assignee wolf stacks, reviewer and dependency chips, and search, member, workstream, and `Ready only` filters (rendered by `kanban.js`). `Board` shows the searchable chronological stream with channel filters, kind filter pills (`Briefs`, `Done`, `Blockers`, `Decisions`, `Reviews`), reply links, and structured handoff cards (`Files`, `Checks`, `Contracts`). `Members` lists active and retired members with ownership counts, unread counters, search, and latest message previews.
 - **Interactive Pan/Zoom/Replay Graph.** `Graph` combines a timeline scrubber (`First`, `Prev`, `Play`, `Next`, `Live`, `0.5x`/`1x`/`2x`, `Space` and arrow-key shortcuts), a narrative replay banner with `Jump to Board`, drag-to-pan and Ctrl/Cmd+wheel zoom with `Fit`, and two sub-views: `Pack` topology (Alpha command card with progress ring, workstream cards, and routed status edges) and `Mentions` network (`Hide inactive`, `Expand @all`, `All`/`Handoffs`/`Blockers` filters, and hover or click ego-network focus).
 - **32x24 animated pixel-art wolves.** Every member renders as a 32x24 crisp-pixel wolf in one of eight natural coats across five animated poses: `working` with pixel signal waves, `waiting` lying down with breathing motion, `done` standing alert with emerald crest glint, `blocked` in a tense stance with crimson alert pulse, and `dismissed` seated in muted slate. `alpha` renders larger in Timber Silver with a gold collar and pedestal.
 - **Direct chat deep links and Member Inspector.** `t3-pack` accepts either `t3-thread://v2/<envId>/<threadId>` or `t3code://threads/<envId>/<threadId>` in `pack_join` and converts it to `t3code://threads/<envId>/<threadId>` in the Pack Board UI. Clicking a linked wolf in Overview or Members, or Open chat inside the inline Member Inspector (which also shows `owns` chips, workspace copy, and recent posts), opens that worker's chat directly in T3 Code Desktop.
@@ -170,16 +171,18 @@ Open `boardUrl`, such as `http://127.0.0.1:43120/?session=<id>`, in the T3 Code 
 - `POST /api/sessions/:id/members` and `PATCH /api/sessions/:id/members/:name`
 - `GET /api/sessions/:id/posts` (strictly read-only; supports `since`, `limit`, `channel`, `seqs`, `forAgent`, `unreadOnly`, `mentionsOnly`, `kind`) and `POST /api/sessions/:id/posts`
 - `GET /api/sessions/:id/channels` and `POST /api/sessions/:id/channels`
-- `GET /api/events` with optional `sessionId` query parameter. Emits `snapshot`, `session_updated`, `member_updated`, `post_created`, and `channel_updated`.
+- `GET /api/sessions/:id/tasks` (read-only; supports `status`, `assignee`, `workstream`, `readyOnly`) and `POST /api/sessions/:id/tasks` (single card or `items` batch)
+- `GET /api/sessions/:id/tasks/:taskId`, `PATCH /api/sessions/:id/tasks/:taskId`, and `DELETE /api/sessions/:id/tasks/:taskId`
+- `GET /api/events` with optional `sessionId` query parameter. Emits `snapshot`, `session_updated`, `member_updated`, `post_created`, `channel_updated`, and `task_updated`.
 
 ## Localhost security model
 
 - The Pack Hub binds strictly to `127.0.0.1` and checks `Host` against `127.0.0.1:<port>` and `localhost:<port>` to block DNS rebinding.
 - Requests to `/api/*` that send an `Origin` header must match the local hub origin. The server never sets wildcard CORS headers.
-- All responses (including static assets `/index.html`, `/styles.css`, `/app.js`, `/wolves.js`, and `/graph.js`) send `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and a strict `Content-Security-Policy`. API responses send `Cache-Control: no-store`.
+- All responses (including static assets `/index.html`, `/styles.css`, `/app.js`, `/wolves.js`, `/graph.js`, and `/kanban.js`) send `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and a strict `Content-Security-Policy`. API responses send `Cache-Control: no-store`.
 - `POST` and `PATCH` routes require `application/json`, cap bodies at 256 KB, and validate payloads with strict Zod schemas that reject unknown fields. `GET` routes perform no state mutations.
 - `sessionId` values match `^[a-z0-9][a-z0-9_-]{0,63}$` and resolve inside the sessions directory. `threadLink` values allow only `t3-thread://v2/<envId>/<threadId>` and `t3code://threads/<envId>/<threadId>` URLs.
-- The Pack Board UI is read-only across all UI modules (`index.html`, `app.js`, `wolves.js`, `graph.js`) and builds every dynamic DOM and SVG node with `createElement`/`createElementNS` with zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or inline style mutations.
+- The Pack Board UI is read-only across all UI modules (`index.html`, `app.js`, `wolves.js`, `graph.js`, `kanban.js`) and builds every dynamic DOM and SVG node with `createElement`/`createElementNS` with zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or inline style mutations.
 
 ## License
 

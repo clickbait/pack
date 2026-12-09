@@ -75,6 +75,11 @@
     memberQuery: "",
     selectedMember: null,
     flashSeq: null,
+    kanbanQuery: "",
+    kanbanMember: "all",
+    kanbanWorkstream: "all",
+    kanbanReadyOnly: false,
+    flashTaskId: null,
     zoom: 1,
     panX: 0,
     panY: 0,
@@ -95,6 +100,8 @@
     boardCount: document.getElementById("tab-board-count"),
     boardAlert: document.getElementById("tab-board-alert"),
     membersCount: document.getElementById("tab-members-count"),
+    kanbanCount: document.getElementById("tab-kanban-count"),
+    kanbanAlert: document.getElementById("tab-kanban-alert"),
     tabs: Array.from(document.querySelectorAll(".tab")),
     view: document.getElementById("view"),
   };
@@ -370,6 +377,25 @@
     state.boardKind = "all";
     state.flashSeq = Number(seq);
     setTab("board");
+  }
+
+  function jumpToTask(taskId) {
+    state.flashTaskId = String(taskId);
+    setTab("kanban");
+  }
+
+  // Kanban summary from kanban.js; null when the session has no cards or the module failed to load.
+  function getTaskSummary(session) {
+    const tasks = Array.isArray(session?.tasks) ? session.tasks : [];
+    const api = window.PackKanban;
+    if (tasks.length === 0 || !api || typeof api.summarizeTasks !== "function") return null;
+    try { return api.summarizeTasks(tasks); } catch { return null; }
+  }
+
+  function taskPill(summary, cls) {
+    const b = el("button", cls, `Tasks ${summary.counts.done}/${summary.total}`, { type: "button", title: "Open Kanban" });
+    b.addEventListener("click", () => setTab("kanban"));
+    return b;
   }
 
   function getStateAtSeq(member, postsUpTo, isAtHead) {
@@ -739,6 +765,8 @@
     kpis.append(kpiPill(`${counts.working} working`, "is-working"), kpiPill(`${counts.waiting} waiting`, "is-waiting"), kpiPill(`${counts.done} done`, "is-done"));
     if (blockers.length > 0) kpis.appendChild(kpiPill(`${blockers.length} blocked`, "is-blocked"));
     kpis.append(kpiPill(`${posts.length} ${posts.length === 1 ? "post" : "posts"}`), kpiPill(formatDuration(sessionElapsedMs(session)), "is-time"));
+    const taskSummary = getTaskSummary(session);
+    if (taskSummary) kpis.appendChild(taskPill(taskSummary, `kpi-pill is-tasks${taskSummary.blockedIds.length > 0 ? " is-blocked" : ""}`));
     goalCard.appendChild(kpis);
     container.appendChild(goalCard);
 
@@ -956,6 +984,11 @@
         if (targets.length > 0) who.appendChild(el("span", "msg-route", `→ ${targets.join(" ")}`));
         if (KIND_LABELS[p.kind]) who.appendChild(el("span", `kind-badge is-${p.kind}`, KIND_LABELS[p.kind]));
         if (p.priority === "high" || p.priority === "urgent") who.appendChild(el("span", `kind-badge is-${p.priority}`, p.priority.toUpperCase()));
+        if (typeof p.taskId === "string" && p.taskId) {
+          const taskChip = el("button", "task-chip", p.taskStatus ? `${p.taskId} -> ${p.taskStatus}` : p.taskId, { type: "button", title: `Open ${p.taskId} in Kanban` });
+          taskChip.addEventListener("click", () => jumpToTask(p.taskId));
+          who.appendChild(taskChip);
+        }
         if (typeof p.replyTo === "number" && p.replyTo > 0) {
           const reply = el("button", "reply-pill", `↩ Reply to #${p.replyTo}`, { type: "button", title: `Jump to #${p.replyTo}` });
           reply.addEventListener("click", () => jumpToPost(p.replyTo));
@@ -1480,6 +1513,34 @@
     };
   }
 
+  function buildKanbanCtx() {
+    const session = state.session;
+    return {
+      session,
+      state,
+      el, svgEl, createWolfSvg, createSearchSvg, displayName, normState, isRetired, truncate, formatRelative,
+      membersMap: getMembersMap(session),
+      blockedSet: getActiveBlockerMembers(session),
+      toggleMember, jumpToPost, jumpToTask, renderView,
+    };
+  }
+
+  function renderKanbanTab(container) {
+    const inspected = state.selectedMember ? getMembersMap(state.session).get(state.selectedMember) : null;
+    if (inspected) container.appendChild(buildMemberInspector(inspected));
+    const api = window.PackKanban;
+    if (!api || typeof api.renderKanban !== "function") {
+      container.appendChild(el("div", "empty", "Kanban view failed to load. Reload the page."));
+      return;
+    }
+    try {
+      api.renderKanban(container, buildKanbanCtx());
+    } catch (err) {
+      console.error("PackKanban.renderKanban failed", err);
+      container.appendChild(el("div", "empty", "Kanban view failed to render."));
+    }
+  }
+
   function renderGraph(container) {
     const api = window.PackGraph;
     if (api && typeof api.renderGraph === "function") {
@@ -1609,6 +1670,9 @@
     dom.boardCount.textContent = posts.length > 0 ? String(posts.length) : "";
     dom.membersCount.textContent = activeMembers.length > 0 ? String(activeMembers.length) : "";
     if (dom.boardAlert) dom.boardAlert.hidden = !s || getActiveBlockers(s, posts).length === 0;
+    const taskSummary = getTaskSummary(s);
+    if (dom.kanbanCount) dom.kanbanCount.textContent = taskSummary ? `${taskSummary.counts.done}/${taskSummary.total}` : "";
+    if (dom.kanbanAlert) dom.kanbanAlert.hidden = !taskSummary || taskSummary.blockedIds.length === 0;
     renderTelemetry();
   }
 
@@ -1630,13 +1694,15 @@
       item(String(postCount), postCount === 1 ? "post" : "posts"),
       item(formatDuration(sessionElapsedMs(s)), "elapsed"),
     );
+    const taskSummary = getTaskSummary(s);
+    if (taskSummary) dom.telemetry.appendChild(taskPill(taskSummary, "telemetry-item is-tasks"));
   }
 
   function renderView() {
     memberNameSet = new Set(getMembers(state.session).map((m) => m.name));
     renderHeader();
     const prevScroll = dom.view.scrollTop;
-    const inner = el("div", "view-inner");
+    const inner = el("div", state.tab === "kanban" ? "view-inner is-wide" : "view-inner");
     if (!state.session) {
       const empty = el("div", "empty");
       empty.append(createWolfSvg("alpha", "alpha", "waiting", 64, 48), el("div", "", "No active session. Waiting for alpha to start one."));
@@ -1644,6 +1710,7 @@
     } else if (state.tab === "overview") renderOverview(inner);
     else if (state.tab === "board") renderBoard(inner);
     else if (state.tab === "members") renderMembers(inner);
+    else if (state.tab === "kanban") renderKanbanTab(inner);
     else renderGraph(inner);
     dom.view.replaceChildren(inner);
     dom.view.scrollTop = prevScroll;
@@ -1739,6 +1806,18 @@
       if (idx >= 0) state.session.posts[idx] = data.post; else state.session.posts.push(data.post);
       if (state.session.members?.[data.post.agent]) state.session.members[data.post.agent].lastPostSeq = data.post.seq;
       renderView();
+    } else if (type === "task_updated") {
+      let tasks = Array.isArray(state.session.tasks) ? state.session.tasks.slice() : [];
+      if (Array.isArray(data.tasks)) tasks = data.tasks.slice();
+      else {
+        if (data.task?.id) {
+          const idx = tasks.findIndex((t) => t.id === data.task.id);
+          if (idx >= 0) tasks[idx] = data.task; else tasks.push(data.task);
+        }
+        if (typeof data.deletedId === "string") tasks = tasks.filter((t) => t.id !== data.deletedId);
+      }
+      state.session.tasks = tasks;
+      renderView();
     } else if (type === "channel_updated" && data.channels) {
       const next = {};
       for (const ch of Array.isArray(data.channels) ? data.channels : Object.values(data.channels)) if (ch?.name) next[ch.name] = ch;
@@ -1756,7 +1835,7 @@
       if (reconnected) loadSessions().then(() => (state.selectedSessionId ? selectSession(state.selectedSessionId, false) : null)).catch(() => {});
     };
     es.onerror = () => setSseState(false);
-    for (const evt of ["snapshot", "session_updated", "member_updated", "post_created", "channel_updated"]) {
+    for (const evt of ["snapshot", "session_updated", "member_updated", "post_created", "channel_updated", "task_updated"]) {
       es.addEventListener(evt, (e) => handleSse(evt, e.data));
     }
     es.onmessage = (e) => handleSse(null, e.data);

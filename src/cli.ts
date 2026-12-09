@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PackHubClient, PackHubError, checkHubHealth, ensureHubRunning, readHubInfo } from "./client.js";
 import { DEFAULT_HUB_PORT, HUB_HOST, HUB_VERSION, formatBoardUrl, resolveDataDir, startHubServer } from "./hub.js";
-import { PackStore, PackStoreError, getActiveBlockers } from "./store.js";
+import { PackStore, PackStoreError, getActiveBlockers, getTaskBoardSummary } from "./store.js";
 import type { Session } from "./types.js";
 
 interface ParsedArgs {
@@ -59,12 +59,14 @@ function parseArgs(argv: string[]): ParsedArgs {
 function printStatus(session: Session, boardUrl: string | null, limit: number, asJson: boolean): void {
   const recent = limit > 0 ? session.posts.slice(-limit) : [];
   const activeBlockers = getActiveBlockers(session);
-  if (asJson) { process.stdout.write(JSON.stringify({ session, boardUrl, recentPosts: recent, activeBlockers }, null, 2) + "\n"); return; }
+  const taskSummary = getTaskBoardSummary(session);
+  if (asJson) { process.stdout.write(JSON.stringify({ session, boardUrl, recentPosts: recent, activeBlockers, taskSummary }, null, 2) + "\n"); return; }
   const members = Object.values(session.members);
+  const tasks = session.tasks ?? [];
   const lines = [
     `Session: ${session.title} (${session.id}) [${session.status}]`,
     ...(session.plan?.goalTitle || session.plan?.goalLine ? [`Goal: ${[session.plan.goalTitle, session.plan.goalLine].filter(Boolean).join(": ")}`] : []),
-    `Head: #${session.head} | Messages: ${session.posts.length} | Members: ${members.length}${activeBlockers.length ? ` | Active Blockers: ${activeBlockers.length}` : ""}`,
+    `Head: #${session.head} | Messages: ${session.posts.length} | Members: ${members.length}${tasks.length ? ` | Tasks: ${taskSummary.counts.done}/${taskSummary.total} done` : ""}${activeBlockers.length ? ` | Active Blockers: ${activeBlockers.length}` : ""}`,
     `Board: ${boardUrl ?? "(hub offline; run t3-pack board to start)"}`,
     "", "Pack Roster:",
     ...(members.length ? members.map((m) => {
@@ -72,6 +74,18 @@ function printStatus(session: Session, boardUrl: string | null, limit: number, a
       const meta = [m.role && `role=${m.role}`, pm && `model=${pm}`, m.owns?.length && `owns=${m.owns.length}`, `last=#${m.lastPostSeq}`, `read=#${m.lastReadSeq}`].filter(Boolean).join("  ");
       return `  - ${m.name} [${m.state}]  ${meta}`;
     }) : ["  (no members)"]),
+    ...(tasks.length ? [
+      "",
+      `Kanban Tasks (${taskSummary.counts.done}/${taskSummary.total} done; todo=${taskSummary.counts.todo} in_progress=${taskSummary.counts.in_progress} in_review=${taskSummary.counts.in_review} blocked=${taskSummary.counts.blocked}):`,
+      ...tasks.map((t) => {
+        const meta = [
+          t.assignees.length ? `assignees=${t.assignees.join(",")}` : "unassigned",
+          t.blockedBy?.length ? `blockedBy=${t.blockedBy.join(",")}` : "",
+          t.owns?.length ? `owns=${t.owns.length}` : "",
+        ].filter(Boolean).join("  ");
+        return `  - ${t.id} [${t.status}] ${t.title}  ${meta}`;
+      }),
+    ] : []),
     "", "Channels:",
     ...Object.values(session.channels).map((c) => `  - #${c.name} (${c.subscribers.length})${c.archived ? " [archived]" : ""}${c.topic ? `: ${c.topic}` : ""}`),
     "", `Recent Messages (${recent.length} of ${session.posts.length}):`,
