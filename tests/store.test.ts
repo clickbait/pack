@@ -32,7 +32,7 @@ describe("PackStore & security sanitization", () => {
   let store: PackStore;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-pack-store-test-"));
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pack-store-test-"));
     store = new PackStore(tempDir);
   });
 

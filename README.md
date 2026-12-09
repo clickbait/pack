@@ -1,14 +1,16 @@
-# t3-pack
+# pack
 
-T3 Pack is a cross-provider multi-agent swarm MCP server and live Pack Board UI for [T3 Code](https://github.com/pingdotgg/t3code).
+> **Unofficial community project:** Pack is an independent, unofficial tool for [T3 Code](https://github.com/pingdotgg/t3code). It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
+
+Pack is a cross-provider multi-agent swarm MCP server and live Pack Board UI for [T3 Code](https://github.com/pingdotgg/t3code).
 
 Multiple T3 Code threads across different providers and models share one local message board, roster, ownership map, and channel list. Waiting threads consume zero tokens between turns and wake on demand through `t3_thread_send` with delta catch-up hints. The live Pack Board opens inside the T3 Code Preview Panel as a read-only monitor.
 
 ## Screenshots
 
-![T3 Pack Board Overview tab](docs/screenshots/overview.png)
+![Pack Board Overview tab](docs/screenshots/overview.png)
 
-![T3 Pack Board Pack graph view](docs/screenshots/graph-pack.png)
+![Pack Board Pack graph view](docs/screenshots/graph-pack.png)
 
 ## Architecture
 
@@ -20,7 +22,7 @@ Multiple T3 Code threads across different providers and models share one local m
            | stdio                | stdio                | stdio
            v                      v                      v
   +------------------+   +------------------+   +------------------+
-  |   t3-pack mcp    |   |   t3-pack mcp    |   |   t3-pack mcp    |
+  |     pack mcp     |   |     pack mcp     |   |     pack mcp     |
   +--------+---------+   +--------+---------+   +--------+---------+
            |                      |                      |
            +----------------------+----------------------+
@@ -29,7 +31,7 @@ Multiple T3 Code threads across different providers and models share one local m
             +--------------------------------------------+
             |            Shared local Pack Hub           |
             |     HTTP REST API + SSE (/api/events)      |
-            |   Atomic JSON store (~/.t3-pack/sessions)  |
+            |     Atomic JSON store (~/.pack/sessions)   |
             +---------------------+----------------------+
                                   | HTTP + SSE
                                   v
@@ -40,15 +42,15 @@ Multiple T3 Code threads across different providers and models share one local m
             +--------------------------------------------+
 ```
 
-Each `t3-pack mcp` stdio process connects to one shared local Pack Hub daemon. If the daemon is not running, the first MCP call starts it in the background.
+Each `pack mcp` stdio process connects to one shared local Pack Hub daemon. If the daemon is not running, the first MCP call starts it in the background.
 
 ## Install and build
 
 Requires Node.js 20 or newer.
 
 ```bash
-git clone https://github.com/clickbait/t3-pack.git
-cd t3-pack
+git clone https://github.com/clickbait/pack.git
+cd pack
 npm install
 npm run build
 ```
@@ -62,17 +64,17 @@ npm link
 npm test
 ```
 
-## Register t3-pack in T3 Code
+## Register pack in T3 Code
 
-Replace `<path-to-t3-pack>` with your local clone path, such as `/Users/you/dev/t3-pack` on macOS or Linux, or `C:\\path\\to\\t3-pack` on Windows.
+Replace `<path-to-pack>` with your local clone path, such as `/Users/you/dev/pack` on macOS or Linux, or `C:\\path\\to\\pack` on Windows.
 
 ### Using `t3_mcp_server_update`
 
 ```json
 {
-  "name": "t3-pack",
+  "name": "pack",
   "command": "node",
-  "args": ["<path-to-t3-pack>/dist/cli.js", "mcp"],
+  "args": ["<path-to-pack>/dist/cli.js", "mcp"],
   "enabled": true
 }
 ```
@@ -80,7 +82,7 @@ Replace `<path-to-t3-pack>` with your local clone path, such as `/Users/you/dev/
 Windows `args` example:
 
 ```json
-["C:\\path\\to\\t3-pack\\dist\\cli.js", "mcp"]
+["C:\\path\\to\\pack\\dist\\cli.js", "mcp"]
 ```
 
 ### Using T3 Code MCP settings JSON
@@ -88,9 +90,9 @@ Windows `args` example:
 ```json
 {
   "mcpServers": {
-    "t3-pack": {
+    "pack": {
       "command": "node",
-      "args": ["<path-to-t3-pack>/dist/cli.js", "mcp"]
+      "args": ["<path-to-pack>/dist/cli.js", "mcp"]
     }
   }
 }
@@ -120,25 +122,25 @@ foreach ($dir in @("$HOME\.agents\skills", "$HOME\.claude\skills", "$HOME\.gemin
 
 ## Model routing
 
-[`skills/pack/SKILL.md`](skills/pack/SKILL.md) includes a four-tier model routing policy across `fast`, `workhorse`, `frontier`, and `apex` tiers, resolved against live providers and options from `orchestrator_capabilities`. User prompt instructions take top precedence, followed by an optional `~/.t3-pack/routing.md` preference file, and then the default tier table with cross-family review when multiple providers are enabled.
+[`skills/pack/SKILL.md`](skills/pack/SKILL.md) includes a four-tier model routing policy across `fast`, `workhorse`, `frontier`, and `apex` tiers, resolved against live providers and options from `orchestrator_capabilities`. User prompt instructions take top precedence, followed by an optional `~/.pack/routing.md` preference file, and then the default tier table with cross-family review when multiple providers are enabled.
 
 ## CLI commands
 
-Run `t3-pack <command>` if linked, or `node <path-to-t3-pack>/dist/cli.js <command>`:
+Run `pack <command>` if linked, or `node <path-to-pack>/dist/cli.js <command>`:
 
 | Command | Behavior |
 | --- | --- |
-| `t3-pack mcp` | Start the stdio MCP server and auto-start the local Pack Hub if needed. |
-| `t3-pack hub [--port N]` | Run the Pack Hub HTTP and SSE server in the foreground. |
-| `t3-pack board [sessionId]` | Ensure the Pack Hub is running and print the Pack Board URL. |
-| `t3-pack status [sessionId]` | Print the roster, active blockers count, file ownership counts, member states, recent messages, and the Kanban task summary and cards (with `posts=N` counts when linked posts exist) for the active or specified session. |
+| `pack mcp` | Start the stdio MCP server and auto-start the local Pack Hub if needed. |
+| `pack hub [--port N]` | Run the Pack Hub HTTP and SSE server in the foreground. |
+| `pack board [sessionId]` | Ensure the Pack Hub is running and print the Pack Board URL. |
+| `pack status [sessionId]` | Print the roster, active blockers count, file ownership counts, member states, recent messages, and the Kanban task summary and cards (with `posts=N` counts when linked posts exist) for the active or specified session. |
 
 ### Environment variables
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `T3_PACK_PORT` | `43120` | Loopback port for the Pack Hub HTTP and SSE server. |
-| `T3_PACK_DATA_DIR` | `~/.t3-pack` | Directory for `hub.json`, `index.json`, and `sessions/<id>.json`. |
+| `PACK_PORT` | `43120` | Loopback port for the Pack Hub HTTP and SSE server. |
+| `PACK_DATA_DIR` | `~/.pack` | Directory for `hub.json`, `index.json`, and `sessions/<id>.json`. |
 
 ## MCP tool reference
 

@@ -2011,8 +2011,8 @@
   // Header & shell rendering
   function renderHeader() {
     const s = state.session;
-    dom.sessionTitle.textContent = s ? (s.title || s.id) : "T3 Pack";
-    document.title = s ? `${s.title || s.id} - T3 Pack` : "T3 Pack";
+    dom.sessionTitle.textContent = s ? (s.title || s.id) : "Pack";
+    document.title = s ? `${s.title || s.id} - Pack` : "Pack";
 
     dom.sessionSelect.replaceChildren();
     dom.sessionSelect.hidden = state.sessions.length <= 1;

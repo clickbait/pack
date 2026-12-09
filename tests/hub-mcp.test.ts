@@ -182,7 +182,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
   let client: PackHubClient;
 
   beforeEach(async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-pack-hub-test-"));
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pack-hub-test-"));
     hub = await startHubServer({
       port: 0,
       dataDir: tempDir,
@@ -434,7 +434,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const htmlRes = await fetch(`${hub.url}/`);
     expect(htmlRes.status).toBe(200);
     const htmlText = await htmlRes.text();
-    expect(htmlText).toContain("T3 Pack");
+    expect(htmlText).toContain("<title>Pack</title>");
     expect(htmlText).toContain("Overview");
     expect(htmlText).toContain("Kanban");
     expect(htmlText).toContain("Board");
@@ -939,7 +939,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
   it("executes all 7 MCP tools end-to-end with alpha defaults and strict schema checks", async () => {
     const mcpServer = createPackMcpServer(client);
-    const mcpClient = new Client({ name: "t3-pack-test-client", version: "1.0.0" });
+    const mcpClient = new Client({ name: "pack-test-client", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
     await Promise.all([
@@ -1258,7 +1258,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     });
 
     const stdioClient = new Client({
-      name: "t3-pack-stdio-smoke",
+      name: "pack-stdio-smoke",
       version: "1.0.0",
     });
 
@@ -1311,7 +1311,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
   it("supports v0.2 MCP workflow end-to-end (owns conflicts, structured handoffs, nextState, delta wakeup_hint, smart pack_read + digest, pack_status intelligence)", async () => {
     const mcpServer = createPackMcpServer(client);
-    const mcpClient = new Client({ name: "t3-pack-v02-client", version: "0.2.0" });
+    const mcpClient = new Client({ name: "pack-v02-client", version: "0.2.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
     await Promise.all([
@@ -1791,7 +1791,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
   it("executes full MCP pack_task workflow, atomic pack_post handoffs, pack_status/pack_read summaries, and CLI status output", async () => {
     const mcpServer = createPackMcpServer(client);
-    const mcpClient = new Client({ name: "t3-pack-kanban-mcp-client", version: "0.2.0" });
+    const mcpClient = new Client({ name: "pack-kanban-mcp-client", version: "0.2.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
     await Promise.all([
@@ -2029,7 +2029,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
   it("keeps MCP payloads lean for 30 workers and 30 tasks and rejects unknown or negative options", async () => {
     const mcpServer = createPackMcpServer(client);
-    const mcpClient = new Client({ name: "t3-pack-scale-client", version: "1.0.0" });
+    const mcpClient = new Client({ name: "pack-scale-client", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
     const call = (name: string, args: Record<string, unknown>) => mcpClient.callTool({ name, arguments: args });
@@ -2245,7 +2245,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
   it("unifies task-scoped reads, rich getTask, reviewer/member list filters, automatic task wakeTargets, CLI posts=N, and $vibesec checks", async () => {
     const mcpServer = createPackMcpServer(client);
-    const mcpClient = new Client({ name: "t3-pack-unified-client", version: "0.2.0" });
+    const mcpClient = new Client({ name: "pack-unified-client", version: "0.2.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
 

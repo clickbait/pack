@@ -155,14 +155,14 @@ function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: stri
 
 export function createPackMcpServer(client?: PackHubClient): McpServer {
   const hubClient = client ?? new PackHubClient();
-  const server = new McpServer({ name: "t3-pack", version: HUB_VERSION });
+  const server = new McpServer({ name: "pack", version: HUB_VERSION });
 
   server.registerTool(
     "pack_session",
     {
       title: "Manage pack session",
       description:
-        "Create, list, inspect, retitle, update the plan of, or close a T3 Pack session. Returns boardUrl. When creating a session, alpha should open boardUrl with preview_open.",
+        "Create, list, inspect, retitle, update the plan of, or close a Pack session. Returns boardUrl. When creating a session, alpha should open boardUrl with preview_open.",
       inputSchema: z.object({
         action: z.enum(["create", "list", "get", "title", "plan", "close"]).describe("Session action."),
         sessionId: sessionIdField,
@@ -369,7 +369,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     "pack_channel",
     {
       title: "Manage pack channels",
-      description: "Create, list, subscribe, unsubscribe, or archive channels in a T3 Pack session.",
+      description: "Create, list, subscribe, unsubscribe, or archive channels in a Pack session.",
       inputSchema: z.object({
         op: channelOpSchema.describe("Channel operation."),
         sessionId: sessionIdField,
@@ -513,7 +513,7 @@ export async function runMcpServer(opts?: EnsureHubOptions): Promise<McpServer> 
     await server.connect(new StdioServerTransport());
     return server;
   } catch (err) {
-    process.stderr.write(`t3-pack mcp fatal error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`pack mcp fatal error: ${err instanceof Error ? err.message : String(err)}\n`);
     throw err;
   }
 }

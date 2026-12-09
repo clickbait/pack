@@ -598,7 +598,7 @@ export class PackStore {
   private indexCache: { mtimeMs: number; size: number; index: PackIndex } | null = null;
 
   constructor(dataDir?: string) {
-    this.dataDir = path.resolve(dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"));
+    this.dataDir = path.resolve(dataDir || process.env.PACK_DATA_DIR || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".pack"));
     this.sessionsDir = path.join(this.dataDir, "sessions");
     this.indexPath = path.join(this.dataDir, "index.json");
     fs.mkdirSync(this.sessionsDir, { recursive: true });

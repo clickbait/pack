@@ -1,16 +1,16 @@
 {
-  "name": "t3-pack",
+  "name": "pack",
   "version": "0.2.0",
-  "description": "Cross-provider Wolf Pack swarm MCP server and live Pack Board UI for T3 Code",
+  "description": "Unofficial cross-provider Wolf Pack swarm MCP server and live Pack Board UI for T3 Code",
   "author": "clickbait",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/clickbait/t3-pack.git"
+    "url": "https://github.com/clickbait/pack.git"
   },
-  "homepage": "https://github.com/clickbait/t3-pack#readme",
+  "homepage": "https://github.com/clickbait/pack#readme",
   "bugs": {
-    "url": "https://github.com/clickbait/t3-pack/issues"
+    "url": "https://github.com/clickbait/pack/issues"
   },
   "keywords": [
     "mcp",
@@ -34,7 +34,7 @@
     "LICENSE"
   ],
   "bin": {
-    "t3-pack": "./dist/cli.js"
+    "pack": "./dist/cli.js"
   },
   "scripts": {
     "build": "tsc && node --input-type=module -e \"import fs from 'node:fs'; if (fs.existsSync('src/ui')) { fs.mkdirSync('dist/ui', { recursive: true }); fs.cpSync('src/ui', 'dist/ui', { recursive: true }); }\"",

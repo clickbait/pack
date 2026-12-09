@@ -1,4 +1,4 @@
-/* T3 Pack Graph tab: window.PackGraph.renderGraph(container, ctx). CSP-safe: DOM/SVG built with createElement(NS) only. */
+/* Pack Graph tab: window.PackGraph.renderGraph(container, ctx). CSP-safe: DOM/SVG built with createElement(NS) only. */
 (() => {
   "use strict";
 

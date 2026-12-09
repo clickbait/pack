@@ -27,8 +27,9 @@ export interface PackHubClientOptions { baseUrl?: string; dataDir?: string; port
 const cleanUrl = (url: string): string => url.trim().replace(/\/+$/, "");
 const resolvePort = (port?: number): number => {
   if (port !== undefined && Number.isFinite(port)) return port;
-  const env = Number(process.env.T3_PACK_PORT);
-  return process.env.T3_PACK_PORT && Number.isFinite(env) ? env : DEFAULT_HUB_PORT;
+  const raw = process.env.PACK_PORT ?? process.env.T3_PACK_PORT;
+  const env = Number(raw);
+  return raw && Number.isFinite(env) ? env : DEFAULT_HUB_PORT;
 };
 
 export function readHubInfo(dataDir?: string): HubInfo | null {
@@ -59,7 +60,7 @@ function resolveCliArgs(customCliPath?: string): string[] {
   }
   const tsEntry = path.resolve(__dirname, "cli.ts");
   if (fs.existsSync(tsEntry)) return ["--import", "tsx", tsEntry, "hub"];
-  throw new Error("Unable to locate t3-pack CLI entrypoint. Run `npm run build` first.");
+  throw new Error("Unable to locate pack CLI entrypoint. Run `npm run build` first.");
 }
 
 export async function ensureHubRunning(opts: EnsureHubOptions = {}): Promise<HubInfo> {
@@ -92,7 +93,7 @@ export async function ensureHubRunning(opts: EnsureHubOptions = {}): Promise<Hub
 
   const child = spawn(process.execPath, resolveCliArgs(opts.cliPath), {
     detached: true, stdio: "ignore", windowsHide: true,
-    env: { ...process.env, T3_PACK_DATA_DIR: dataDir, T3_PACK_PORT: String(targetPort) },
+    env: { ...process.env, PACK_DATA_DIR: dataDir, PACK_PORT: String(targetPort) },
   });
   child.unref();
 

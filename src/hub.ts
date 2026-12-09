@@ -133,7 +133,7 @@ export interface HubServerHandle {
 }
 
 export const resolveDataDir = (dataDir?: string): string =>
-  path.resolve(dataDir || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".t3-pack"));
+  path.resolve(dataDir || process.env.PACK_DATA_DIR || process.env.T3_PACK_DATA_DIR || path.join(os.homedir(), ".pack"));
 export const getHubFilePath = (dataDir?: string): string => path.join(resolveDataDir(dataDir), HUB_FILE_NAME);
 export const formatBoardUrl = (baseUrl: string, sessionId?: string): string => {
   const base = baseUrl.replace(/\/+$/, "");
@@ -222,7 +222,7 @@ const decodeSeg = (s: string): string => {
 
 export async function startHubServer(opts: StartHubOptions = {}): Promise<HubServerHandle> {
   const host = opts.host ?? HUB_HOST;
-  const requestedPort = opts.port ?? Number(process.env.T3_PACK_PORT || DEFAULT_HUB_PORT);
+  const requestedPort = opts.port ?? Number(process.env.PACK_PORT || process.env.T3_PACK_PORT || DEFAULT_HUB_PORT);
   const dataDir = resolveDataDir(opts.dataDir);
   const hubFilePath = getHubFilePath(dataDir);
   const writeFile = opts.writeHubFile !== false;

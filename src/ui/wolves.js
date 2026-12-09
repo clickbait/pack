@@ -1,4 +1,4 @@
-/* T3 Pack pixel-art wolves: window.PackWolves. CSP-safe: every node is built with createElementNS, never HTML strings. */
+/* Pack pixel-art wolves: window.PackWolves. CSP-safe: every node is built with createElementNS, never HTML strings. */
 (() => {
   "use strict";
 

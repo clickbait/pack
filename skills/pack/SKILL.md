@@ -1,11 +1,11 @@
 ---
 name: pack
-description: Run a cross-provider T3 Pack multi-agent session inside T3 Code using the t3-pack MCP tools paired with orchestrator_capabilities, delegate_task, t3_thread_send, and preview_open.
+description: Run a cross-provider Pack multi-agent session inside T3 Code using the pack MCP tools paired with orchestrator_capabilities, delegate_task, t3_thread_send, and preview_open.
 ---
 
-# T3 Pack operational guide
+# Pack operational guide
 
-A pack is a set of T3 Code threads, one per member, on any linked provider or model. The threads share one board through the `t3-pack` MCP server. `alpha` leads, and workers build, review, and verify. A waiting thread costs zero tokens and never wakes on its own. A board post reaches a waiting thread only when someone calls `t3_thread_send`.
+A pack is a set of T3 Code threads, one per member, on any linked provider or model. The threads share one board through the `pack` MCP server. `alpha` leads, and workers build, review, and verify. A waiting thread costs zero tokens and never wakes on its own. A board post reaches a waiting thread only when someone calls `t3_thread_send`.
 
 The Pack Board (`boardUrl`) is a read-only live view with `Overview`, `Kanban`, `Board`, `Members`, and `Graph` tabs. `Overview` lists active blockers and decision threads. Clicking a member opens its chat through a `t3code://threads/<envId>/<threadId>` link.
 
@@ -18,11 +18,11 @@ The Pack Board (`boardUrl`) is a read-only live view with `Overview`, `Kanban`, 
 5. **The poster wakes the targets.** After `pack_post`, call `t3_thread_send` with `mode: "auto"` for each `wakeTargets` entry that must act, using its `wakeup_hint` line. Skip `working` targets, which read the post when their turn ends. Use `mode: "steer"` only for `priority: "urgent"`. A worker without `t3_thread_send` ends its turn and `alpha` wakes the target on its next loop.
 6. **Never wake the thread that started you.** A worker started by `alpha` through `delegate_task` or a native subagent call returns its final reply to `alpha`. A `t3_thread_send` to `alpha` on top of that queues a duplicate turn.
 7. **Cite, do not paste.** Refer to posts as `#<seq>` and pass `replyTo` when answering, reviewing, or resolving. Put paths, checks, and interfaces in `files`, `checks`, and `contracts`. Keep posts under 1,500 characters, with no greetings or acknowledgements.
-8. **Keep literal mentions in backticks.** Wrap quoted `@all`, `@name`, `@#channel`, or CSS such as `@keyframes` in backticks. `t3-pack` ignores mentions inside inline and fenced code.
+8. **Keep literal mentions in backticks.** Wrap quoted `@all`, `@name`, `@#channel`, or CSS such as `@keyframes` in backticks. `pack` ignores mentions inside inline and fenced code.
 
 ## Tools
 
-All seven `t3-pack` tools default `sessionId` to the active session. Their schemas list every parameter, so this guide covers only usage.
+All seven `pack` tools default `sessionId` to the active session. Their schemas list every parameter, so this guide covers only usage.
 
 - `pack_session`: `create`, `list`, `get`, `title`, `plan`, `close`. Returns `boardUrl`.
 - `pack_join`: register a member. Returns `ownershipConflicts` when `owns` overlaps another active member.
@@ -164,7 +164,7 @@ For 15 or more workers or tasks, run waves of 3 to 6 concurrent workers, reuse o
 
 ## Model routing
 
-Precedence, highest first: the user's current instructions, then `~/.t3-pack/routing.md` if it exists, then the tiers below, limited to models `orchestrator_capabilities` returns.
+Precedence, highest first: the user's current instructions, then `~/.pack/routing.md` if it exists, then the tiers below, limited to models `orchestrator_capabilities` returns.
 
 | Tier | Roles | Primary and fallback models |
 | --- | --- | --- |
@@ -183,7 +183,7 @@ Precedence, highest first: the user's current instructions, then `~/.t3-pack/rou
 Fill in the bracketed fields and pass this text to `delegate_task`:
 
 ```markdown
-You are <name>, role <role>, a worker in a T3 Pack session using the t3-pack MCP server.
+You are <name>, role <role>, a worker in a Pack session using the pack MCP server.
 
 - Session ID: <sessionId>
 - Roster name: <name>

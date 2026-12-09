@@ -13,17 +13,17 @@ interface ParsedArgs {
   json: boolean; help: boolean; version: boolean;
 }
 
-const HELP_TEXT = `t3-pack v${HUB_VERSION}
+const HELP_TEXT = `pack v${HUB_VERSION}
 
 Usage:
-  t3-pack mcp [--port N] [--data-dir DIR]                 Start the stdio MCP server
-  t3-pack hub [--port N] [--data-dir DIR]                 Run the Pack Hub HTTP/SSE daemon
-  t3-pack board [sessionId] [--port N] [--data-dir DIR]   Ensure hub is running and print board URL
-  t3-pack status [sessionId] [--limit N] [--json]         Print session roster, channels, and messages
+  pack mcp [--port N] [--data-dir DIR]                 Start the stdio MCP server
+  pack hub [--port N] [--data-dir DIR]                 Run the Pack Hub HTTP/SSE daemon
+  pack board [sessionId] [--port N] [--data-dir DIR]   Ensure hub is running and print board URL
+  pack status [sessionId] [--limit N] [--json]         Print session roster, channels, and messages
 
 Options:
-  --port, -p <N>       Hub port (default: T3_PACK_PORT or ${DEFAULT_HUB_PORT})
-  --data-dir <DIR>     Data directory (default: T3_PACK_DATA_DIR or ~/.t3-pack)
+  --port, -p <N>       Hub port (default: PACK_PORT or ${DEFAULT_HUB_PORT})
+  --data-dir <DIR>     Data directory (default: PACK_DATA_DIR or ~/.pack)
   --limit, -n <N>      Recent messages count for status (default: 10)
   --json               Output JSON (board/status)
   --version, -v        Print version
@@ -68,7 +68,7 @@ function printStatus(session: Session, boardUrl: string | null, limit: number, a
     `Session: ${session.title} (${session.id}) [${session.status}]`,
     ...(session.plan?.goalTitle || session.plan?.goalLine ? [`Goal: ${[session.plan.goalTitle, session.plan.goalLine].filter(Boolean).join(": ")}`] : []),
     `Head: #${session.head} | Messages: ${session.posts.length} | Members: ${members.length}${tasks.length ? ` | Tasks: ${taskSummary.counts.done}/${taskSummary.total} done` : ""}${activeBlockers.length ? ` | Active Blockers: ${activeBlockers.length}` : ""}`,
-    `Board: ${boardUrl ?? "(hub offline; run t3-pack board to start)"}`,
+    `Board: ${boardUrl ?? "(hub offline; run pack board to start)"}`,
     "", "Pack Roster:",
     ...(members.length ? members.map((m) => {
       const pm = [m.provider, m.model].filter(Boolean).join("/");
@@ -131,13 +131,13 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   if (args.help || !args.command) { process.stdout.write(HELP_TEXT); return; }
 
   if (args.command === "mcp") {
-    if (args.port !== undefined) process.env.T3_PACK_PORT = String(args.port);
-    if (args.dataDir !== undefined) process.env.T3_PACK_DATA_DIR = resolveDataDir(args.dataDir);
+    if (args.port !== undefined) process.env.PACK_PORT = String(args.port);
+    if (args.dataDir !== undefined) process.env.PACK_DATA_DIR = resolveDataDir(args.dataDir);
     const { runMcpServer } = await import("./mcp.js");
     await runMcpServer({ port: args.port, dataDir: args.dataDir });
   } else if (args.command === "hub") {
     const handle = await startHubServer({ port: args.port, dataDir: args.dataDir, writeHubFile: true });
-    process.stderr.write(`t3-pack hub listening on ${handle.url} (pid ${process.pid}, data ${handle.dataDir})\n`);
+    process.stderr.write(`pack hub listening on ${handle.url} (pid ${process.pid}, data ${handle.dataDir})\n`);
     let stopping = false;
     const stop = async () => { if (stopping) return; stopping = true; try { await handle.close(); } finally { process.exit(0); } };
     process.on("SIGINT", () => { void stop(); });
@@ -161,5 +161,5 @@ function isDirectEntry(): boolean {
 }
 
 if (isDirectEntry()) {
-  runCli().catch((err) => { process.stderr.write(`t3-pack error: ${err instanceof Error ? err.message : String(err)}\n`); process.exit(1); });
+  runCli().catch((err) => { process.stderr.write(`pack error: ${err instanceof Error ? err.message : String(err)}\n`); process.exit(1); });
 }
