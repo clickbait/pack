@@ -957,6 +957,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         "pack_session",
         "pack_status",
         "pack_task",
+        "pack_tool",
       ]);
       for (const tool of tools) {
         expect(tool.name).not.toMatch(LEGACY_JARGON_RE);
@@ -1273,6 +1274,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         "pack_session",
         "pack_status",
         "pack_task",
+        "pack_tool",
       ]);
 
       const created = parseToolJson<{
@@ -2723,6 +2725,29 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const first = (compactStatus.data.roster as Array<Record<string, unknown>>)[0];
       for (const k of ["brief", "owns", "threadLink", "joinedAt", "updatedAt"]) expect(first[k]).toBeUndefined();
       expect((compactStatus.data.channels as Array<Record<string, unknown>>)[0].subscribers).toBeUndefined();
+
+      // pack_tool: register announces on #main, anyone can update, each reader sees a change once in its digest
+      const reg = await callJson("pack_tool", { sessionId: sid, op: "register", agent: "ui-card", name: "Bump-Imports", path: "./scripts/pack/bump.mjs", usage: "Rewrites imports. Run: node scripts/pack/bump.mjs <dir>" });
+      expect(reg.isError).toBe(false);
+      expect(reg.data.tool).toMatchObject({ name: "bump-imports", path: "scripts/pack/bump.mjs", createdBy: "ui-card" });
+      expect(reg.data.tools).toBeUndefined();
+      const digestOf = async (agent: string) => (await callJson("pack_read", { sessionId: sid, agent, unreadOnly: true })).data.digest as { toolCount?: number; tools?: Array<{ name: string }> };
+      expect((await digestOf("alpha")).tools?.map((t) => t.name)).toEqual(["bump-imports"]);
+      const again = await digestOf("alpha");
+      expect(again.tools).toBeUndefined();
+      expect(again.toolCount).toBe(1);
+      const upd = await callJson("pack_tool", { sessionId: sid, op: "register", agent: "ui-lead", name: "bump-imports", path: "scripts/pack/bump.mjs", usage: "Now handles .tsx" });
+      expect(upd.data.tool).toMatchObject({ createdBy: "ui-card", updatedBy: "ui-lead", usage: "Now handles .tsx" });
+      expect((await digestOf("alpha")).tools).toHaveLength(1);
+      const listed = await callJson("pack_tool", { sessionId: sid, op: "list" });
+      expect(listed.data.tools).toHaveLength(1);
+      for (const bad of ["../evil.sh", "/etc/passwd", "C:/x.ps1", "a`b"]) {
+        expect((await callJson("pack_tool", { sessionId: sid, op: "register", name: "x", path: bad, usage: "u" })).isError).toBe(true);
+      }
+      expect((await callJson("pack_tool", { sessionId: sid, op: "register", name: "@alpha oops", path: "a.sh", usage: "u" })).isError).toBe(true);
+      expect((await callJson("pack_tool", { sessionId: sid, op: "remove", name: "bump-imports" })).data.removed).toBe("bump-imports");
+      const htmlText = await (await fetch(`${hub.url}/`)).text();
+      expect(htmlText).toContain('data-tab="tools"');
     } finally {
       await Promise.all([mcpClient.close(), server.close()]);
     }

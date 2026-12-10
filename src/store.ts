@@ -10,6 +10,7 @@ import type {
   Session, SessionPlan, SessionStatus, SessionSummary, TaskArtifacts, TaskBoardSummary, TaskCard, TaskDeleteResult,
   TaskGetResult, TaskListResult, TaskMutationResult, TaskStatus, UpdateMemberInput, UpdateSessionInput,
   UpdateTaskInput, WakeTarget,
+  ManageToolInput, ManageToolResult, PackTool,
 } from "./types.js";
 
 export const DEFAULT_CHANNEL = "main";
@@ -375,7 +376,19 @@ export function getOpenProposals(session: Session): OpenProposal[] {
   return out;
 }
 
-export function buildReadDigest(session: Session, agent?: string): ReadDigest {
+function sanitizeToolPath(raw: string): string {
+  const p = normalizeOwnPath(raw);
+  // Workspace-relative only, so the list cannot point agents outside the checkout.
+  if (!p || p.length > 260 || /^([a-zA-Z]:|\/)|(^|\/)\.\.(\/|$)|[`\r\n]/.test(p)) {
+    throw new PackStoreError("Tool path must be a relative path inside the workspace", 400);
+  }
+  return p;
+}
+
+// toolsSince limits the list to tools added or changed after that seq, so a reader sees each change once.
+export function buildReadDigest(session: Session, agent?: string, toolsSince?: number): ReadDigest {
+  const allTools = session.tools ?? [];
+  const tools = allTools.filter((t) => toolsSince === undefined || t.seq > toolsSince).map(({ name, path: p, usage }) => ({ name, path: p, usage }));
   const memberStates: Record<string, MemberState> = {};
   for (const m of Object.values(session.members)) memberStates[m.name] = m.state;
   const cleanedAgent = agent?.trim().replace(/^@+/, "");
@@ -416,6 +429,8 @@ export function buildReadDigest(session: Session, agent?: string): ReadDigest {
     memberStates,
     taskSummary: getTaskBoardSummary(session),
     ...(myTasks ? { myTasks } : {}),
+    ...(allTools.length ? { toolCount: allTools.length } : {}),
+    ...(tools.length ? { tools } : {}),
   };
 }
 
@@ -997,6 +1012,7 @@ export class PackStore {
     const explicitSince = typeof opts.since === "number" && Number.isFinite(opts.since) ? opts.since : undefined;
     const effectiveSince = explicitSince !== undefined ? explicitSince : (opts.unreadOnly && reader ? reader.lastReadSeq : undefined);
     const seqSet = hasSeqs ? new Set(opts.seqs) : undefined;
+    const toolsSince = explicitSince ?? reader?.lastReadSeq;
     // A reader with no channel or task filter sees its own board; channel "all" lifts the scope.
     const scoped = Boolean(reader) && !opts.channel?.trim() && !taskFilterLower;
 
@@ -1033,7 +1049,7 @@ export class PackStore {
     return {
       posts,
       head: session.head,
-      ...(opts.digest ? { digest: buildReadDigest(session, reader?.name ?? agentName) } : {}),
+      ...(opts.digest ? { digest: buildReadDigest(session, reader?.name ?? agentName, toolsSince) } : {}),
     };
   }
 
@@ -1083,6 +1099,39 @@ export class PackStore {
     session.updatedAt = ts;
     this.saveSession(session);
     return { channels: Object.values(session.channels), channel };
+  }
+
+  manageTool(sessionId: string | undefined, input: ManageToolInput): ManageToolResult {
+    const session = this.getSession(sessionId);
+    const ts = nowIso();
+    const name = input.name.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(name)) throw new PackStoreError("Tool name must be 1 to 64 characters of a-z, 0-9, dot, dash, or underscore", 400);
+    const tools = (session.tools ??= []);
+    const idx = tools.findIndex((t) => t.name === name);
+    if (input.op === "remove") {
+      if (idx < 0) throw new PackStoreError(`Tool not found: ${name}`, 404);
+      tools.splice(idx, 1);
+      session.updatedAt = ts;
+      this.saveSession(session);
+      return { removed: name, head: session.head, tools };
+    }
+    const toolPath = sanitizeToolPath(input.path ?? "");
+    const usage = (input.usage ?? "").trim().replace(/\s+/g, " ");
+    if (!usage || usage.length > 300) throw new PackStoreError("Tool usage must be one line of 1 to 300 characters", 400);
+    const rawAgent = normalizeMemberName(input.agent ?? DEFAULT_LEAD);
+    const key = this.findMemberKey(session, rawAgent);
+    const agent = key ? session.members[key].name : rawAgent;
+    ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
+    // The announcement names no one and holds only sanitized text in backticks, so it wakes nobody.
+    const { post } = this.appendPost(session, agent, DEFAULT_CHANNEL,
+      `Tool \`${name}\` ${idx >= 0 ? "updated" : "added"} at \`${toolPath}\`. Usage is in the tool list.`, ts, { kind: "message", files: [toolPath] });
+    const tool: PackTool = idx >= 0
+      ? { ...tools[idx], path: toolPath, usage, updatedBy: agent, updatedAt: ts, seq: post.seq }
+      : { name, path: toolPath, usage, createdBy: agent, updatedBy: agent, createdAt: ts, updatedAt: ts, seq: post.seq };
+    if (idx >= 0) tools[idx] = tool; else tools.push(tool);
+    session.updatedAt = ts;
+    this.saveSession(session);
+    return { tool, announcedSeq: post.seq, head: session.head, tools };
   }
 
   getUnreadCount(session: Session, memberName: string): number {

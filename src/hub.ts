@@ -127,6 +127,10 @@ const ReadPostsSchema = z.object({
   digest: z.boolean().optional(),
   advanceRead: z.boolean().optional(),
 }).strict();
+const ManageToolSchema = z.object({
+  op: z.enum(["register", "remove"]), name: z.string().min(1),
+  path: z.string().optional(), usage: z.string().optional(), agent: z.string().optional(),
+}).strict();
 const ManageChannelSchema = z.object({
   op: z.enum(["create", "list", "subscribe", "unsubscribe", "archive"]),
   channel: z.string().optional(), topic: z.string().optional(), member: z.string().optional(), creator: z.string().optional(),
@@ -425,6 +429,20 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
             }, sessionId);
           }
           return sendJson(res, 201, result);
+        }
+        return sendJson(res, 405, { error: "Method not allowed" });
+      }
+      if (sub === "tools" && seg.length === 4) {
+        const sessionId = store.resolveSessionId(rawId);
+        if (method === "GET") return sendJson(res, 200, { tools: store.getSession(sessionId).tools ?? [] });
+        if (method === "POST") {
+          const result = store.manageTool(sessionId, await readBody(req, ManageToolSchema));
+          if (result.announcedSeq !== undefined) {
+            const post = store.getSession(sessionId).posts.find((p) => p.seq === result.announcedSeq);
+            if (post) broadcast("post_created", { post, head: result.head }, sessionId);
+          }
+          broadcast("tools_updated", { tools: result.tools }, sessionId);
+          return sendJson(res, 200, result);
         }
         return sendJson(res, 405, { error: "Method not allowed" });
       }

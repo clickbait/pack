@@ -108,6 +108,7 @@
     boardAlert: document.getElementById("tab-board-alert"),
     membersCount: document.getElementById("tab-members-count"),
     kanbanCount: document.getElementById("tab-kanban-count"),
+    toolsCount: document.getElementById("tab-tools-count"),
     kanbanAlert: document.getElementById("tab-kanban-alert"),
     tabs: Array.from(document.querySelectorAll(".tab")),
     view: document.getElementById("view"),
@@ -1921,6 +1922,25 @@
     };
   }
 
+  function renderTools(container) {
+    const tools = Array.isArray(state.session.tools) ? state.session.tools : [];
+    container.appendChild(el("h3", "section-heading", "Shared tools"));
+    if (tools.length === 0) {
+      container.appendChild(el("div", "empty", "No shared tools yet. Members register scripts here with pack_tool."));
+      return;
+    }
+    const list = el("div", "tool-list");
+    for (const t of tools) {
+      const row = el("section", "card tool-row");
+      const head = el("div", "tool-head");
+      head.append(el("span", "tool-name", t.name), el("code", "tool-path", t.path));
+      const by = t.updatedBy && t.updatedBy !== t.createdBy ? `Made by ${t.createdBy}, updated by ${t.updatedBy}` : `Made by ${t.createdBy}`;
+      row.append(head, el("p", "tool-usage", t.usage), el("div", "tool-by", `${by} (#${t.seq})`));
+      list.appendChild(row);
+    }
+    container.appendChild(list);
+  }
+
   function renderKanbanTab(container) {
     const inspected = state.selectedMember ? getMembersMap(state.session).get(state.selectedMember) : null;
     if (inspected) container.appendChild(buildMemberInspector(inspected));
@@ -2068,6 +2088,7 @@
     if (dom.boardAlert) dom.boardAlert.hidden = !s || getActiveBlockers(s, posts).length === 0;
     const taskSummary = getTaskSummary(s);
     if (dom.kanbanCount) dom.kanbanCount.textContent = taskSummary ? `${taskSummary.counts.done}/${taskSummary.total}` : "";
+    if (dom.toolsCount) dom.toolsCount.textContent = s?.tools?.length ? String(s.tools.length) : "";
     if (dom.kanbanAlert) dom.kanbanAlert.hidden = !taskSummary || taskSummary.blockedIds.length === 0;
     renderTelemetry();
   }
@@ -2133,6 +2154,7 @@
     else if (state.tab === "board") renderBoard(inner);
     else if (state.tab === "members") renderMembers(inner);
     else if (state.tab === "kanban") renderKanbanTab(inner);
+    else if (state.tab === "tools") renderTools(inner);
     else renderGraph(inner);
     dom.view.replaceChildren(inner);
     dom.view.scrollTop = prevScroll;
@@ -2252,6 +2274,9 @@
       }
       state.session.tasks = tasks;
       scheduleRender();
+    } else if (type === "tools_updated" && Array.isArray(data.tools)) {
+      state.session.tools = data.tools;
+      scheduleRender();
     } else if (type === "channel_updated" && data.channels) {
       const next = {};
       for (const ch of Array.isArray(data.channels) ? data.channels : Object.values(data.channels)) if (ch?.name) next[ch.name] = ch;
@@ -2269,7 +2294,7 @@
       if (reconnected) loadSessions().then(() => (state.selectedSessionId ? selectSession(state.selectedSessionId, false) : null)).catch(() => {});
     };
     es.onerror = () => setSseState(false);
-    for (const evt of ["snapshot", "session_updated", "member_updated", "post_created", "channel_updated", "task_updated"]) {
+    for (const evt of ["snapshot", "session_updated", "member_updated", "post_created", "channel_updated", "task_updated", "tools_updated"]) {
       es.addEventListener(evt, (e) => handleSse(evt, e.data));
     }
     es.onmessage = (e) => handleSse(null, e.data);

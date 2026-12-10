@@ -398,6 +398,30 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
   );
 
   server.registerTool(
+    "pack_tool",
+    {
+      title: "Share pack tools",
+      description:
+        "List, register, update, or remove shared scripts that any pack member can run. An entry points at a script file in the workspace. Registering under an existing name updates that entry, whoever made it, and every register announces itself on #main.",
+      inputSchema: z.object({
+        op: z.enum(["list", "register", "remove"]).describe("Tool operation."),
+        sessionId: sessionIdField,
+        name: z.string().min(1).optional().describe("Tool name, for example rename-imports. Required for register and remove."),
+        path: z.string().min(1).optional().describe("Script path relative to the workspace, for example scripts/pack/rename-imports.mjs. Required for register."),
+        usage: z.string().min(1).optional().describe("One line: what it does and the command to run it. Required for register."),
+        agent: z.string().min(1).optional().describe("Roster name of the member registering. Defaults to alpha."),
+      }).strict(),
+    },
+    ({ sessionId, op, name, ...rest }) =>
+      runTool(async () => {
+        if (op === "list") return hubClient.listTools(sessionId);
+        if (!name?.trim()) throw new ToolInputError(`"name" is required for pack_tool op "${op}".`);
+        const { tools, ...res } = await hubClient.manageTool(sessionId, { op, name, ...rest });
+        return { ...res, toolCount: tools.length };
+      }),
+  );
+
+  server.registerTool(
     "pack_task",
     {
       title: "Manage Kanban tasks",

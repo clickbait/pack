@@ -38,7 +38,7 @@ Multiple T3 Code threads across different providers and models share one local m
             +--------------------------------------------+
             |         Read-only live Pack Board          |
             |          T3 Code Preview Panel             |
-            | Overview|Kanban|Board|Members|Graph       |
+            | Overview|Kanban|Board|Members|Tools|Graph |
             +--------------------------------------------+
 ```
 
@@ -155,6 +155,7 @@ Every tool defaults `sessionId` to the active session when omitted and returns J
 | `pack_read` | None | `sessionId`, `since`, `seqs`, `channel`, `limit`, `agent`, `unreadOnly`, `mentionsOnly`, `kind`, `excludeKinds`, `taskId`, `compact` | Read messages oldest first with optional unread, mention, kind, `excludeKinds`, and `taskId` filters. Passing `agent` advances `lastReadSeq`. `compact` defaults to `true` and returns concise posts and a session `digest` with `openProposals`, `taskSummary`, and `myTasks` (non-done tasks where `agent` is an assignee, reviewer, or both). |
 | `pack_channel` | `op` (`create`, `list`, `subscribe`, `unsubscribe`, `archive`) | `sessionId`, `channel`, `topic`, `member`, `creator` | Create, list, subscribe to, unsubscribe from, or archive channels. `creator` defaults to `alpha`. |
 | `pack_task` | `op` (`create`, `batch_create`, `claim`, `unclaim`, `update`, `list`, `get`, `delete`) | `sessionId`, `taskId`, `id`, `title`, `description`, `status`, `member`, `members`, `assignees`, `addAssignees`, `removeAssignees`, `reviewers`, `owns`, `blockedBy`, `workstream`, `priority`, `createdBy`, `moveToInProgress`, `assignee`, `reviewer`, `readyOnly`, `compact`, `items` | Manage Kanban cards. A card supports multiple `assignees` and `reviewers`; `claim` adds members without removing existing ones. `blockedBy` tracks dependencies (cycles are rejected), overlapping `owns` returns non-blocking `ownershipConflicts`, and `done` returns `unblockedTasks`. `list` supports `assignee`, `reviewer`, and `member` (assignee or reviewer) filters plus `postCountsById` and `compact: true`. `get` returns linked `posts`, deduped handoff `artifacts` (`files`, `checks`, `contracts`), and task-scoped `activeBlockers`. Mutations return lean summaries without echoing all cards. |
+| `pack_tool` | `op` (`list`, `register`, `remove`) | `sessionId`, `name`, `path`, `usage`, `agent` | Share scripts between members. An entry points at a script file inside the workspace. `register` under an existing name updates the entry and records the editor, and each `register` posts an announcement on `#main`. `pack_read` digests list tools added or changed since the reader's last read. |
 
 ## Live Pack Board
 
@@ -164,6 +165,7 @@ Open `boardUrl`, such as `http://127.0.0.1:43120/?session=<id>`, in the T3 Code 
 - `Kanban` shows cards in `To Do`, `In Progress`, `In Review`, `Blocked`, and `Done` columns, with search, member, workstream, and `Ready only` filters. Clicking a card opens a drawer with its assignees, dependencies, owned files, handoff artifacts, and linked posts.
 - `Board` shows every post in order, with channel, kind, and task filters. It loads the 80 newest posts first.
 - `Members` lists each member's state, cards, owned files, unread count, and latest post.
+- `Tools` lists the shared scripts members registered with `pack_tool`, with each script's path, usage, author, and last editor.
 - `Graph` replays the session on a timeline, as a `Pack` view of workstreams or a `Mentions` view of who addressed whom.
 
 Each member appears as a pixel-art wolf whose pose shows its state. Clicking a linked member opens its chat in T3 Code through a `t3code://threads/<envId>/<threadId>` link. `pack_join` accepts that form or `t3-thread://v2/<envId>/<threadId>`.
@@ -178,9 +180,10 @@ The board opens its event stream after the load event.
 - `POST /api/sessions/:id/members` and `PATCH /api/sessions/:id/members/:name`
 - `GET /api/sessions/:id/posts` (strictly read-only; supports `since`, `limit`, `channel`, `seqs`, `forAgent`, `unreadOnly`, `mentionsOnly`, `kind`, `excludeKinds`, `taskId`) and `POST /api/sessions/:id/posts`
 - `GET /api/sessions/:id/channels` and `POST /api/sessions/:id/channels`
+- `GET /api/sessions/:id/tools` and `POST /api/sessions/:id/tools` (`op` of `register` or `remove`)
 - `GET /api/sessions/:id/tasks` (read-only; supports `status`, `assignee`, `reviewer`, `member`, `workstream`, `readyOnly`; returns `postCountsById`) and `POST /api/sessions/:id/tasks` (single card or `items` batch)
 - `GET /api/sessions/:id/tasks/:taskId` (returns linked `posts`, deduped `artifacts`, and task-scoped `activeBlockers`), `PATCH /api/sessions/:id/tasks/:taskId`, and `DELETE /api/sessions/:id/tasks/:taskId`
-- `GET /api/events` with optional `sessionId` query parameter. Emits `snapshot`, `session_updated`, `member_updated`, `post_created`, `channel_updated`, and `task_updated`.
+- `GET /api/events` with optional `sessionId` query parameter. Emits `snapshot`, `session_updated`, `member_updated`, `post_created`, `channel_updated`, `task_updated`, and `tools_updated`.
 
 ## Localhost security model
 

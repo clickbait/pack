@@ -6,7 +6,7 @@ import { DEFAULT_HUB_PORT, HUB_BUILD, HUB_HOST, formatBoardUrl, getHubFilePath, 
 import type {
   BatchCreateTasksInput, CreatePostInput, CreatePostResult, CreateSessionInput, CreateTaskInput,
   HealthResponse, HubInfo, JoinMemberInput, JoinMemberResult, ListSessionsResponse, ListTasksOptions,
-  ManageChannelInput, ManageChannelResult, Member, MemberState, OwnershipConflict, ReadPostsOptions, ReadPostsResult,
+  ManageChannelInput, ManageChannelResult, ManageToolInput, ManageToolResult, Member, PackTool, MemberState, OwnershipConflict, ReadPostsOptions, ReadPostsResult,
   Session, SessionResponse, TaskBoardSummary, TaskDeleteResult, TaskGetResult, TaskListResult, TaskMutationResult,
   UpdateMemberInput, UpdateSessionInput, UpdateTaskInput,
 } from "./types.js";
@@ -195,6 +195,10 @@ export class PackHubClient {
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/posts`, input);
   manageChannel = (sessionId: string | undefined, input: ManageChannelInput): Promise<ManageChannelResult> =>
     this.request("POST", `/api/sessions/${this.sid(sessionId)}/channels`, input);
+  listTools = (sessionId?: string): Promise<{ tools: PackTool[] }> =>
+    this.request("GET", `/api/sessions/${this.sid(sessionId)}/tools`);
+  manageTool = (sessionId: string | undefined, input: ManageToolInput): Promise<ManageToolResult> =>
+    this.request("POST", `/api/sessions/${this.sid(sessionId)}/tools`, input);
   getTask = (sessionId: string | undefined, taskId: string): Promise<TaskGetResult> =>
     this.request("GET", `/api/sessions/${this.sid(sessionId)}/tasks/${encodeURIComponent(taskId)}`);
   createTask = (sessionId: string | undefined, input: CreateTaskInput): Promise<TaskMutationResult> =>

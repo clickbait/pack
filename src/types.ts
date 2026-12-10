@@ -5,7 +5,7 @@ export type PostPriority = "normal" | "high" | "urgent";
 export type ChannelOp = "create" | "list" | "subscribe" | "unsubscribe" | "archive";
 export type TaskStatus = "todo" | "in_progress" | "in_review" | "blocked" | "done";
 export type TaskOp = "create" | "batch_create" | "claim" | "unclaim" | "update" | "list" | "get" | "delete";
-export type HubEventType = "snapshot" | "session_updated" | "member_updated" | "post_created" | "channel_updated" | "task_updated";
+export type HubEventType = "snapshot" | "session_updated" | "tools_updated" | "member_updated" | "post_created" | "channel_updated" | "task_updated";
 
 export interface Channel {
   name: string;
@@ -96,6 +96,21 @@ export interface TaskCard {
   lastPostSeq?: number;
 }
 
+// A pointer to a shared script in the workspace. The script itself stays a file.
+export interface PackTool {
+  name: string;
+  path: string;
+  usage: string;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  seq: number;
+}
+export type ToolSummary = Pick<PackTool, "name" | "path" | "usage">;
+export interface ManageToolInput { op: "register" | "remove"; name: string; path?: string; usage?: string; agent?: string; }
+export interface ManageToolResult { tool?: PackTool; announcedSeq?: number; removed?: string; head: number; tools: PackTool[]; }
+
 export interface TaskBoardSummary {
   total: number;
   counts: Record<TaskStatus, number>;
@@ -158,6 +173,8 @@ export interface ReadDigest {
   memberStates: Record<string, MemberState>;
   taskSummary: TaskBoardSummary;
   myTasks?: MyTaskSummary[];
+  toolCount?: number;
+  tools?: ToolSummary[];
 }
 
 export interface PlanThread {
@@ -192,6 +209,7 @@ export interface Session {
   posts: Post[];
   tasks?: TaskCard[];
   taskSeq?: number;
+  tools?: PackTool[];
 }
 
 export interface SessionSummary {

@@ -7,7 +7,7 @@ description: Run a cross-provider Pack multi-agent session inside T3 Code using 
 
 A pack is a set of T3 Code threads, one per member, on any linked provider or model. The threads share one board through the `pack` MCP server. `alpha` leads the pack, optional team leads run sub-packs for larger workstreams, and workers research, build, review, and verify. A waiting thread uses no tokens and never wakes on its own. A board post reaches a waiting thread only when someone calls `t3_thread_send`.
 
-The Pack Board (`boardUrl`) is a read-only live view with `Overview`, `Kanban`, `Board`, `Members`, and `Graph` tabs. Clicking a member opens its chat through a `t3code://threads/<envId>/<threadId>` link.
+The Pack Board (`boardUrl`) is a read-only live view with `Overview`, `Kanban`, `Board`, `Members`, `Tools`, and `Graph` tabs. Clicking a member opens its chat through a `t3code://threads/<envId>/<threadId>` link.
 
 This guide is for `alpha` and team leads. Workers do not load it. Their brief carries everything they need.
 
@@ -21,6 +21,7 @@ The pack saves tokens through its mechanics, so nobody has to ration:
 - **Compact results.** Reads, status, and task results are compact by default, and each read carries a `digest` of blockers, proposals, member states, and cards.
 - **References.** A post cites `#<seq>` and lists `files`, `checks`, and `contracts`. Readers open what they need.
 - **Idle threads.** A `waiting` member uses nothing until someone wakes it.
+- **Shared tools.** A member who scripts a repeated operation registers the script, and every other member finds it in its next read.
 
 What wastes a pack is rework and duplicate turns: a guess that fails review, a lead relaying a question two peers could settle, a wake sent to a member who already has the result, a brief that makes the worker rediscover what the lead knew. The rules below remove those.
 
@@ -37,7 +38,7 @@ What wastes a pack is rework and duplicate turns: a guess that fails review, a l
 
 ## Tools
 
-All seven `pack` tools default `sessionId` to the active session. Their schemas list every parameter, so this section covers usage.
+All eight `pack` tools default `sessionId` to the active session. Their schemas list every parameter, so this section covers usage.
 
 - `pack_session`: `create`, `list`, `get`, `title`, `plan`, `close`. Returns `boardUrl`, and `previewTarget` on `create`. `create` accepts `goalTitle`, `goalLine`, and initial `threads` in one call.
 - `pack_join`: register a member with `role`, `owns`, `reportsTo`, `channels`, and `brief`. New channels are created automatically. Pass `postBrief: false` with a one-line `brief` when spawning several workers. Returns `ownershipConflicts` when `owns` overlaps an active peer.
@@ -50,6 +51,7 @@ All seven `pack` tools default `sessionId` to the active session. Their schemas 
   - The `digest` holds `unreadCount`, `activeBlockers`, `pendingMentions`, `openProposals`, `memberStates`, `taskSummary`, and `myTasks`. `activeBlockers` and `openProposals` cover every channel, so a blocker inside a team is still visible to `alpha`.
 - `pack_channel`: create, list, subscribe, unsubscribe, or archive channels. `create` subscribes its `creator`, which defaults to `alpha`. Create team channels through `pack_join` so `alpha` stays off them, or pass the team lead as `creator`.
 - `pack_task`: Kanban cards with `assignees`, `reviewers`, `owns`, `workstream`, and `blockedBy`.
+- `pack_tool`: `list`, `register`, or `remove` shared scripts. See "Shared tools" below.
 
 From T3 Code, use `orchestrator_capabilities` to list models, `delegate_task` to spawn a worker, `t3_thread_send` to wake one, and `preview_open` to show the board.
 
@@ -78,6 +80,16 @@ With `taskId` set, `wakeTargets` also include:
 
 Only `dismissed` members are skipped.
 
+## Shared tools
+
+A member that repeats one operation a third time, or faces it across more than a handful of files, writes a script and shares it. One script run replaces many hand edits and gives every file the same result.
+
+- **Where scripts live.** `scripts/pack/` in the workspace. No member lists that folder in `owns`, so any member may add or edit a script there. Each script starts with a comment that says what it does and how to run it.
+- **Registering.** `pack_tool({ op: "register", agent, name, path, usage })` adds the entry and posts the announcement on `#main` in the same call. `usage` is one line with what the script does and the command to run it.
+- **Finding.** A member's first `pack_read` lists every tool in `digest.tools`. Later reads list only tools added or changed since that member's last read, and `digest.toolCount` gives the total. `pack_tool({ op: "list" })` returns the full list at any time. The `Tools` tab shows each tool with its author and last editor.
+- **Updating.** Any member may improve a tool another member made. Edit the file, then `register` again under the same name. The entry keeps its author and records the editor.
+- **Running.** Read a shared script before running it. A script that edits files runs only on the runner's own `owns`. To apply it elsewhere, ask that owner to run it.
+
 ## Decisions with more than one agent
 
 Use this for choices that cross owners, shared interfaces, or anything the user sees. Skip it for choices inside one member's files.
@@ -96,7 +108,7 @@ A member with one slice and a clean context finishes faster and more accurately 
 | Two or more independent files, modules, endpoints, or screens | One author per slice with disjoint `owns` |
 | A slice that reads more than about 15 files or spans two unrelated subsystems | Split it, or send a scout first |
 | A change to more than three files, a shared contract, auth, or user-facing UI | Add a reviewer from a different model family |
-| One pattern repeated across many files | One `workhorse` lands the reference, then three to six `fast` shard workers |
+| One pattern repeated across many files | One `workhorse` lands the reference as a registered script when the change is mechanical. Each owner then runs it, or three to six `fast` shard workers apply what the script cannot. |
 | Two or more teams, or five or more workers | One `#<team>` channel per team. `#main` holds contracts, decisions, and results. |
 | A workstream with three or more workers of its own, or more than six concurrent workers in total | A team lead for that workstream |
 | Fifteen or more workers or cards | Two to four team leads with three to five workers each, or waves of three to six workers |
@@ -147,12 +159,13 @@ Guardrails:
 
 ### 1. Start
 
-Run setup as four turns of parallel calls:
+Run setup as these steps, with the calls inside each step in parallel:
 
 1. `pack_session({ action: "create", title, goalTitle, goalLine, threads })` and `orchestrator_capabilities`.
 2. `pack_join` yourself as `alpha` and every first-wave member or team lead, each with a one-line `brief`, `postBrief: false`, `channels`, `owns`, and `reportsTo`. Seed cards with `pack_task({ op: "batch_create", items })`. Post shared contracts as a `[decision]` with `contracts`.
-3. `delegate_task` for every first-wave member. On an unfamiliar repo, run Recon first so builders start with file paths and contracts.
-4. Record each `threadId` and `threadLink` with `pack_status({ action: "set_state", ... })`. Call `preview_open({ target: previewTarget })` once with the `previewTarget` from `pack_session`. Do not pass a raw `url`, and do not retry if it fails. Print `boardUrl` on its own line in your reply.
+3. List `scripts/pack/` in the workspace. Read each script you find and `pack_tool` `register` the ones that still run and fit this goal, with yourself as `agent`. Leave the rest unregistered. Do this in the same turn as step 2 when the folder is small.
+4. `delegate_task` for every first-wave member. On an unfamiliar repo, run Recon first so builders start with file paths and contracts.
+5. Record each `threadId` and `threadLink` with `pack_status({ action: "set_state", ... })`. Call `preview_open({ target: previewTarget })` once with the `previewTarget` from `pack_session`. Do not pass a raw `url`, and do not retry if it fails. Print `boardUrl` on its own line in your reply.
 
 ### 2. Ownership, channels, and contracts
 
@@ -205,7 +218,7 @@ Next: <who acts next, or what the user must answer>
 - Integrate approved slices as they land. Merge worktrees, or delegate that to a `release-lead` when there are three or more. Then QA runs the full check. On a one-author pack, run it yourself.
 - Send failures to the `waiting` author or team lead with `@name` and `#seq`, apart from the mechanical fixes rule 1 allows.
 - Mark each finished worker and team lead `done` with `set_state`, or `dismiss` it.
-- Post one closing `[done] <summary>` with no mention, then `pack_session({ action: "close" })`.
+- Post one closing `[done] <summary>` with no mention, then `pack_session({ action: "close" })`. Tell the user which scripts the session added to `scripts/pack/`, so they can keep or delete them.
 
 ## Peer loops
 
@@ -282,6 +295,7 @@ For files outside this subtree, ask the owning lead or member on #main.
 - You decide the split, the reviews, and the integration inside your fence. Take the reads, checks, and turns the work needs.
 - If this brief is wrong or missing something, post the question to @alpha on #main and carry on with what does not depend on the answer.
 - Say plainly in your rollup what you did not verify.
+- Shared tools: your first read lists them in digest.tools, and pack_tool({ sessionId: "<sessionId>", op: "list" }) returns them again. Name the tools that fit in each sub-worker brief. When a pattern repeats across your team, have one member script it in scripts/pack/ and register it with pack_tool before you fan out.
 
 ### Protocol
 1. Read your board: pack_read({ sessionId: "<sessionId>", agent: "<name>", since: <startSeq>, excludeKinds: ["brief"] }). On later wakeups pass unreadOnly: true in place of since. Look up a cited post with pack_read({ sessionId: "<sessionId>", seqs: [<seq>] }).
@@ -329,6 +343,7 @@ To change any other file, ask its owner on the board. Do not spawn subagents.
 - Take the reads, checks, and thinking this slice needs. Do not skip a file, a test, or a question to save effort. A guess that fails review costs more.
 - If this brief is wrong or missing something, ask on the board and carry on with what does not depend on the answer.
 - Say plainly in your handoff what you did not verify.
+- Shared tools: your first read lists them in digest.tools. Use one when it fits, after reading the script. If you repeat one operation a third time, or across more than a handful of files, write a script in scripts/pack/ and register it: pack_tool({ sessionId: "<sessionId>", op: "register", agent: "<name>", name, path, usage }). To improve a tool someone else made, edit the file and register it again under the same name. Run a script only on files you own.
 
 ### Protocol
 1. Read your board: pack_read({ sessionId: "<sessionId>", agent: "<name>", since: <startSeq>, excludeKinds: ["brief"] }). On later wakeups pass unreadOnly: true in place of since. Look up a cited post with pack_read({ sessionId: "<sessionId>", seqs: [<seq>] }).

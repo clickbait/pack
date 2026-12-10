@@ -848,3 +848,12 @@ span.seq-token { cursor: default; }
 .board-more-bar .meta-mono { flex: 1; }
 .board-more-bar .more-btn { display: inline-block; width: auto; padding: 4px 10px; border: 1px solid var(--border); border-radius: var(--radius-ctl); }
 .board-more-bar .more-btn:hover { border-color: var(--border-strong); }
+
+/* Tools tab */
+.tool-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.tool-row { padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+.tool-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.tool-name { font-weight: 600; color: var(--text); }
+.tool-path { font: 11.5px var(--mono); color: var(--text-soft); overflow-wrap: anywhere; }
+.tool-usage { margin: 0; font-size: 12.5px; color: var(--text-soft); overflow-wrap: anywhere; }
+.tool-by { font-size: 11px; color: var(--muted); }
