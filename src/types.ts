@@ -48,6 +48,7 @@ export interface Post {
   mentions: string[];
   channelMentions: string[];
   broadcast: boolean;
+  notified?: string[];
   screenshot?: PostScreenshot;
   replyTo?: number;
   files?: string[];

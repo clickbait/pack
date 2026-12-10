@@ -6,7 +6,7 @@ import { z } from "zod";
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
 import {
-  getActiveBlockers, getOpenProposals, getOwnershipMap, getRecentDecisions, getTaskBoardSummary,
+  countUnread, getActiveBlockers, getOpenProposals, getOwnershipMap, getRecentDecisions, getTaskBoardSummary,
   toCompactPost,
 } from "./store.js";
 import type {
@@ -72,10 +72,7 @@ function buildStatusPayload(session: Session, boardUrl: string, opts: StatusPayl
   const unreadCounts: Record<string, number> = {};
   const roster = [];
   for (const member of Object.values(session.members)) {
-    const lower = member.name.toLowerCase();
-    const unreadCount = session.posts.filter(
-      (p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== lower,
-    ).length;
+    const unreadCount = countUnread(session, member);
     states[member.name] = member.state;
     unreadCounts[member.name] = unreadCount;
     if (opts.activeOnly && member.state !== "working" && member.state !== "waiting") continue;
@@ -348,8 +345,8 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
       inputSchema: z.object({
         sessionId: sessionIdField,
         since: z.number().int().min(0).optional().describe("Return messages with seq greater than this value."),
-        seqs: z.array(z.number().int().positive()).optional().describe("Return only messages with these sequence numbers."),
-        channel: z.string().optional().describe('Filter to one channel name, or "all" for every channel.'),
+        seqs: z.array(z.number().int().positive()).optional().describe("Return only messages with these sequence numbers. Does not advance lastReadSeq."),
+        channel: z.string().optional().describe('Filter to one channel name. With agent set, the default is that member\'s subscribed channels plus posts that name or wake them; pass "all" for every channel.'),
         limit: z.number().int().positive().optional().describe("Maximum number of messages to return."),
         agent: z.string().optional().describe("Reader roster name. Advances that member's lastReadSeq."),
         unreadOnly: z.boolean().optional().describe("When agent is set and since is omitted, return only posts with seq greater than member.lastReadSeq."),

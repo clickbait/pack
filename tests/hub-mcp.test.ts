@@ -2706,6 +2706,13 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         reportsTo: "alpha",
       });
       expect((reassigned.data.updatedMember as { reportsTo?: string }).reportsTo).toBe("alpha");
+
+      // Scoped reads through MCP: a post on a channel alpha is not on stays off alpha's board until channel "all"
+      const side = await callJson("pack_post", { sessionId: sid, agent: "ui-card", channel: "side-team", text: "internal note" });
+      const sideSeq = (side.data.post as { seq: number }).seq;
+      const seqsOf = (r: { data: Record<string, unknown> }) => (r.data.posts as Array<{ seq: number }>).map((p) => p.seq);
+      expect(seqsOf(await callJson("pack_read", { sessionId: sid, agent: "alpha", since: 0 }))).not.toContain(sideSeq);
+      expect(seqsOf(await callJson("pack_read", { sessionId: sid, agent: "alpha", since: 0, channel: "all" }))).toContain(sideSeq);
     } finally {
       await Promise.all([mcpClient.close(), server.close()]);
     }

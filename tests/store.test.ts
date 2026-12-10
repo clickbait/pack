@@ -407,7 +407,8 @@ describe("PackStore & security sanitization", () => {
       channel: "ui",
     });
 
-    expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(1);
+    // Post 4 is on #ui, which builder is not subscribed to, so it is outside builder's board.
+    expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(0);
 
     const uiOnly = store.readPosts(session.id, { channel: "ui" });
     expect(uiOnly.posts.map((p) => p.seq)).toEqual([2, 4]);
@@ -1615,7 +1616,22 @@ describe("PackStore & security sanitization", () => {
       excludeKinds: ["brief"],
       agent: "late-worker",
     });
-    expect(readRes.posts.map((p) => p.seq)).toEqual([blocker.post.seq, decision.post.seq]);
+    // late-worker is not on #ui, so the #ui blocker stays off its board; ui-lead was woken by it and sees it.
+    expect(readRes.posts.map((p) => p.seq)).toEqual([decision.post.seq]);
+    const everything = store.readPosts(session.id, { since: 0, excludeKinds: ["brief"], agent: "late-worker", channel: "all", advanceRead: false });
+    expect(everything.posts.map((p) => p.seq)).toEqual([blocker.post.seq, decision.post.seq]);
+    store.updateMember(session.id, "ui-lead", { channels: [] });
+    const leadRead = store.readPosts(session.id, { agent: "ui-lead", unreadOnly: true, advanceRead: false });
+    expect(leadRead.posts.map((p) => p.seq)).toContain(blocker.post.seq);
+    // Joining a worker into a new team channel does not subscribe its lead-side poster.
+    store.joinMember(session.id, { name: "alpha" });
+    store.joinMember(session.id, { name: "api-worker", channels: ["backend"], brief: "Builds API", postedBy: "alpha", postBrief: false });
+    expect(store.getSession(session.id).members.alpha.channels).toEqual(["main"]);
+    expect(store.getSession(session.id).channels.backend.subscribers).toEqual(["api-worker"]);
+    // A seqs lookup never moves the read marker.
+    const before = store.getSession(session.id).members["ui-lead"].lastReadSeq;
+    store.readPosts(session.id, { agent: "ui-lead", seqs: [decision.post.seq] });
+    expect(store.getSession(session.id).members["ui-lead"].lastReadSeq).toBe(before);
     expect(store.getSession(session.id).members["late-worker"].lastReadSeq).toBe(store.getSession(session.id).head);
 
     // Clearing reportsTo with empty string removes it

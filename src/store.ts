@@ -382,9 +382,7 @@ export function buildReadDigest(session: Session, agent?: string): ReadDigest {
   const member = cleanedAgent
     ? Object.values(session.members).find((m) => m.name.toLowerCase() === cleanedAgent.toLowerCase())
     : undefined;
-  const unreadCount = member
-    ? session.posts.filter((p) => p.seq > member.lastReadSeq && p.agent.toLowerCase() !== member.name.toLowerCase()).length
-    : 0;
+  const unreadCount = member ? countUnread(session, member) : 0;
   const pendingMentions = member
     ? session.posts.filter((p) => p.seq > member.lastReadSeq && postMentionsMember(session, p, member.name, member)).map((p) => p.seq)
     : [];
@@ -430,6 +428,18 @@ export function postMentionsMember(session: Session, post: Post, memberName: str
     Boolean(member?.channels.includes(ch)) ||
     Boolean(Object.hasOwn(session.channels, ch) && session.channels[ch].subscribers.some((s) => s.toLowerCase() === lower)),
   );
+}
+
+// A member's board: subscribed channels, own posts, mentions, and posts that named them a wake target.
+export function postInScope(session: Session, p: Post, m: Member): boolean {
+  const lower = m.name.toLowerCase();
+  return m.channels.includes(p.channel) || p.agent.toLowerCase() === lower ||
+    Boolean(p.notified?.some((n) => n.toLowerCase() === lower)) || postMentionsMember(session, p, m.name, m);
+}
+
+export function countUnread(session: Session, m: Member): number {
+  const lower = m.name.toLowerCase();
+  return session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== lower && postInScope(session, p, m)).length;
 }
 
 export interface ParsedPostMetadata {
@@ -581,8 +591,7 @@ function cleanStringList(items?: string[]): string[] | undefined {
 }
 
 function buildWakeTarget(session: Session, m: Member, reason: string): WakeTarget {
-  const lower = m.name.toLowerCase();
-  const unreadCount = session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== lower).length;
+  const unreadCount = countUnread(session, m);
   return {
     name: m.name, reason, ...(m.threadId ? { threadId: m.threadId } : {}),
     ...(m.threadLink ? { threadLink: m.threadLink } : {}), ...(m.provider ? { provider: m.provider } : {}),
@@ -951,6 +960,11 @@ export class PackStore {
         addTaskTargets([...linkedTask.assignees, leadTarget], `blocker on ${linkedTask.id}`);
       }
     }
+    if (wakeTargets.length) {
+      // Recorded so a woken member's scoped read returns this post even outside its channels.
+      post.notified = wakeTargets.map((t) => t.name);
+      for (const t of wakeTargets) t.unreadCount = this.getUnreadCount(session, t.name);
+    }
     session.updatedAt = ts;
     this.saveSession(session);
     return {
@@ -983,10 +997,12 @@ export class PackStore {
     const explicitSince = typeof opts.since === "number" && Number.isFinite(opts.since) ? opts.since : undefined;
     const effectiveSince = explicitSince !== undefined ? explicitSince : (opts.unreadOnly && reader ? reader.lastReadSeq : undefined);
     const seqSet = hasSeqs ? new Set(opts.seqs) : undefined;
+    // A reader with no channel or task filter sees its own board; channel "all" lifts the scope.
+    const scoped = Boolean(reader) && !opts.channel?.trim() && !taskFilterLower;
 
     let posts = seqSet
       ? session.posts.filter((p) => seqSet.has(p.seq))
-      : session.posts.filter((p) => (!chFilter || p.channel === chFilter) && (effectiveSince === undefined || p.seq > effectiveSince));
+      : session.posts.filter((p) => (!chFilter || p.channel === chFilter) && (effectiveSince === undefined || p.seq > effectiveSince) && (!scoped || postInScope(session, p, reader!)));
 
     if (opts.kind !== undefined) {
       posts = posts.filter((p) => p.kind === opts.kind);
@@ -1006,7 +1022,7 @@ export class PackStore {
       const limit = Math.floor(opts.limit!);
       posts = effectiveSince !== undefined ? posts.slice(0, limit) : posts.slice(-limit);
     }
-    if (opts.advanceRead !== false && reader) {
+    if (opts.advanceRead !== false && reader && !hasSeqs) {
       const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly && !taskFilterLower;
       const next = isUnfiltered && !hasLimit
         ? Math.max(reader.lastReadSeq, session.head)
@@ -1073,7 +1089,7 @@ export class PackStore {
     const key = this.findMemberKey(session, normalizeMemberName(memberName));
     if (!key) return 0;
     const m = session.members[key];
-    return session.posts.filter((p) => p.seq > m.lastReadSeq && p.agent.toLowerCase() !== m.name.toLowerCase()).length;
+    return countUnread(session, m);
   }
 
   private normalizeMemberList(session: Session, rawList?: string[]): string[] {
