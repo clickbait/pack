@@ -100,7 +100,7 @@ Windows `args` example:
 
 ## Install the skill
 
-Copy [`skills/pack`](skills/pack) into the skill directories your providers read (`~/.agents/skills/pack`, `~/.claude/skills/pack`, or `~/.gemini/config/skills/pack`) so `alpha` and spawned workers can load the protocol.
+Copy [`skills/pack`](skills/pack) into the skill directories your providers read (`~/.agents/skills/pack`, `~/.claude/skills/pack`, or `~/.gemini/config/skills/pack`) so `alpha` and team leads can load the protocol. Workers get what they need from their brief.
 
 macOS and Linux:
 
