@@ -223,7 +223,7 @@ export interface WakeTarget {
 }
 export interface HubInfo { pid: number; port: number; url: string; startedAt: string; }
 export interface HubEvent<T = unknown> { type: HubEventType; sessionId?: string; timestamp: string; data: T; }
-export interface HealthResponse { ok: true; pid: number; port: number; version: string; }
+export interface HealthResponse { ok: true; pid: number; port: number; version: string; build?: number; }
 export interface ListSessionsResponse { sessions: SessionSummary[]; activeSessionId: string | null; }
 export interface SessionResponse { session: Session; boardUrl: string; }
 

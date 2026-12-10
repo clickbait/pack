@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_HUB_PORT, HUB_HOST, formatBoardUrl, getHubFilePath, resolveDataDir } from "./hub.js";
+import { DEFAULT_HUB_PORT, HUB_BUILD, HUB_HOST, formatBoardUrl, getHubFilePath, resolveDataDir } from "./hub.js";
 import type {
   BatchCreateTasksInput, CreatePostInput, CreatePostResult, CreateSessionInput, CreateTaskInput,
   HealthResponse, HubInfo, JoinMemberInput, JoinMemberResult, ListSessionsResponse, ListTasksOptions,
@@ -74,22 +74,28 @@ export async function ensureHubRunning(opts: EnsureHubOptions = {}): Promise<Hub
   const targetPort = resolvePort(opts.port);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  const probe = async (ms = 1_500): Promise<HubInfo | null> => {
+  const probe = async (ms = 1_500): Promise<(HubInfo & { build?: number }) | null> => {
     const info = readHubInfo(dataDir);
     if (info && (opts.port === undefined || opts.port === 0 || info.port === opts.port)) {
       const h = await checkHubHealth(info.url, ms);
-      if (h) return { ...info, pid: h.pid, port: h.port };
+      if (h) return { ...info, pid: h.pid, port: h.port, build: h.build };
     }
     if (targetPort > 0) {
       const url = `http://${HUB_HOST}:${targetPort}`;
       const h = await checkHubHealth(url, ms);
-      if (h) return { pid: h.pid, port: h.port, url, startedAt: new Date().toISOString() };
+      if (h) return { pid: h.pid, port: h.port, url, startedAt: new Date().toISOString(), build: h.build };
     }
     return null;
   };
 
   const existing = await probe();
-  if (existing) return existing;
+  if (existing) {
+    // Kill only a pid this data dir recorded, so a foreign service on the port cannot name a victim.
+    const stale = existing.build !== undefined && existing.build < HUB_BUILD && readHubInfo(dataDir)?.pid === existing.pid;
+    if (!stale) return existing;
+    try { process.kill(existing.pid); } catch { /* already gone */ }
+    for (let i = 0; i < 30 && await probe(300); i++) await new Promise((r) => setTimeout(r, 100));
+  }
 
   const child = spawn(process.execPath, resolveCliArgs(opts.cliPath), {
     detached: true, stdio: "ignore", windowsHide: true,

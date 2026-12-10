@@ -136,7 +136,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     const { runMcpServer } = await import("./mcp.js");
     await runMcpServer({ port: args.port, dataDir: args.dataDir });
   } else if (args.command === "hub") {
-    const handle = await startHubServer({ port: args.port, dataDir: args.dataDir, writeHubFile: true });
+    const handle = await startHubServer({ port: args.port, dataDir: args.dataDir, writeHubFile: true, standalone: true });
     process.stderr.write(`pack hub listening on ${handle.url} (pid ${process.pid}, data ${handle.dataDir})\n`);
     let stopping = false;
     const stop = async () => { if (stopping) return; stopping = true; try { await handle.close(); } finally { process.exit(0); } };

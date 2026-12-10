@@ -11,6 +11,9 @@ import type { HubEvent, HubEventType, HubInfo, MemberState, PostKind, TaskStatus
 export const DEFAULT_HUB_PORT = 43120;
 export const HUB_HOST = "127.0.0.1";
 export const HUB_VERSION = "0.2.0";
+// Build stamp, reported only by the standalone `pack hub` process. A client restarts such a hub when it runs
+// older code than the client. A hub embedded in another process reports none and is never killed.
+export const HUB_BUILD = fs.statSync(fileURLToPath(import.meta.url)).mtimeMs;
 export const HUB_FILE_NAME = "hub.json";
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -129,7 +132,7 @@ const ManageChannelSchema = z.object({
   channel: z.string().optional(), topic: z.string().optional(), member: z.string().optional(), creator: z.string().optional(),
 }).strict();
 
-export interface StartHubOptions { port?: number; host?: string; dataDir?: string; writeHubFile?: boolean; keepAliveMs?: number; }
+export interface StartHubOptions { port?: number; host?: string; dataDir?: string; writeHubFile?: boolean; keepAliveMs?: number; standalone?: boolean; }
 export interface HubServerHandle {
   server: http.Server; store: PackStore; port: number; host: string; url: string;
   dataDir: string; hubFilePath: string; boardUrl: (sessionId?: string) => string; close: () => Promise<void>;
@@ -287,7 +290,7 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
       return;
     }
     if (method === "GET" && pathname === "/favicon.ico") { res.writeHead(204, SECURITY_HEADERS); res.end(); return; }
-    if (method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true, pid: process.pid, port: actualPort, version: HUB_VERSION });
+    if (method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true, pid: process.pid, port: actualPort, version: HUB_VERSION, ...(opts.standalone ? { build: HUB_BUILD } : {}) });
 
     if (method === "GET" && pathname === "/api/events") {
       const requestedId = url.searchParams.get("sessionId")?.trim() || url.searchParams.get("session")?.trim() || undefined;

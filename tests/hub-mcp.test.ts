@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -10,7 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { PackHubClient, PackHubError } from "../src/client.js";
+import { PackHubClient, PackHubError, checkHubHealth, ensureHubRunning } from "../src/client.js";
 import { startHubServer, type HubServerHandle } from "../src/hub.js";
 import { createPackMcpServer } from "../src/mcp.js";
 import type { HubEvent } from "../src/types.js";
@@ -2727,4 +2727,27 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       await Promise.all([mcpClient.close(), server.close()]);
     }
   });
+
+  it("restarts a standalone hub that runs older code than the client, and only one this data dir recorded", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pack-stale-"));
+    // A fake standalone hub that reports an ancient build on a free port.
+    const fake = spawn(process.execPath, ["-e", `
+      const s = require("http").createServer((q, r) => { r.setHeader("Content-Type", "application/json");
+        r.end(JSON.stringify({ ok: true, pid: process.pid, port: s.address().port, version: "0", build: 1 })); });
+      s.listen(0, "127.0.0.1", () => console.log(s.address().port));`], { stdio: ["ignore", "pipe", "ignore"] });
+    const port = Number(await new Promise<string>((res) => fake.stdout.once("data", (d) => res(String(d)))));
+    const url = `http://127.0.0.1:${port}`;
+    let fresh: { pid: number } | undefined;
+    try {
+      // Not recorded in hub.json: left alone.
+      expect((await ensureHubRunning({ dataDir: dir, port })).pid).toBe(fake.pid);
+      fs.writeFileSync(path.join(dir, "hub.json"), JSON.stringify({ pid: fake.pid, port, url, startedAt: "" }));
+      fresh = await ensureHubRunning({ dataDir: dir, port, timeoutMs: 15_000 });
+      expect(fresh.pid).not.toBe(fake.pid);
+      expect((await checkHubHealth(url))?.pid).toBe(fresh.pid);
+    } finally {
+      fake.kill();
+      if (fresh) { try { process.kill(fresh.pid); } catch { /* gone */ } }
+    }
+  }, 30_000);
 });
