@@ -434,6 +434,47 @@ export function buildReadDigest(session: Session, agent?: string, toolsSince?: n
   };
 }
 
+// The static half of every brief, sent once on a member's first read so leads stop writing it per worker.
+export function memberProtocol(session: Session, m: Member): string | undefined {
+  const role = m.role?.toLowerCase() ?? "";
+  if (m.name.toLowerCase() === DEFAULT_LEAD || role === "lead" || role === "alpha") return undefined;
+  const sid = JSON.stringify(session.id);
+  const name = JSON.stringify(m.name);
+  const lead = m.reportsTo ?? DEFAULT_LEAD;
+  const ch = m.channels.find((c) => c !== DEFAULT_CHANNEL) ?? DEFAULT_CHANNEL;
+  const reply = m.spawnedBy ? `, except @${m.spawnedBy}, who started you and gets your final reply` : ", except the thread that started you";
+  const isLead = /lead$/.test(role);
+  const work = isLead ? [
+    "- You decide the split, the reviews, and the integration inside your fence. Take the reads, checks, and turns the work needs.",
+    `- If your brief is wrong or missing something, post the question to @${lead} on #main and carry on with what does not depend on the answer.`,
+    "- Say plainly in your rollup what you did not verify.",
+    `- Shared tools: digest.tools lists them; pack_tool({ sessionId: ${sid}, op: "list" }) returns them again. Name the tools that fit in each sub-worker brief. When a pattern repeats across your team, have one member script it in scripts/pack/ and register it before you fan out.`,
+  ] : [
+    "- Take the reads, checks, and thinking this slice needs. Do not skip a file, a test, or a question to save effort. A guess that fails review costs more.",
+    "- If your brief is wrong or missing something, ask on the board and carry on with what does not depend on the answer.",
+    "- Say plainly in your handoff what you did not verify.",
+    `- Shared tools: digest.tools lists them. Read a script before running it, and run it only on files you own. If you repeat one operation a third time, or across more than a handful of files, write a script in scripts/pack/ and register it: pack_tool({ sessionId: ${sid}, op: "register", agent: ${name}, name, path, usage }). To improve someone else's tool, edit it and register again under the same name.`,
+  ];
+  const steps = isLead ? [
+    `1. Later wakeups: pack_read({ sessionId: ${sid}, agent: ${name}, unreadOnly: true }). Look up a cited post with pack_read({ sessionId: ${sid}, seqs: [<seq>] }).`,
+    "2. Spawn sub-workers with orchestrator_capabilities and delegate_task. They must not spawn further workers. Give each a complete brief: goal, known context, ownership, done criteria, check command, and Reviewer.",
+    `3. Register them in one call: pack_join({ sessionId: ${sid}, members: [{ name, role, provider, model, workspace, owns, channels: [${JSON.stringify(ch)}], reportsTo: ${name}, spawnedBy: ${name}, postedBy: ${name}, brief: "<1 line>", postBrief: false }, ...] }), then record every threadId and threadLink with one pack_status({ action: "set_state", members: [...] }). Keep owns disjoint inside your fence.`,
+    `4. Sub-workers post in #${ch} and report to @${m.name}. Reviews and fixes stay in #${ch}.`,
+    `5. Verify the integrated result, mark finished sub-workers done or dismissed, then post one rollup on #main: "@${lead} [done] <summary>" with files, checks, contracts, nextState: "waiting".`,
+    `6. Post @${lead} [blocked] on #main only for cross-team dependencies or scope decisions.`,
+    `7. After posting, run the t3_thread_send lines in wakeup_hint${reply}. Your final reply is one line that points at your rollup #seq. Never poll pack_read.`,
+  ] : [
+    `1. Later wakeups: pack_read({ sessionId: ${sid}, agent: ${name}, unreadOnly: true }). Look up a cited post with pack_read({ sessionId: ${sid}, seqs: [<seq>] }).`,
+    "2. A post holds the result, the evidence, and any open question. No greetings or acknowledgements. Cite posts as #<seq>, pass replyTo when answering, and wrap literal `@all` or `@name` text in backticks.",
+    "3. Ask a peer directly when a contract or file owner can answer. Do not spawn subagents.",
+    `4. Hand off for review on #${ch}: pack_post({ sessionId: ${sid}, agent: ${name}, channel: ${JSON.stringify(ch)}, text: "@<Reviewer> [done] <summary>", files, checks, replyTo, nextState: "waiting" }). On a card add taskId and taskStatus: "in_review". Fix every [changes-requested] item and hand off again until [approved]. With no Reviewer, address @${lead} and pass nextState: "done".`,
+    `5. If blocked: pack_post({ sessionId: ${sid}, agent: ${name}, channel: ${JSON.stringify(ch)}, text: "@${lead} [blocked] <exact blocker>", priority: "high", nextState: "waiting" }).`,
+    "6. When named in a [proposal], reply once with replyTo, one option, what it costs to build, and its main risk.",
+    `7. After posting, run the t3_thread_send lines in wakeup_hint${reply}. Then end your turn with one line that points at your post #seq. Do not poll pack_read.`,
+  ];
+  return ["How to work", ...work, "", "Protocol", ...steps].join("\n");
+}
+
 export function postMentionsMember(session: Session, post: Post, memberName: string, member?: Member): boolean {
   const lower = memberName.toLowerCase();
   if (post.mentions.some((m) => m.toLowerCase() === lower)) return true;
@@ -595,6 +636,11 @@ function applyMemberPatch(member: Member, patch: UpdateMemberInput, session?: Se
         : undefined;
       member.reportsTo = existingLead?.name ?? normalized;
     }
+  }
+  if (patch.spawnedBy !== undefined) {
+    const trimmed = patch.spawnedBy.trim();
+    if (trimmed) member.spawnedBy = normalizeMemberName(trimmed);
+    else delete member.spawnedBy;
   }
   if (patch.lastReadSeq !== undefined) member.lastReadSeq = Math.max(0, patch.lastReadSeq);
 }
@@ -885,6 +931,7 @@ export class PackStore {
       patch.threadLink === undefined &&
       patch.owns === undefined &&
       patch.reportsTo === undefined &&
+      patch.spawnedBy === undefined &&
       patch.channels === undefined &&
       MEMBER_STRING_KEYS.every((k) => patch[k] === undefined);
     member.updatedAt = ts;
@@ -978,7 +1025,11 @@ export class PackStore {
     if (wakeTargets.length) {
       // Recorded so a woken member's scoped read returns this post even outside its channels.
       post.notified = wakeTargets.map((t) => t.name);
-      for (const t of wakeTargets) t.unreadCount = this.getUnreadCount(session, t.name);
+      const starter = senderKey ? session.members[senderKey].spawnedBy?.toLowerCase() : undefined;
+      for (const t of wakeTargets) {
+        t.unreadCount = this.getUnreadCount(session, t.name);
+        if (starter && t.name.toLowerCase() === starter) t.starter = true;
+      }
     }
     session.updatedAt = ts;
     this.saveSession(session);
@@ -1013,6 +1064,8 @@ export class PackStore {
     const effectiveSince = explicitSince !== undefined ? explicitSince : (opts.unreadOnly && reader ? reader.lastReadSeq : undefined);
     const seqSet = hasSeqs ? new Set(opts.seqs) : undefined;
     const toolsSince = explicitSince ?? reader?.lastReadSeq;
+    const protocol = reader && !reader.briefed && !hasSeqs && opts.advanceRead !== false && opts.digest ? memberProtocol(session, reader) : undefined;
+    if (protocol) { reader!.briefed = true; this.saveSession(session, undefined, false); }
     // A reader with no channel or task filter sees its own board; channel "all" lifts the scope.
     const scoped = Boolean(reader) && !opts.channel?.trim() && !taskFilterLower;
 
@@ -1049,7 +1102,7 @@ export class PackStore {
     return {
       posts,
       head: session.head,
-      ...(opts.digest ? { digest: buildReadDigest(session, reader?.name ?? agentName, toolsSince) } : {}),
+      ...(opts.digest ? { digest: { ...buildReadDigest(session, reader?.name ?? agentName, toolsSince), ...(protocol ? { protocol } : {}) } } : {}),
     };
   }
 

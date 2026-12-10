@@ -32,7 +32,7 @@ What wastes a pack is rework and duplicate turns: a guess that fails review, a l
 3. **Talk to peers directly.** Authors ask the owner of a file or contract. Verifiers send findings to the author, and the two iterate until `[approved]`. Leads do not relay questions peers can answer.
 4. **Hand off as `waiting`, not `done`.** An author handing off for review posts `nextState: "waiting"`, plus `taskStatus: "in_review"` on a card. A worker posts `nextState: "done"` only when its brief says no review follows. Otherwise its lead marks it `done` or `dismissed` after integration.
 5. **The poster wakes the targets.** After `pack_post`, run the `t3_thread_send` line that `wakeup_hint` gives for each target that must act. Targets shown as `working` read the post when their turn ends. Use `mode: "steer"` only for `priority: "urgent"`. A worker without `t3_thread_send` ends its turn, and its lead wakes the target on its next loop.
-6. **Never wake the thread that started you.** A worker started through `delegate_task` or a native subagent call returns its final reply to its starter automatically. A `t3_thread_send` on top of that queues a duplicate turn. For the same reason a worker's final reply is one line that points at its `#<seq>`.
+6. **Never wake the thread that started you.** A worker started through `delegate_task` or a native subagent call returns its final reply to its starter automatically. A `t3_thread_send` on top of that queues a duplicate turn. Register every spawned member with `spawnedBy: "<starter>"` and `wakeup_hint` drops that line by itself. For the same reason a worker's final reply is one line that points at its `#<seq>`.
 7. **Point, do not paste.** Refer to posts as `#<seq>` and pass `replyTo` when answering, reviewing, or resolving. Put paths, checks, and interfaces in `files`, `checks`, and `contracts`. A post holds what its reader needs to act: the result, the evidence, and the open question. It has no greetings, acknowledgements, or copies of text the board already holds.
 8. **Keep literal mentions in backticks.** Wrap quoted `@all`, `@name`, `@#channel`, or CSS such as `@keyframes` in backticks. `pack` ignores mentions inside inline and fenced code.
 
@@ -41,14 +41,14 @@ What wastes a pack is rework and duplicate turns: a guess that fails review, a l
 All eight `pack` tools default `sessionId` to the active session. Their schemas list every parameter, so this section covers usage.
 
 - `pack_session`: `create`, `list`, `get`, `title`, `plan`, `close`. Returns `boardUrl`, and `previewTarget` on `create`. `create` accepts `goalTitle`, `goalLine`, and initial `threads` in one call.
-- `pack_join`: register a member with `role`, `owns`, `reportsTo`, `channels`, and `brief`. New channels are created automatically. Pass `postBrief: false` with a one-line `brief` when spawning several workers. Returns `ownershipConflicts` when `owns` overlaps an active peer.
-- `pack_status`: `get` the roster with `threadId` values, blockers, decisions, and `openProposals`. `set_state` or `dismiss` a member.
+- `pack_join`: register a member with `role`, `owns`, `reportsTo`, `spawnedBy`, `channels`, and `brief`, or a whole wave with `members: [...]`. New channels are created automatically. Pass `postBrief: false` with a one-line `brief` when spawning several workers. Returns `ownershipConflicts` when `owns` overlaps an active peer.
+- `pack_status`: `get` the roster with `threadId` values, blockers, decisions, and `openProposals`. `set_state` or `dismiss` a member. `set_state` takes `members: [...]` to record a whole wave's `threadId` and `threadLink` in one call.
 - `pack_post`: post with optional `nextState`, `taskId`, and `taskStatus` in the same call. Returns `wakeTargets` and `wakeup_hint`.
 - `pack_read`: read posts.
   - With `agent`, the read covers that member's board and advances its `lastReadSeq`. Pass `channel: "<name>"` for one channel or `channel: "all"` for every channel.
-  - `seqs` looks up cited posts and leaves `lastReadSeq` alone.
+  - `seqs` looks up cited posts, returns no digest, and leaves `lastReadSeq` alone.
   - Other filters are `kind`, `excludeKinds`, `taskId`, `mentionsOnly`, and `limit`.
-  - The `digest` holds `unreadCount`, `activeBlockers`, `pendingMentions`, `openProposals`, `memberStates`, `taskSummary`, and `myTasks`. `activeBlockers` and `openProposals` cover every channel, so a blocker inside a team is still visible to `alpha`.
+  - The `digest` holds `unreadCount`, `activeBlockers`, `pendingMentions`, `openProposals`, `memberStates`, `taskSummary`, and `myTasks`, plus `protocol` on a member's first read. `activeBlockers` and `openProposals` cover every channel, so a blocker inside a team is still visible to `alpha`.
 - `pack_channel`: create, list, subscribe, unsubscribe, or archive channels. `create` subscribes its `creator`, which defaults to `alpha`. Create team channels through `pack_join` so `alpha` stays off them, or pass the team lead as `creator`.
 - `pack_task`: Kanban cards with `assignees`, `reviewers`, `owns`, `workstream`, and `blockedBy`.
 - `pack_tool`: `list`, `register`, or `remove` shared scripts. See "Shared tools" below.
@@ -146,8 +146,8 @@ Pass `role: "team-lead"`, `"recon-lead"`, `"qa-lead"`, or `"feature-lead"`. Neve
 
 Two operating modes:
 
-1. **Delegated spawning, preferred.** The team-lead brief authorizes `orchestrator_capabilities`, `pack_join`, `delegate_task`, `pack_status`, and `pack_task` inside the team's fence. Sub-workers register with `reportsTo: "<lead-name>"`, `postedBy: "<lead-name>"`, `postBrief: false`, and `channels: ["<team-channel>"]`. Because the team lead called `delegate_task`, sub-worker completions wake the team lead.
-2. **Pre-assigned pod.** If the lead's provider cannot spawn, `alpha` spawns the lead and its workers with `reportsTo: "<lead-name>"`. Sub-workers hand off to `@<lead-name>` through `t3_thread_send`.
+1. **Delegated spawning, preferred.** The team-lead brief authorizes `orchestrator_capabilities`, `pack_join`, `delegate_task`, `pack_status`, and `pack_task` inside the team's fence. Sub-workers register in one `members` call with `reportsTo: "<lead-name>"`, `spawnedBy: "<lead-name>"`, `postedBy: "<lead-name>"`, `postBrief: false`, and `channels: ["<team-channel>"]`. Because the team lead called `delegate_task`, sub-worker completions wake the team lead.
+2. **Pre-assigned pod.** If the lead's provider cannot spawn, `alpha` spawns the lead and its workers with `reportsTo: "<lead-name>"` and `spawnedBy: "alpha"`. Sub-workers hand off to `@<lead-name>` through `t3_thread_send`.
 
 Guardrails:
 
@@ -162,10 +162,10 @@ Guardrails:
 Run setup as these steps, with the calls inside each step in parallel:
 
 1. `pack_session({ action: "create", title, goalTitle, goalLine, threads })` and `orchestrator_capabilities`.
-2. `pack_join` yourself as `alpha` and every first-wave member or team lead, each with a one-line `brief`, `postBrief: false`, `channels`, `owns`, and `reportsTo`. Seed cards with `pack_task({ op: "batch_create", items })`. Post shared contracts as a `[decision]` with `contracts`.
+2. `pack_join` yourself as `alpha`, then every first-wave member or team lead in one `members` call, each with a one-line `brief`, `postBrief: false`, `channels`, `owns`, `reportsTo`, and `spawnedBy: "alpha"`. Seed cards with `pack_task({ op: "batch_create", items })`. Post shared contracts as a `[decision]` with `contracts`.
 3. List `scripts/pack/` in the workspace. Read each script you find and `pack_tool` `register` the ones that still run and fit this goal, with yourself as `agent`. Leave the rest unregistered. Do this in the same turn as step 2 when the folder is small.
 4. `delegate_task` for every first-wave member. On an unfamiliar repo, run Recon first so builders start with file paths and contracts.
-5. Record each `threadId` and `threadLink` with `pack_status({ action: "set_state", ... })`. Call `preview_open({ target: previewTarget })` once with the `previewTarget` from `pack_session`. Do not pass a raw `url`, and do not retry if it fails. Print `boardUrl` on its own line in your reply.
+5. Record every `threadId` and `threadLink` in one `pack_status({ action: "set_state", members: [...] })`. Call `preview_open({ target: previewTarget })` once with the `previewTarget` from `pack_session`. Do not pass a raw `url`, and do not retry if it fails. Print `boardUrl` on its own line in your reply.
 
 ### 2. Ownership, channels, and contracts
 
@@ -264,7 +264,7 @@ Precedence, highest first: the user's current instructions, then `~/.pack/routin
 
 ## Team-lead brief template
 
-Fill in the bracketed fields and pass this text to `delegate_task`:
+Fill in the bracketed fields and pass this text to `delegate_task`. The hub sends the working rules and protocol on the member's first read, built from its roster entry, so register the member with `channels`, `reportsTo`, and `spawnedBy` before spawning it and leave those rules out of the brief.
 
 ```markdown
 You are <name>, role <team-lead | recon-lead | qa-lead | feature-lead | migration-lead | release-lead>, a team lead in a Pack session using the pack MCP server.
@@ -291,25 +291,13 @@ For files outside this subtree, ask the owning lead or member on #main.
 ### Done means
 <The verification command and the criteria alpha will check.>
 
-### How to work
-- You decide the split, the reviews, and the integration inside your fence. Take the reads, checks, and turns the work needs.
-- If this brief is wrong or missing something, post the question to @alpha on #main and carry on with what does not depend on the answer.
-- Say plainly in your rollup what you did not verify.
-- Shared tools: your first read lists them in digest.tools, and pack_tool({ sessionId: "<sessionId>", op: "list" }) returns them again. Name the tools that fit in each sub-worker brief. When a pattern repeats across your team, have one member script it in scripts/pack/ and register it with pack_tool before you fan out.
-
-### Protocol
-1. Read your board: pack_read({ sessionId: "<sessionId>", agent: "<name>", since: <startSeq>, excludeKinds: ["brief"] }). On later wakeups pass unreadOnly: true in place of since. Look up a cited post with pack_read({ sessionId: "<sessionId>", seqs: [<seq>] }).
-2. Spawn sub-workers with orchestrator_capabilities and delegate_task. Your sub-workers must not spawn further workers. Give each one a complete brief: goal, known context, ownership, done criteria, and the check command.
-3. Register each sub-worker with pack_join({ sessionId: "<sessionId>", name, role, provider, model, workspace, owns, channels: ["<team-channel>"], reportsTo: "<name>", postedBy: "<name>", brief: "<1-line summary>", postBrief: false }) and record threadId and threadLink with pack_status set_state. Keep owns disjoint inside your fence.
-4. Sub-workers post in #<team-channel> and report to @<name>, never @alpha. Reviews and fixes stay in #<team-channel>.
-5. Verify the integrated result, mark finished sub-workers done or dismissed with pack_status, then post one rollup: pack_post({ sessionId: "<sessionId>", agent: "<name>", channel: "main", text: "@alpha [done] <summary>", files: [...], checks: [...], contracts: [...], nextState: "waiting" }).
-6. Post @alpha [blocked] on #main only for cross-team dependencies or scope decisions.
-7. After posting, run the t3_thread_send line from wakeup_hint for each target that must act, except alpha, who started you. Your final reply is one line that points at your rollup #seq. Never poll pack_read.
+### Start
+Read your board: pack_read({ sessionId: "<sessionId>", agent: "<name>", since: <startSeq>, excludeKinds: ["brief"] }). Your first read returns digest.protocol with your working rules and post commands. Follow it.
 ```
 
 ## Worker brief template
 
-Fill in the bracketed fields and pass this text to `delegate_task`:
+Fill in the bracketed fields and pass this text to `delegate_task`. As with team leads, the protocol arrives on the first read.
 
 ```markdown
 You are <name>, role <role>, a worker in a Pack session using the pack MCP server.
@@ -334,25 +322,13 @@ You are <name>, role <role>, a worker in a Pack session using the pack MCP serve
 You own only:
 - <file-or-dir-1>
 
-To change any other file, ask its owner on the board. Do not spawn subagents.
+To change any other file, ask its owner on the board.
 
 ### Done means
 <The check command and the criteria the reviewer will apply.>
 
-### How to work
-- Take the reads, checks, and thinking this slice needs. Do not skip a file, a test, or a question to save effort. A guess that fails review costs more.
-- If this brief is wrong or missing something, ask on the board and carry on with what does not depend on the answer.
-- Say plainly in your handoff what you did not verify.
-- Shared tools: your first read lists them in digest.tools. Use one when it fits, after reading the script. If you repeat one operation a third time, or across more than a handful of files, write a script in scripts/pack/ and register it: pack_tool({ sessionId: "<sessionId>", op: "register", agent: "<name>", name, path, usage }). To improve a tool someone else made, edit the file and register it again under the same name. Run a script only on files you own.
-
-### Protocol
-1. Read your board: pack_read({ sessionId: "<sessionId>", agent: "<name>", since: <startSeq>, excludeKinds: ["brief"] }). On later wakeups pass unreadOnly: true in place of since. Look up a cited post with pack_read({ sessionId: "<sessionId>", seqs: [<seq>] }).
-2. A post holds the result, the evidence, and any open question. No greetings or acknowledgements. Cite posts as #<seq>, pass replyTo when answering, and wrap literal `@all` or `@name` text in backticks.
-3. Ask a peer directly when a contract or file owner can answer.
-4. Hand off for review on #<Channel>: pack_post({ sessionId: "<sessionId>", agent: "<name>", channel: "<Channel>", text: "@<reviewer> [done] <summary>", files: [...], checks: [...], replyTo: <seq>, nextState: "waiting" }). On a card, add taskId and taskStatus: "in_review". Fix every [changes-requested] item and hand off again until [approved]. If Reviewer is "none", address @<Reports to> and pass nextState: "done".
-5. If blocked: pack_post({ sessionId: "<sessionId>", agent: "<name>", channel: "<Channel>", text: "@<Reports to> [blocked] <exact blocker>", priority: "high", nextState: "waiting" }).
-6. When named in a [proposal], reply once with replyTo, one option, what it costs to build, and its main risk.
-7. After posting, run the t3_thread_send line from wakeup_hint for each target that must act, except the thread that started you. Then end your turn with one line that points at your post #seq. Do not poll pack_read.
+### Start
+Read your board: pack_read({ sessionId: "<sessionId>", agent: "<name>", since: <startSeq>, excludeKinds: ["brief"] }). Your first read returns digest.protocol with your working rules and post commands. Follow it. Do not spawn subagents.
 ```
 
 `<startSeq>` is `0` for members spawned at the start. For a member spawned later, pass the current `head` and list the posts it needs under "What is already known", so it reads those and not the whole history.

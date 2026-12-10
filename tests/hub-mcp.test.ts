@@ -1446,7 +1446,6 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       );
       expect(blockerPost.post.seq).toBe(2);
       expect(blockerPost.post.kind).toBe("blocker");
-      expect(blockerPost.post.priority).toBe("high");
 
       // 3. core-builder posts structured [done] handoff with files/checks/contracts/replyTo/nextState
       const handoff = parseToolJson<{
@@ -1478,10 +1477,8 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       );
       expect(handoff.post.seq).toBe(3);
       expect(handoff.post.kind).toBe("done");
-      expect(handoff.post.replyTo).toBe(1);
-      expect(handoff.post.files).toEqual(["src/store.ts", "src/mcp.ts"]);
-      expect(handoff.post.checks).toEqual(["npm run typecheck: 0 errors"]);
-      expect(handoff.post.contracts).toEqual(["pack_read supports compact + digest"]);
+      // The poster sent these fields; the result does not echo them back.
+      expect(Object.keys(handoff.post).sort()).toEqual(["channel", "kind", "seq"]);
       expect(handoff.memberState).toBe("done");
       expect(handoff.wakeTargets).toHaveLength(1);
       expect(handoff.wakeTargets[0]).toMatchObject({
@@ -1928,8 +1925,6 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
           },
         }),
       );
-      expect(postDone.post.taskId).toBe("K1");
-      expect(postDone.post.taskStatus).toBe("done");
       expect(postDone.updatedTask).toMatchObject({ id: "K1", status: "done", lastPostSeq: 1 });
       expect(postDone.unblockedTasks?.map((t) => t.id)).toEqual(["K2"]);
 
@@ -2746,6 +2741,46 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }
       expect((await callJson("pack_tool", { sessionId: sid, op: "register", name: "@alpha oops", path: "a.sh", usage: "u" })).isError).toBe(true);
       expect((await callJson("pack_tool", { sessionId: sid, op: "remove", name: "bump-imports" })).data.removed).toBe("bump-imports");
+      // Batch join and set_state: one call each for a spawn wave.
+      const wave = await callJson("pack_join", { sessionId: sid, members: [
+        { name: "ui-form", role: "author", channels: ["ui"], reportsTo: "ui-lead", spawnedBy: "ui-lead", owns: ["src/form.ts"], brief: "Form", postBrief: false },
+        { name: "ui-qa", role: "team-lead", channels: ["ui-qa"], owns: ["src/form.ts"] },
+      ] });
+      expect(wave.isError).toBe(false);
+      expect((wave.data.joined as Array<{ name: string; ownershipConflicts?: unknown[] }>).map((j) => [j.name, Boolean(j.ownershipConflicts)])).toEqual([["ui-form", false], ["ui-qa", true]]);
+      expect((await callJson("pack_join", { sessionId: sid })).isError).toBe(true);
+      const states = await callJson("pack_status", { sessionId: sid, action: "set_state", members: [
+        { name: "ui-form", threadId: "thr-form" }, { name: "ui-qa", threadId: "thr-qa", owns: ["src/qa/"] },
+      ] });
+      expect(states.isError).toBe(false);
+      expect((states.data.updated as Array<{ name: string }>).map((u) => u.name)).toEqual(["ui-form", "ui-qa"]);
+      expect((await callJson("pack_status", { sessionId: sid, action: "dismiss", members: [{ name: "ui-qa" }] })).isError).toBe(true);
+
+      // The thread that started the poster stays a wake target but gets no t3_thread_send line.
+      await callJson("pack_status", { sessionId: sid, action: "set_state", name: "ui-lead", state: "waiting" });
+      const handback = await callJson("pack_post", { sessionId: sid, agent: "ui-form", channel: "ui", text: "@ui-lead @ui-card [done] form" });
+      const hint = handback.data.wakeup_hint as string;
+      expect(hint).toContain("@ui-lead (started you");
+      expect(hint).not.toContain("thr-lead");
+      expect(hint).toContain("@ui-card (working");
+
+      // Protocol arrives once, on the first read, filled from the member record; alpha gets none.
+      const firstRead = (await callJson("pack_read", { sessionId: sid, agent: "ui-form", unreadOnly: true })).data.digest as { protocol?: string };
+      expect(firstRead.protocol).toContain(`channel: "ui"`);
+      expect(firstRead.protocol).toContain("@ui-lead [blocked]");
+      expect(firstRead.protocol).toContain("except @ui-lead, who started you");
+      expect(((await callJson("pack_read", { sessionId: sid, agent: "ui-form", unreadOnly: true })).data.digest as { protocol?: string }).protocol).toBeUndefined();
+      const qaRead = (await callJson("pack_read", { sessionId: sid, agent: "ui-qa", unreadOnly: true })).data.digest as { protocol?: string };
+      expect(qaRead.protocol).toContain("rollup");
+      const fresh = await callJson("pack_join", { sessionId: sid, name: "alpha-2-shadow", role: "alpha" });
+      expect(fresh.isError).toBe(false);
+      expect(((await callJson("pack_read", { sessionId: sid, agent: "alpha-2-shadow" })).data.digest as { protocol?: string }).protocol).toBeUndefined();
+
+      // A seqs lookup returns only the cited posts.
+      const cited = await callJson("pack_read", { sessionId: sid, agent: "ui-form", seqs: [(handback.data.post as { seq: number }).seq] });
+      expect(cited.data.digest).toBeUndefined();
+      expect(cited.data.count).toBe(1);
+
       const htmlText = await (await fetch(`${hub.url}/`)).text();
       expect(htmlText).toContain('data-tab="tools"');
     } finally {

@@ -40,6 +40,35 @@ const planThreadSchema = z.object({
   goal: z.string(), members: z.array(z.string()).optional(), tasks: z.array(z.string()).optional(), status: z.string().optional(),
 }).strict();
 
+const spawnedByField = z.string().optional().describe("Roster name of the member whose delegate_task or subagent call started this thread. That member gets the final reply, so wakeup_hint never wakes it.");
+const joinFields = {
+  name: z.string().min(1).describe("Roster name (for example alpha, ui-lead, api-store, verifier)."),
+  role: z.string().optional().describe('Role label (for example alpha, team-lead, author, scout, verifier). Avoid bare "lead"; Pack Board treats bare "lead" as alpha.'),
+  provider: z.string().optional().describe("Model provider (for example claude, gemini, codex)."),
+  model: z.string().optional().describe("Model ID shown in the Pack Board."),
+  threadId: z.string().optional().describe("T3 Code thread ID used for t3_thread_send wakeups."),
+  threadLink: z.string().optional().describe("T3 Code chat link (t3-thread://v2/...) so clicking the wolf opens that agent's chat."),
+  workspace: z.string().optional().describe("Workspace or git worktree path."),
+  brief: z.string().optional().describe("Short assignment summary stored on the member profile (and posted to #main unless postBrief is false)."),
+  postBrief: z.boolean().optional().describe("Whether to append brief as a #main post. Defaults to true; pass false to avoid flooding #main when spawning many workers."),
+  owns: z.array(z.string().min(1)).optional().describe("File or directory paths owned by this member. Checked for active overlaps."),
+  reportsTo: z.string().optional().describe("Roster name of this member's direct lead (for example ui-lead, qa-lead, or alpha). Task blockers route to reportsTo first."),
+  spawnedBy: spawnedByField,
+  channels: z.array(z.string()).optional().describe("Extra channels to subscribe to alongside main."),
+  postedBy: z.string().optional().describe("Sender name for the brief. Defaults to alpha."),
+};
+const joinObject = z.object(joinFields);
+const memberPatchFields = {
+  state: memberStateSchema.optional().describe("Member state: working, waiting, done, or dismissed."),
+  provider: z.string().optional().describe("Updated provider name."),
+  model: z.string().optional().describe("Updated model ID."),
+  threadId: z.string().optional().describe("Updated T3 Code thread ID."),
+  threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
+  owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
+  reportsTo: z.string().optional().describe("Updated direct lead roster name (or empty string to clear)."),
+  spawnedBy: spawnedByField,
+};
+
 class ToolInputError extends Error {}
 
 const jsonResult = (payload: unknown): CallToolResult => ({
@@ -135,6 +164,10 @@ function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: stri
   const lines: string[] = [];
 
   for (const t of withThread) {
+    if (t.starter) {
+      lines.push(`- @${t.name} (started you; gets your final reply, so do not wake it)`);
+      continue;
+    }
     if (t.state === "working" && post.priority !== "urgent") {
       lines.push(`- @${t.name} (working; reads on next turn)`);
       continue;
@@ -216,26 +249,33 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Join pack roster",
       description:
-        "Register or update a pack member, subscribe them to #main and any extra channels, and post their brief if given. Pass threadLink (t3-thread://v2/...) so clicking the wolf in the Pack Board opens that agent's chat directly in T3 Code.",
+        "Register or update a pack member, or a whole wave through members, subscribe them to #main and any extra channels, and post their brief if given. Register before spawning so the member's first pack_read returns its protocol. Pass threadLink (t3-thread://v2/...) so clicking the wolf in the Pack Board opens that agent's chat directly in T3 Code.",
       inputSchema: z.object({
         sessionId: sessionIdField,
-        name: z.string().min(1).describe("Roster name (for example alpha, ui-lead, api-store, verifier)."),
-        role: z.string().optional().describe('Role label (for example alpha, team-lead, author, scout, verifier). Avoid bare "lead"; Pack Board treats bare "lead" as alpha.'),
-        provider: z.string().optional().describe("Model provider (for example claude, gemini, codex)."),
-        model: z.string().optional().describe("Model ID shown in the Pack Board."),
-        threadId: z.string().optional().describe("T3 Code thread ID used for t3_thread_send wakeups."),
-        threadLink: z.string().optional().describe("T3 Code chat link (t3-thread://v2/...) so clicking the wolf opens that agent's chat."),
-        workspace: z.string().optional().describe("Workspace or git worktree path."),
-        brief: z.string().optional().describe("Short assignment summary stored on the member profile (and posted to #main unless postBrief is false)."),
-        postBrief: z.boolean().optional().describe("Whether to append brief as a #main post. Defaults to true; pass false to avoid flooding #main when spawning many workers."),
-        owns: z.array(z.string().min(1)).optional().describe("File or directory paths owned by this member. Checked for active overlaps."),
-        reportsTo: z.string().optional().describe("Roster name of this member's direct lead (for example ui-lead, qa-lead, or alpha). Task blockers route to reportsTo first."),
-        channels: z.array(z.string()).optional().describe("Extra channels to subscribe to alongside main."),
-        postedBy: z.string().optional().describe("Sender name for the brief. Defaults to alpha."),
+        members: z.array(z.object(joinFields).strict()).min(1).optional().describe("Register several members in one call, each with the fields below. Replaces the top-level member fields."),
+        ...joinFields,
+        name: joinFields.name.optional(),
       }).strict(),
     },
-    ({ sessionId, postedBy, ...rest }) =>
-      runTool(() => hubClient.joinMember(sessionId, { ...rest, postedBy: postedBy ?? (rest.brief ? "alpha" : undefined) })),
+    ({ sessionId, members, ...one }) =>
+      runTool(async () => {
+        const join = (m: z.infer<typeof joinObject>) => {
+          const { postedBy, ...rest } = m;
+          return hubClient.joinMember(sessionId, { ...rest, postedBy: postedBy ?? (rest.brief ? "alpha" : undefined) });
+        };
+        if (!members) {
+          if (!one.name) throw new ToolInputError('Provide "name" or "members".');
+          return join({ ...one, name: one.name });
+        }
+        // Sequential so briefs post in order and each join sees the last one's ownership.
+        const joined = [];
+        let last: Awaited<ReturnType<typeof join>> | undefined;
+        for (const m of members) {
+          last = await join(m);
+          joined.push({ name: last.member.name, ...(last.ownershipConflicts?.length ? { ownershipConflicts: last.ownershipConflicts } : {}) });
+        }
+        return { joined, head: last!.head, boardUrl: last!.boardUrl };
+      }),
   );
 
   server.registerTool(
@@ -248,13 +288,9 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         action: z.enum(["get", "set_state", "dismiss"]).optional().describe('Action to run. Defaults to "get".'),
         sessionId: sessionIdField,
         name: z.string().optional().describe('Member name. Required for "set_state" and "dismiss".'),
-        state: memberStateSchema.optional().describe("Member state: working, waiting, done, or dismissed."),
-        provider: z.string().optional().describe("Updated provider name."),
-        model: z.string().optional().describe("Updated model ID."),
-        threadId: z.string().optional().describe("Updated T3 Code thread ID."),
-        threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
-        owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
-        reportsTo: z.string().optional().describe("Updated direct lead roster name (or empty string to clear)."),
+        ...memberPatchFields,
+        members: z.array(z.object({ name: z.string().min(1), ...memberPatchFields }).strict()).min(1).optional()
+          .describe('Update several members in one "set_state" call, each with name plus the fields above. Replaces the top-level member fields.'),
         compact: z.boolean().optional().describe('Defaults to true on "get" (omits member briefs, owns, timestamps, chat links, channel subscriber lists, and the tasks array); pass false for full payload.'),
         activeOnly: z.boolean().optional().describe('When true on "get", filter roster to active members (working or waiting).'),
         decisionsLimit: z.number().int().min(0).optional().describe('Max recent decisions to return on "get". Defaults to 20; pass 0 for all.'),
@@ -271,21 +307,29 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
             decisionsLimit: args.decisionsLimit,
           });
         }
-        const name = args.name?.trim();
-        if (!name) throw new ToolInputError(`"name" is required for pack_status action "${action}".`);
-
-        const patch: UpdateMemberInput = {
-          ...(action === "dismiss" ? { state: "dismissed" } : args.state !== undefined ? { state: args.state } : {}),
-          ...(args.provider !== undefined ? { provider: args.provider } : {}),
-          ...(args.model !== undefined ? { model: args.model } : {}),
-          ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
-          ...(args.threadLink !== undefined ? { threadLink: args.threadLink } : {}),
-          ...(args.owns !== undefined ? { owns: args.owns } : {}),
-          ...(args.reportsTo !== undefined ? { reportsTo: args.reportsTo } : {}),
+        const toPatch = (m: Partial<Record<keyof typeof memberPatchFields, unknown>> & { name?: string }) => {
+          const name = m.name?.trim();
+          if (!name) throw new ToolInputError(`"name" is required for pack_status action "${action}".`);
+          const patch = Object.fromEntries(Object.entries(m).filter(([k, v]) => k !== "name" && v !== undefined)) as UpdateMemberInput;
+          if (action === "dismiss") patch.state = "dismissed";
+          if (Object.keys(patch).length === 0) {
+            throw new ToolInputError(`Provide at least one field for ${name}: ${Object.keys(memberPatchFields).map((k) => `"${k}"`).join(", ")}.`);
+          }
+          return { name, patch };
         };
-        if (Object.keys(patch).length === 0) {
-          throw new ToolInputError('Provide at least one field: "state", "provider", "model", "threadId", "threadLink", "owns", or "reportsTo".');
+        const { members: batch, action: _a, sessionId: _s, compact: _c, activeOnly: _o, decisionsLimit: _d, ...single } = args;
+        if (batch) {
+          if (action !== "set_state") throw new ToolInputError('"members" is only supported for action "set_state".');
+          const patches = batch.map(toPatch);
+          const updatedNames: Array<{ name: string; state: MemberState; ownershipConflicts?: OwnershipConflict[] }> = [];
+          let last: Awaited<ReturnType<typeof hubClient.updateMember>> | undefined;
+          for (const { name, patch } of patches) {
+            last = await hubClient.updateMember(args.sessionId, name, patch);
+            updatedNames.push({ name: last.member.name, state: last.member.state, ...(last.ownershipConflicts?.length ? { ownershipConflicts: last.ownershipConflicts } : {}) });
+          }
+          return { sessionId: last!.sessionId, head: last!.head, updated: updatedNames, states: last!.states, taskSummary: last!.taskSummary, activeBlockersCount: last!.activeBlockersCount ?? 0 };
         }
+        const { name, patch } = toPatch(single);
 
         const updated = await hubClient.updateMember(args.sessionId, name, patch);
         if (updated.states && updated.taskSummary && updated.sessionId !== undefined && updated.head !== undefined && updated.boardUrl) {
@@ -334,11 +378,11 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           ...rest,
           screenshot: screenshot ? { path: screenshot.path, caption: screenshot.caption ?? "" } : undefined,
         });
-        const { text: _text, ...compactPost } = toCompactPost(res.post);
         const hint = buildWakeupHint(res.post, res.wakeTargets, sessionId);
-        // wakeup_hint carries the thread ids and read args; cards shrink to what routing needs.
+        // The poster already holds its text and metadata; return only what it did not send.
         return {
-          post: compactPost, head: res.head,
+          post: { seq: res.post.seq, kind: res.post.kind, channel: res.post.channel, ...(res.post.screenshot ? { screenshot: res.post.screenshot } : {}) },
+          head: res.head,
           wakeTargets: res.wakeTargets.map(({ threadLink: _l, provider: _p, model: _m, ...t }) => t),
           ...(res.memberState ? { memberState: res.memberState } : {}),
           ...(res.updatedTask ? { updatedTask: { id: res.updatedTask.id, status: res.updatedTask.status, lastPostSeq: res.updatedTask.lastPostSeq } } : {}),
@@ -372,7 +416,8 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     ({ sessionId, compact, ...opts }) =>
       runTool(async () => {
         const useCompact = compact !== false;
-        const wantDigest = useCompact || Boolean(opts.agent?.trim());
+        // A seqs lookup fetches cited posts; the reader already has a fresh digest.
+        const wantDigest = !opts.seqs?.length && (useCompact || Boolean(opts.agent?.trim()));
         const res = await hubClient.readPosts(sessionId, { ...opts, digest: wantDigest });
         const posts = useCompact ? res.posts.map(toCompactPost) : res.posts;
         return { posts, head: res.head, count: posts.length, ...(res.digest ? { digest: res.digest } : {}) };

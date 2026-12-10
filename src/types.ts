@@ -27,6 +27,10 @@ export interface Member {
   brief?: string;
   owns?: string[];
   reportsTo?: string;
+  // Roster name of the member whose delegate call started this thread; it gets the final reply, so hints never wake it.
+  spawnedBy?: string;
+  // Set once the hub has sent this member its protocol on a read.
+  briefed?: boolean;
   state: MemberState;
   channels: string[];
   joinedAt: string;
@@ -175,6 +179,7 @@ export interface ReadDigest {
   myTasks?: MyTaskSummary[];
   toolCount?: number;
   tools?: ToolSummary[];
+  protocol?: string;
 }
 
 export interface PlanThread {
@@ -238,6 +243,7 @@ export interface WakeTarget {
   lastReadSeq?: number;
   state?: MemberState;
   unreadCount?: number;
+  starter?: boolean;
 }
 export interface HubInfo { pid: number; port: number; url: string; startedAt: string; }
 export interface HubEvent<T = unknown> { type: HubEventType; sessionId?: string; timestamp: string; data: T; }
@@ -253,7 +259,7 @@ export interface CreateSessionInput extends Partial<Omit<SessionPlan, "updatedAt
 }
 export type UpdateSessionInput = Omit<CreateSessionInput, "id"> & { status?: SessionStatus };
 export type UpdateMemberInput = Partial<
-  Pick<Member, "role" | "provider" | "model" | "threadId" | "threadLink" | "workspace" | "brief" | "owns" | "reportsTo" | "state" | "channels" | "lastReadSeq">
+  Pick<Member, "role" | "provider" | "model" | "threadId" | "threadLink" | "workspace" | "brief" | "owns" | "reportsTo" | "spawnedBy" | "state" | "channels" | "lastReadSeq">
 >;
 export type JoinMemberInput = Omit<UpdateMemberInput, "lastReadSeq"> & { name: string; postedBy?: string; postBrief?: boolean };
 export interface JoinMemberResult {

@@ -57,7 +57,7 @@ const JoinMemberSchema = z.object({
   threadId: z.string().optional(), threadLink: z.string().optional(), workspace: z.string().optional(), brief: z.string().optional(),
   postBrief: z.boolean().optional(),
   owns: z.array(z.string().min(1)).optional(),
-  reportsTo: z.string().optional(),
+  reportsTo: z.string().optional(), spawnedBy: z.string().optional(),
   state: z.enum(["working", "waiting", "done", "dismissed"]).optional(), channels: z.array(z.string()).optional(), postedBy: z.string().optional(),
 }).strict();
 const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true, postBrief: true }).extend({
