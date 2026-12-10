@@ -2713,6 +2713,16 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const seqsOf = (r: { data: Record<string, unknown> }) => (r.data.posts as Array<{ seq: number }>).map((p) => p.seq);
       expect(seqsOf(await callJson("pack_read", { sessionId: sid, agent: "alpha", since: 0 }))).not.toContain(sideSeq);
       expect(seqsOf(await callJson("pack_read", { sessionId: sid, agent: "alpha", since: 0, channel: "all" }))).toContain(sideSeq);
+
+      // Lean payloads: pack_post drops what wakeup_hint already carries, compact status drops board-only fields
+      const wake = await callJson("pack_post", { sessionId: sid, agent: "alpha", text: "@ui-lead ping" });
+      const target = (wake.data.wakeTargets as Array<Record<string, unknown>>)[0];
+      expect(target).toMatchObject({ name: "ui-lead", threadId: "thr-lead" });
+      for (const k of ["threadLink", "provider", "model"]) expect(target[k]).toBeUndefined();
+      const compactStatus = await callJson("pack_status", { sessionId: sid });
+      const first = (compactStatus.data.roster as Array<Record<string, unknown>>)[0];
+      for (const k of ["brief", "owns", "threadLink", "joinedAt", "updatedAt"]) expect(first[k]).toBeUndefined();
+      expect((compactStatus.data.channels as Array<Record<string, unknown>>)[0].subscribers).toBeUndefined();
     } finally {
       await Promise.all([mcpClient.close(), server.close()]);
     }

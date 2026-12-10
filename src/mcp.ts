@@ -77,7 +77,8 @@ function buildStatusPayload(session: Session, boardUrl: string, opts: StatusPayl
     unreadCounts[member.name] = unreadCount;
     if (opts.activeOnly && member.state !== "working" && member.state !== "waiting") continue;
     if (opts.compact) {
-      const { brief: _brief, ...rest } = member;
+      // owns is in ownershipMap; timestamps and the chat link are for the board UI, not for routing.
+      const { brief: _b, owns: _o, threadLink: _l, joinedAt: _j, updatedAt: _u, lastPostTime: _t, ...rest } = member;
       roster.push({ ...rest, unreadCount });
     } else {
       roster.push({ ...member, unreadCount });
@@ -89,7 +90,10 @@ function buildStatusPayload(session: Session, boardUrl: string, opts: StatusPayl
 
   return {
     sessionId: session.id, title: session.title, status: session.status, head: session.head,
-    boardUrl, roster, states, unreadCounts, channels: Object.values(session.channels),
+    boardUrl, roster, states, unreadCounts,
+    channels: opts.compact
+      ? Object.values(session.channels).map(({ name, topic, archived }) => ({ name, ...(topic ? { topic } : {}), ...(archived ? { archived } : {}) }))
+      : Object.values(session.channels),
     activeBlockers: getActiveBlockers(session),
     openProposals: getOpenProposals(session),
     decisions,
@@ -251,7 +255,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
         owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
         reportsTo: z.string().optional().describe("Updated direct lead roster name (or empty string to clear)."),
-        compact: z.boolean().optional().describe('Defaults to true on "get" (omits member briefs and full tasks array); pass false for full payload.'),
+        compact: z.boolean().optional().describe('Defaults to true on "get" (omits member briefs, owns, timestamps, chat links, channel subscriber lists, and the tasks array); pass false for full payload.'),
         activeOnly: z.boolean().optional().describe('When true on "get", filter roster to active members (working or waiting).'),
         decisionsLimit: z.number().int().min(0).optional().describe('Max recent decisions to return on "get". Defaults to 20; pass 0 for all.'),
       }).strict(),
@@ -332,7 +336,15 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         });
         const { text: _text, ...compactPost } = toCompactPost(res.post);
         const hint = buildWakeupHint(res.post, res.wakeTargets, sessionId);
-        return { ...res, post: compactPost, ...(hint ? { wakeup_hint: hint } : {}) };
+        // wakeup_hint carries the thread ids and read args; cards shrink to what routing needs.
+        return {
+          post: compactPost, head: res.head,
+          wakeTargets: res.wakeTargets.map(({ threadLink: _l, provider: _p, model: _m, ...t }) => t),
+          ...(res.memberState ? { memberState: res.memberState } : {}),
+          ...(res.updatedTask ? { updatedTask: { id: res.updatedTask.id, status: res.updatedTask.status, lastPostSeq: res.updatedTask.lastPostSeq } } : {}),
+          ...(res.unblockedTasks?.length ? { unblockedTasks: res.unblockedTasks.map((t) => ({ id: t.id, assignees: t.assignees })) } : {}),
+          ...(hint ? { wakeup_hint: hint } : {}),
+        };
       }),
   );
 
