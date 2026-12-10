@@ -548,7 +548,7 @@ const ensureChannel = (s: Session, name: string, createdBy: string, ts: string, 
   return s.channels[name];
 };
 
-function applyMemberPatch(member: Member, patch: UpdateMemberInput): void {
+function applyMemberPatch(member: Member, patch: UpdateMemberInput, session?: Session): void {
   if (patch.state !== undefined) {
     if (!MEMBER_STATES.has(patch.state)) throw new PackStoreError(`Invalid member state: "${String(patch.state)}"`, 400);
     member.state = patch.state;
@@ -556,6 +556,21 @@ function applyMemberPatch(member: Member, patch: UpdateMemberInput): void {
   if (patch.threadLink !== undefined) member.threadLink = sanitizeThreadLink(patch.threadLink);
   for (const key of MEMBER_STRING_KEYS) if (patch[key] !== undefined) member[key] = patch[key];
   if (patch.owns !== undefined) member.owns = normalizeOwns(patch.owns);
+  if (patch.reportsTo !== undefined) {
+    const trimmed = patch.reportsTo.trim();
+    if (!trimmed) {
+      delete member.reportsTo;
+    } else {
+      const normalized = normalizeMemberName(trimmed);
+      if (normalized.toLowerCase() === member.name.toLowerCase()) {
+        throw new PackStoreError(`Member "${member.name}" cannot report to itself`, 400);
+      }
+      const existingLead = session
+        ? Object.values(session.members).find((m) => m.name.toLowerCase() === normalized.toLowerCase())
+        : undefined;
+      member.reportsTo = existingLead?.name ?? normalized;
+    }
+  }
   if (patch.lastReadSeq !== undefined) member.lastReadSeq = Math.max(0, patch.lastReadSeq);
 }
 
@@ -811,11 +826,11 @@ export class PackStore {
     const member: Member = existing
       ? { ...existing, channels, updatedAt: ts }
       : { name: canonicalName, state: "working", channels, joinedAt: ts, updatedAt: ts, lastPostSeq: 0, lastReadSeq: 0 };
-    applyMemberPatch(member, input);
+    applyMemberPatch(member, input, session);
     session.members[canonicalName] = member;
     const ownershipConflicts = member.state !== "dismissed" && member.state !== "done"
       ? findOwnershipConflicts(session, canonicalName, member.owns) : [];
-    const briefPost = input.brief?.trim()
+    const briefPost = input.brief?.trim() && input.postBrief !== false
       ? this.appendPost(session, input.postedBy ? normalizeMemberName(input.postedBy) : DEFAULT_LEAD, DEFAULT_CHANNEL, input.brief, ts, { kind: "brief", extraMentions: [canonicalName] }).post
       : undefined;
     session.updatedAt = ts;
@@ -834,7 +849,7 @@ export class PackStore {
     if (!key) throw new PackStoreError(`Member not found: ${normalizeMemberName(name)}`, 404);
     const member = session.members[key];
     const ts = nowIso();
-    applyMemberPatch(member, patch);
+    applyMemberPatch(member, patch, session);
     if (patch.channels !== undefined) {
       const next = [...new Set([DEFAULT_CHANNEL, ...patch.channels.map(normalizeChannelName)])];
       for (const ch of Object.values(session.channels)) ch.subscribers = ch.subscribers.filter((s) => s !== member.name);
@@ -845,6 +860,7 @@ export class PackStore {
       patch.state === undefined &&
       patch.threadLink === undefined &&
       patch.owns === undefined &&
+      patch.reportsTo === undefined &&
       patch.channels === undefined &&
       MEMBER_STRING_KEYS.every((k) => patch[k] === undefined);
     member.updatedAt = ts;
@@ -931,7 +947,8 @@ export class PackStore {
         }
       }
       if (post.kind === "blocker" || post.kind === "stall" || input.taskStatus === "blocked") {
-        addTaskTargets([...linkedTask.assignees, DEFAULT_LEAD], `blocker on ${linkedTask.id}`);
+        const leadTarget = (senderKey ? session.members[senderKey].reportsTo : undefined) ?? DEFAULT_LEAD;
+        addTaskTargets([...linkedTask.assignees, leadTarget], `blocker on ${linkedTask.id}`);
       }
     }
     session.updatedAt = ts;
@@ -948,6 +965,13 @@ export class PackStore {
     const session = this.getSession(sessionId);
     if (opts.kind !== undefined && !POST_KINDS.has(opts.kind)) {
       throw new PackStoreError(`Invalid post kind: "${String(opts.kind)}"`, 400);
+    }
+    let excludeKindSet: Set<PostKind> | undefined;
+    if (opts.excludeKinds?.length) {
+      for (const k of opts.excludeKinds) {
+        if (!POST_KINDS.has(k)) throw new PackStoreError(`Invalid excludeKinds entry: "${String(k)}"`, 400);
+      }
+      excludeKindSet = new Set(opts.excludeKinds);
     }
     const hasSeqs = Array.isArray(opts.seqs) && opts.seqs.length > 0;
     const chFilter = opts.channel?.trim() && opts.channel.trim().replace(/^#+/, "").toLowerCase() !== "all"
@@ -967,6 +991,9 @@ export class PackStore {
     if (opts.kind !== undefined) {
       posts = posts.filter((p) => p.kind === opts.kind);
     }
+    if (excludeKindSet?.size) {
+      posts = posts.filter((p) => !excludeKindSet.has(p.kind));
+    }
     if (taskFilterLower) {
       posts = posts.filter((p) => p.taskId?.toLowerCase() === taskFilterLower);
     }
@@ -974,14 +1001,17 @@ export class PackStore {
       posts = posts.filter((p) => postMentionsMember(session, p, reader?.name ?? agentName, reader));
     }
 
-    if (!hasSeqs && typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
-      const limit = Math.floor(opts.limit);
+    const hasLimit = !hasSeqs && typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0;
+    if (hasLimit) {
+      const limit = Math.floor(opts.limit!);
       posts = effectiveSince !== undefined ? posts.slice(0, limit) : posts.slice(-limit);
     }
     if (opts.advanceRead !== false && reader) {
       const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly && !taskFilterLower;
-      const next = posts.length > 0 ? Math.max(reader.lastReadSeq, posts[posts.length - 1].seq)
-        : isUnfiltered ? Math.max(reader.lastReadSeq, session.head) : reader.lastReadSeq;
+      const next = isUnfiltered && !hasLimit
+        ? Math.max(reader.lastReadSeq, session.head)
+        : posts.length > 0 ? Math.max(reader.lastReadSeq, posts[posts.length - 1].seq)
+          : isUnfiltered ? Math.max(reader.lastReadSeq, session.head) : reader.lastReadSeq;
       if (next !== reader.lastReadSeq) { reader.lastReadSeq = next; reader.updatedAt = nowIso(); this.saveSession(session, undefined, false); }
     }
     return {

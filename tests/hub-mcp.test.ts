@@ -2614,4 +2614,100 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     renderTaskDetail(drawerRoot, makeCtx(null));
     expect(drawerRoot.children).toHaveLength(0);
   });
+
+  it("wires reportsTo, postBrief: false, and excludeKinds end-to-end through Hub REST and MCP", async () => {
+    const server = createPackMcpServer(client);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "pack-leads-test", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), mcpClient.connect(clientTransport)]);
+
+    try {
+      const callJson = async (name: string, args: Record<string, unknown>) => {
+        const res = await mcpClient.callTool({ name, arguments: args });
+        const text = (res.content as Array<{ type: string; text: string }>)[0]?.text ?? "{}";
+        return { isError: Boolean(res.isError), data: JSON.parse(text) as Record<string, unknown> };
+      };
+
+      const created = await callJson("pack_session", { action: "create", title: "Hierarchical Pack" });
+      expect(created.isError).toBe(false);
+      const sid = (created.data.session as { id: string }).id;
+
+      await callJson("pack_join", { sessionId: sid, name: "alpha", role: "alpha", threadId: "thr-a" });
+      const leadJoin = await callJson("pack_join", {
+        sessionId: sid,
+        name: "ui-lead",
+        role: "team-lead",
+        threadId: "thr-lead",
+        channels: ["ui"],
+        brief: "Owns UI pod",
+        postBrief: false,
+      });
+      expect(leadJoin.isError).toBe(false);
+      expect(leadJoin.data.briefPost).toBeUndefined();
+      expect(leadJoin.data.head).toBe(0);
+
+      const subJoin = await callJson("pack_join", {
+        sessionId: sid,
+        name: "ui-card",
+        role: "author",
+        threadId: "thr-sub",
+        channels: ["ui"],
+        reportsTo: "ui-lead",
+        brief: "Builds cards",
+        postBrief: true,
+      });
+      expect(subJoin.isError).toBe(false);
+      expect((subJoin.data.member as { reportsTo?: string }).reportsTo).toBe("ui-lead");
+      expect(subJoin.data.head).toBe(1);
+
+      await callJson("pack_task", {
+        op: "create",
+        sessionId: sid,
+        id: "UI-CARD",
+        title: "Card component",
+        assignees: ["ui-card"],
+        workstream: "ui",
+      });
+
+      const blocked = await callJson("pack_post", {
+        sessionId: sid,
+        agent: "ui-card",
+        channel: "ui",
+        text: "[blocked] Missing tokens",
+        taskId: "UI-CARD",
+        taskStatus: "blocked",
+      });
+      expect(blocked.isError).toBe(false);
+      expect((blocked.data.wakeTargets as Array<{ name: string }>).map((t) => t.name)).toEqual(["ui-lead"]);
+
+      const readSkipped = await callJson("pack_read", {
+        sessionId: sid,
+        since: 0,
+        excludeKinds: ["brief"],
+        agent: "ui-lead",
+      });
+      expect(readSkipped.isError).toBe(false);
+      expect((readSkipped.data.posts as Array<{ kind: string }>).map((p) => p.kind)).toEqual(["blocker"]);
+
+      // Verify GET /posts also supports excludeKinds without mutating read state
+      const getRes = await fetch(`${hub.url}/api/sessions/${sid}/posts?since=0&excludeKinds=brief`);
+      expect(getRes.status).toBe(200);
+      const getJson = (await getRes.json()) as { posts: Array<{ kind: string }> };
+      expect(getJson.posts.map((p) => p.kind)).toEqual(["blocker"]);
+
+      // Verify pack_status exposes reportsTo and updates it via set_state
+      const status = await callJson("pack_status", { sessionId: sid });
+      const roster = status.data.roster as Array<{ name: string; reportsTo?: string }>;
+      expect(roster.find((m) => m.name === "ui-card")?.reportsTo).toBe("ui-lead");
+      const reassigned = await callJson("pack_status", {
+        action: "set_state",
+        sessionId: sid,
+        name: "ui-card",
+        reportsTo: "alpha",
+      });
+      expect((reassigned.data.updatedMember as { reportsTo?: string }).reportsTo).toBe("alpha");
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
+    }
+  });
 });

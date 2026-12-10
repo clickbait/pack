@@ -26,6 +26,7 @@ export interface Member {
   workspace?: string;
   brief?: string;
   owns?: string[];
+  reportsTo?: string;
   state: MemberState;
   channels: string[];
   joinedAt: string;
@@ -233,9 +234,9 @@ export interface CreateSessionInput extends Partial<Omit<SessionPlan, "updatedAt
 }
 export type UpdateSessionInput = Omit<CreateSessionInput, "id"> & { status?: SessionStatus };
 export type UpdateMemberInput = Partial<
-  Pick<Member, "role" | "provider" | "model" | "threadId" | "threadLink" | "workspace" | "brief" | "owns" | "state" | "channels" | "lastReadSeq">
+  Pick<Member, "role" | "provider" | "model" | "threadId" | "threadLink" | "workspace" | "brief" | "owns" | "reportsTo" | "state" | "channels" | "lastReadSeq">
 >;
-export type JoinMemberInput = Omit<UpdateMemberInput, "lastReadSeq"> & { name: string; postedBy?: string };
+export type JoinMemberInput = Omit<UpdateMemberInput, "lastReadSeq"> & { name: string; postedBy?: string; postBrief?: boolean };
 export interface JoinMemberResult {
   member: Member;
   briefPost?: Post;
@@ -275,6 +276,7 @@ export interface ReadPostsOptions {
   unreadOnly?: boolean;
   mentionsOnly?: boolean;
   kind?: PostKind;
+  excludeKinds?: PostKind[];
   taskId?: string;
   compact?: boolean;
   digest?: boolean;

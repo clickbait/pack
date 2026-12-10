@@ -1556,4 +1556,70 @@ describe("PackStore & security sanitization", () => {
     expect(getOpenProposals(store.getSession(session.id))).toEqual([]);
     expect(buildReadDigest(store.getSession(session.id), "alpha").openProposals).toEqual([]);
   });
+
+  it("supports team-lead reportsTo, postBrief: false, task-blocker lead routing, and excludeKinds", () => {
+    const session = store.createSession({ id: "team-leads-test", title: "Team Leads" });
+    store.joinMember(session.id, { name: "alpha", role: "alpha", threadId: "thr-alpha" });
+    store.joinMember(session.id, {
+      name: "ui-lead",
+      role: "team-lead",
+      threadId: "thr-ui-lead",
+      channels: ["ui"],
+      brief: "Leads UI pod",
+      postBrief: false,
+    });
+
+    // postBrief: false stores brief on the member without appending a #main brief post
+    expect(store.getSession(session.id).head).toBe(0);
+    expect(store.getSession(session.id).members["ui-lead"].brief).toBe("Leads UI pod");
+
+    // Self-reporting is rejected
+    expect(() =>
+      store.joinMember(session.id, { name: "ui-worker", reportsTo: "ui-worker" }),
+    ).toThrow(PackStoreError);
+
+    // Sub-worker registers under @ui-lead (normalized & canonicalized)
+    const sub = store.joinMember(session.id, {
+      name: "ui-worker",
+      role: "author",
+      threadId: "thr-ui-worker",
+      channels: ["ui"],
+      reportsTo: "@UI-LEAD",
+      brief: "Builds cards",
+      postBrief: true,
+    });
+    expect(sub.member.reportsTo).toBe("ui-lead");
+    expect(sub.briefPost?.kind).toBe("brief");
+    expect(store.getSession(session.id).head).toBe(1);
+
+    // Task blocker routes automatic lead wakeup to reportsTo (ui-lead) instead of alpha
+    store.createTask(session.id, { id: "UI-1", title: "Build UI", assignees: ["ui-worker"], workstream: "ui" });
+    const blocker = store.createPost(session.id, {
+      agent: "ui-worker",
+      channel: "ui",
+      text: "[blocked] Need icon dimensions",
+      taskId: "UI-1",
+      taskStatus: "blocked",
+    });
+    expect(blocker.wakeTargets.map((t) => t.name)).toEqual(["ui-lead"]);
+
+    // excludeKinds skips brief posts and advances lastReadSeq to head on unfiltered reads
+    const decision = store.createPost(session.id, {
+      agent: "alpha",
+      text: "[decision] Use 24px icons",
+      contracts: ["iconSize=24"],
+    });
+    store.joinMember(session.id, { name: "late-worker", role: "author", brief: "Late brief" });
+    const readRes = store.readPosts(session.id, {
+      since: 0,
+      excludeKinds: ["brief"],
+      agent: "late-worker",
+    });
+    expect(readRes.posts.map((p) => p.seq)).toEqual([blocker.post.seq, decision.post.seq]);
+    expect(store.getSession(session.id).members["late-worker"].lastReadSeq).toBe(store.getSession(session.id).head);
+
+    // Clearing reportsTo with empty string removes it
+    const cleared = store.updateMember(session.id, "ui-worker", { reportsTo: "" });
+    expect(cleared.reportsTo).toBeUndefined();
+  });
 });

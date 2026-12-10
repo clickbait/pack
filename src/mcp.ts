@@ -218,15 +218,17 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         "Register or update a pack member, subscribe them to #main and any extra channels, and post their brief if given. Pass threadLink (t3-thread://v2/...) so clicking the wolf in the Pack Board opens that agent's chat directly in T3 Code.",
       inputSchema: z.object({
         sessionId: sessionIdField,
-        name: z.string().min(1).describe("Roster name (for example alpha, builder, verifier)."),
-        role: z.string().optional().describe("Role label (for example alpha, author, verifier)."),
+        name: z.string().min(1).describe("Roster name (for example alpha, ui-lead, api-store, verifier)."),
+        role: z.string().optional().describe('Role label (for example alpha, team-lead, author, scout, verifier). Avoid bare "lead"; Pack Board treats bare "lead" as alpha.'),
         provider: z.string().optional().describe("Model provider (for example claude, gemini, codex)."),
         model: z.string().optional().describe("Model ID shown in the Pack Board."),
         threadId: z.string().optional().describe("T3 Code thread ID used for t3_thread_send wakeups."),
         threadLink: z.string().optional().describe("T3 Code chat link (t3-thread://v2/...) so clicking the wolf opens that agent's chat."),
         workspace: z.string().optional().describe("Workspace or git worktree path."),
-        brief: z.string().optional().describe("Initial assignment posted to the board."),
+        brief: z.string().optional().describe("Short assignment summary stored on the member profile (and posted to #main unless postBrief is false)."),
+        postBrief: z.boolean().optional().describe("Whether to append brief as a #main post. Defaults to true; pass false to avoid flooding #main when spawning many workers."),
         owns: z.array(z.string().min(1)).optional().describe("File or directory paths owned by this member. Checked for active overlaps."),
+        reportsTo: z.string().optional().describe("Roster name of this member's direct lead (for example ui-lead, qa-lead, or alpha). Task blockers route to reportsTo first."),
         channels: z.array(z.string()).optional().describe("Extra channels to subscribe to alongside main."),
         postedBy: z.string().optional().describe("Sender name for the brief. Defaults to alpha."),
       }).strict(),
@@ -251,6 +253,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         threadId: z.string().optional().describe("Updated T3 Code thread ID."),
         threadLink: z.string().optional().describe("Updated T3 Code chat link (t3-thread://v2/...)."),
         owns: z.array(z.string().min(1)).optional().describe("Updated file or directory ownership claims."),
+        reportsTo: z.string().optional().describe("Updated direct lead roster name (or empty string to clear)."),
         compact: z.boolean().optional().describe('Defaults to true on "get" (omits member briefs and full tasks array); pass false for full payload.'),
         activeOnly: z.boolean().optional().describe('When true on "get", filter roster to active members (working or waiting).'),
         decisionsLimit: z.number().int().min(0).optional().describe('Max recent decisions to return on "get". Defaults to 20; pass 0 for all.'),
@@ -277,9 +280,10 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
           ...(args.threadLink !== undefined ? { threadLink: args.threadLink } : {}),
           ...(args.owns !== undefined ? { owns: args.owns } : {}),
+          ...(args.reportsTo !== undefined ? { reportsTo: args.reportsTo } : {}),
         };
         if (Object.keys(patch).length === 0) {
-          throw new ToolInputError('Provide at least one field: "state", "provider", "model", "threadId", "threadLink", or "owns".');
+          throw new ToolInputError('Provide at least one field: "state", "provider", "model", "threadId", "threadLink", "owns", or "reportsTo".');
         }
 
         const updated = await hubClient.updateMember(args.sessionId, name, patch);
@@ -351,6 +355,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         unreadOnly: z.boolean().optional().describe("When agent is set and since is omitted, return only posts with seq greater than member.lastReadSeq."),
         mentionsOnly: z.boolean().optional().describe("Return only posts mentioning agent, @all, or a subscribed @#channel."),
         kind: postKindSchema.optional().describe("Filter posts by kind."),
+        excludeKinds: z.array(postKindSchema).optional().describe('Exclude posts of these kinds (for example ["brief"] on turn-1 catch-up).'),
         taskId: z.string().min(1).optional().describe("Filter posts linked to a Kanban task ID."),
         compact: z.boolean().optional().describe("Defaults to true (compact posts + digest); pass false for full post objects."),
       }).strict(),

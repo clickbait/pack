@@ -719,6 +719,30 @@
     top.appendChild(ident);
     box.appendChild(top);
 
+    const allMembers = getMembers(session);
+    const reportsToName = typeof member.reportsTo === "string" && member.reportsTo.trim() ? member.reportsTo.trim() : null;
+    if (reportsToName) {
+      const rf = el("div", "inspector-field");
+      rf.appendChild(el("span", "field-label", "Reports to"));
+      const leadBtn = el("button", "btn-chip is-small", `@${reportsToName}`, { type: "button", title: `Inspect @${reportsToName}` });
+      leadBtn.addEventListener("click", () => selectMember(reportsToName));
+      rf.appendChild(leadBtn);
+      box.appendChild(rf);
+    }
+    const directReports = allMembers.filter((m) => typeof m.reportsTo === "string" && m.reportsTo.toLowerCase() === String(member.name || "").toLowerCase());
+    if (directReports.length) {
+      const df = el("div", "inspector-field is-wrap");
+      df.appendChild(el("span", "field-label", `Reports ${directReports.length}`));
+      const chips = el("div", "chip-row");
+      for (const dr of directReports) {
+        const b = el("button", "btn-chip is-small", `@${dr.name}`, { type: "button", title: `Inspect @${dr.name}` });
+        b.addEventListener("click", () => selectMember(dr.name));
+        chips.appendChild(b);
+      }
+      df.appendChild(chips);
+      box.appendChild(df);
+    }
+
     if (typeof member.workspace === "string" && member.workspace.trim()) {
       const ws = el("div", "inspector-field");
       ws.appendChild(el("span", "field-label", "Workspace"));
@@ -1429,6 +1453,13 @@
       const metaRow = el("div", "member-meta-row");
       const chans = Array.isArray(m.channels) && m.channels.length ? m.channels : ["main"];
       for (const ch of chans.slice(0, 4)) metaRow.appendChild(el("span", "member-chan", `#${ch}`));
+      if (typeof m.reportsTo === "string" && m.reportsTo.trim()) {
+        metaRow.appendChild(el("span", "meta-chip", `-> @${m.reportsTo.trim()}`, { title: `Reports to @${m.reportsTo.trim()}` }));
+      }
+      const reportCount = getMembers(session).filter((x) => typeof x.reportsTo === "string" && x.reportsTo.toLowerCase() === String(m.name || "").toLowerCase()).length;
+      if (reportCount > 0) {
+        metaRow.appendChild(el("span", "meta-chip", `${reportCount} ${reportCount === 1 ? "report" : "reports"}`, { title: `${reportCount} direct ${reportCount === 1 ? "report" : "reports"}` }));
+      }
       const mine = getMemberTasks(m.name);
       if (mine.length) {
         const active = mine.filter((x) => x.t.status !== "done").length;
@@ -1460,7 +1491,7 @@
     const fillMembers = () => {
       host.replaceChildren();
       const q = state.memberQuery.trim().toLowerCase();
-      const all = getMembers(session).filter((m) => !q || String(m.name || "").toLowerCase().includes(q) || String(m.model || "").toLowerCase().includes(q) || String(m.role || "").toLowerCase().includes(q));
+      const all = getMembers(session).filter((m) => !q || String(m.name || "").toLowerCase().includes(q) || String(m.model || "").toLowerCase().includes(q) || String(m.role || "").toLowerCase().includes(q) || String(m.reportsTo || "").toLowerCase().includes(q));
       const active = all.filter((m) => !isRetired(normState(m.state)));
       const retired = all.filter((m) => isRetired(normState(m.state)));
 

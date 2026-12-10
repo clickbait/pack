@@ -223,6 +223,7 @@ export class PackHubClient {
         ...(opts.unreadOnly !== undefined ? { unreadOnly: opts.unreadOnly } : {}),
         ...(opts.mentionsOnly !== undefined ? { mentionsOnly: opts.mentionsOnly } : {}),
         ...(opts.kind !== undefined ? { kind: opts.kind } : {}),
+        ...(opts.excludeKinds?.length ? { excludeKinds: opts.excludeKinds } : {}),
         ...(opts.taskId?.trim() ? { taskId: opts.taskId.trim() } : {}),
         ...(opts.digest !== undefined ? { digest: opts.digest } : {}),
         advanceRead: true,
@@ -237,6 +238,7 @@ export class PackHubClient {
     if (opts.unreadOnly) params.set("unreadOnly", "true");
     if (opts.mentionsOnly) params.set("mentionsOnly", "true");
     if (opts.kind) params.set("kind", opts.kind);
+    if (opts.excludeKinds?.length) params.set("excludeKinds", opts.excludeKinds.join(","));
     if (opts.taskId?.trim()) params.set("taskId", opts.taskId.trim());
     if (opts.digest) params.set("digest", "true");
     const qs = params.toString();

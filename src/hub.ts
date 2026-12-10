@@ -52,10 +52,12 @@ const UpdateSessionSchema = CreateSessionSchema.omit({ id: true }).extend({
 const JoinMemberSchema = z.object({
   name: z.string().min(1), role: z.string().optional(), provider: z.string().optional(), model: z.string().optional(),
   threadId: z.string().optional(), threadLink: z.string().optional(), workspace: z.string().optional(), brief: z.string().optional(),
+  postBrief: z.boolean().optional(),
   owns: z.array(z.string().min(1)).optional(),
+  reportsTo: z.string().optional(),
   state: z.enum(["working", "waiting", "done", "dismissed"]).optional(), channels: z.array(z.string()).optional(), postedBy: z.string().optional(),
 }).strict();
-const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true }).extend({
+const UpdateMemberSchema = JoinMemberSchema.omit({ name: true, postedBy: true, postBrief: true }).extend({
   lastReadSeq: z.number().int().min(0).optional(),
 }).strict();
 const TaskStatusSchema = z.enum(["todo", "in_progress", "in_review", "blocked", "done"]);
@@ -117,6 +119,7 @@ const ReadPostsSchema = z.object({
   unreadOnly: z.boolean().optional(),
   mentionsOnly: z.boolean().optional(),
   kind: PostKindSchema.optional(),
+  excludeKinds: z.array(PostKindSchema).optional(),
   taskId: z.string().min(1).optional(),
   digest: z.boolean().optional(),
   advanceRead: z.boolean().optional(),
@@ -214,6 +217,11 @@ const parseSeqs = (params: URLSearchParams): number[] | undefined => {
     if (!Number.isInteger(n)) throw new PackStoreError(`Invalid seqs parameter: "${p}"`, 400);
     return n;
   });
+};
+
+const parseExcludeKinds = (params: URLSearchParams): PostKind[] | undefined => {
+  const parts = params.getAll("excludeKinds").flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+  return parts.length ? (parts as PostKind[]) : undefined;
 };
 
 const decodeSeg = (s: string): string => {
@@ -390,6 +398,7 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
             unreadOnly: parseBoolParam(url.searchParams.get("unreadOnly"), "unreadOnly"),
             mentionsOnly: parseBoolParam(url.searchParams.get("mentionsOnly"), "mentionsOnly"),
             kind: rawKind as PostKind | undefined,
+            excludeKinds: parseExcludeKinds(url.searchParams),
             taskId: url.searchParams.get("taskId")?.trim() || undefined,
             digest: parseBoolParam(url.searchParams.get("digest"), "digest"),
             advanceRead: false,
