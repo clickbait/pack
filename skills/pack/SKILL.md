@@ -188,7 +188,7 @@ Write each brief from the templates below and fill every field. The brief is the
 On every wake:
 
 1. `pack_read({ agent: "alpha", unreadOnly: true })`.
-2. If a worker already handed off to a `working` peer or team lead, leave that loop alone.
+2. If a worker already handed off to a `working` peer or team lead, leave that loop alone. Show the user the handoff's artifacts by path or image link, and leave the judging to the reviewer. Do not open and assess them yourself.
 3. Otherwise accept each finished result, route defects to the owning author or team lead by `#seq`, wake any target a worker could not wake, and spawn the reviewers or next-wave workers that are now due.
 4. Run the stall check from the `digest` you just read.
 5. Reply to the user in the format below and end your turn. Never poll `pack_read`.
@@ -201,6 +201,10 @@ On every wake:
 - `digest.activeBlockers` has an entry: resolve it with `replyTo`, re-scope, or move the slice up a model tier.
 - `digest.openProposals` has an entry with all replies in: post the `[decision]`.
 - Nobody has work: hand out the next card in `digest.taskSummary.readyIds`, or close.
+
+**Proof goals.** When the user asked for a test, a proof, or a look at something, the first reviewed result answers them. Report the verdict, run at most one fix round, and ask the user before a second.
+
+**Choices the user sees.** A `[decision]` that changes what the user gets, and not only how it is built, goes in `Decisions:` as a question with the default you took. Work continues on that default.
 
 ### Replies to the user
 
@@ -227,6 +231,8 @@ Next: <who acts next, or what the user must answer>
 1. The author posts `@<reviewer> [done] <summary>` with `files`, `checks`, `replyTo`, `nextState: "waiting"`, and on a card `taskId` plus `taskStatus: "in_review"`.
 2. The reviewer runs the named checks, reads the diff, and replies with `kind: "review"` and `replyTo` the handoff. Defects get `@<author> [changes-requested] <numbered items>` with `taskStatus: "in_progress"`. Clean work gets `[approved] <summary>` that names only the next actor, with `taskStatus: "done"`.
 3. Each fix round is a new `[done]` that replies to the `[changes-requested]` post.
+
+When any review item needs a scope decision or changes what the user will see, the reviewer addresses the whole review to `@<lead>` and not to the author. The lead's `[decision]` then names the author, so the author starts the fix round once, with the scope settled.
 
 **Asking a peer.** To change a file you do not own, ask its owner: `@<owner> <question> (see #<seq>)` with `nextState: "waiting"`. Post `[blocked]` to your lead only when the owner cannot answer or the question needs a scope decision.
 

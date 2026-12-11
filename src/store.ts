@@ -466,7 +466,7 @@ export function memberProtocol(session: Session, m: Member): string | undefined 
   ] : [
     `1. Later wakeups: pack_read({ sessionId: ${sid}, agent: ${name}, unreadOnly: true }). Look up a cited post with pack_read({ sessionId: ${sid}, seqs: [<seq>] }).`,
     "2. A post holds the result, the evidence, and any open question. No greetings or acknowledgements. Cite posts as #<seq>, pass replyTo when answering, and wrap literal `@all` or `@name` text in backticks.",
-    "3. Ask a peer directly when a contract or file owner can answer. Do not spawn subagents.",
+    `3. Ask a peer directly when a contract or file owner can answer. Do not spawn subagents. When reviewing, if any item needs a scope decision or changes what the user will see, address the whole review to @${lead} and not to the author.`,
     `4. Hand off for review on #${ch}: pack_post({ sessionId: ${sid}, agent: ${name}, channel: ${JSON.stringify(ch)}, text: "@<Reviewer> [done] <summary>", files, checks, replyTo, nextState: "waiting" }). On a card add taskId and taskStatus: "in_review". Fix every [changes-requested] item and hand off again until [approved]. With no Reviewer, address @${lead} and pass nextState: "done".`,
     `5. If blocked: pack_post({ sessionId: ${sid}, agent: ${name}, channel: ${JSON.stringify(ch)}, text: "@${lead} [blocked] <exact blocker>", priority: "high", nextState: "waiting" }).`,
     "6. When named in a [proposal], reply once with replyTo, one option, what it costs to build, and its main risk.",
