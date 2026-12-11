@@ -725,13 +725,499 @@
   const NODE_STEP = 212;
   const TIER_GAP = 132;
   const ARC_DEPTH = 56;
+  const M_PAD_X = 12;
+  const M_PAD_Y = 14;
+  const M_CANVAS_PAD = 24;
 
   function rectAnchor(box, tx, ty, pad) {
     const dx = tx - box.x;
     const dy = ty - box.y;
     const dist = Math.hypot(dx, dy) || 1;
-    const scale = 1 / Math.max(Math.abs(dx) / (box.w / 2), Math.abs(dy) / (box.h / 2), 1e-6);
-    return { x: box.x + dx * scale + (dx / dist) * pad, y: box.y + dy * scale + (dy / dist) * pad };
+    const ax = Math.abs(dx) / (box.w / 2);
+    const ay = Math.abs(dy) / (box.h / 2);
+    const scale = 1 / Math.max(ax, ay, 1e-6);
+    // Keep shallow-angle exits clear of the box border so arrowheads never clip the edge.
+    const faceCos = ax >= ay ? Math.abs(dx) / dist : Math.abs(dy) / dist;
+    const effPad = Math.min(pad * 1.8, pad / Math.max(faceCos, 0.35));
+    return { x: box.x + dx * scale + (dx / dist) * effPad, y: box.y + dy * scale + (dy / dist) * effPad };
+  }
+
+  function boxRect(box, px, py, topExtra = 0) {
+    return {
+      x0: box.x - box.w / 2 - px,
+      y0: box.y - box.h / 2 - py - topExtra,
+      x1: box.x + box.w / 2 + px,
+      y1: box.y + box.h / 2 + py,
+    };
+  }
+
+  function rectsOverlap(a, b) {
+    return a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+  }
+
+  function pointInRect(x, y, r) {
+    return x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1;
+  }
+
+  function segHitsRect(x0, y0, x1, y1, r) {
+    let t0 = 0;
+    let t1 = 1;
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    if (Math.abs(dx) < 1e-9) {
+      if (x0 < r.x0 || x0 > r.x1) return false;
+    } else {
+      const inv = 1 / dx;
+      let a = (r.x0 - x0) * inv;
+      let b = (r.x1 - x0) * inv;
+      if (a > b) { const tmp = a; a = b; b = tmp; }
+      if (a > t0) t0 = a;
+      if (b < t1) t1 = b;
+      if (t0 > t1) return false;
+    }
+    if (Math.abs(dy) < 1e-9) {
+      if (y0 < r.y0 || y0 > r.y1) return false;
+    } else {
+      const inv = 1 / dy;
+      let a = (r.y0 - y0) * inv;
+      let b = (r.y1 - y0) * inv;
+      if (a > b) { const tmp = a; a = b; b = tmp; }
+      if (a > t0) t0 = a;
+      if (b < t1) t1 = b;
+      if (t0 > t1) return false;
+    }
+    return t0 <= t1;
+  }
+
+  function makeQuadCurve(p1, c, p2) {
+    return {
+      q: { p1, c, p2 },
+      segs: [{
+        p0: p1,
+        c1: { x: p1.x + ((c.x - p1.x) * 2) / 3, y: p1.y + ((c.y - p1.y) * 2) / 3 },
+        c2: { x: p2.x + ((c.x - p2.x) * 2) / 3, y: p2.y + ((c.y - p2.y) * 2) / 3 },
+        p3: p2,
+      }],
+    };
+  }
+
+  function makeCubicCurve(p1, c1, c2, p2) {
+    return { q: null, segs: [{ p0: p1, c1, c2, p3: p2 }] };
+  }
+
+  function sampleCurve(curve, stepsPerSeg = 20) {
+    const pts = [];
+    const cumLen = [0];
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    const push = (x, y) => {
+      if (pts.length) {
+        const prev = pts[pts.length - 1];
+        cumLen.push(cumLen[cumLen.length - 1] + Math.hypot(x - prev.x, y - prev.y));
+      }
+      pts.push({ x, y });
+      if (x < x0) x0 = x;
+      if (y < y0) y0 = y;
+      if (x > x1) x1 = x;
+      if (y > y1) y1 = y;
+    };
+    curve.segs.forEach((seg, si) => {
+      const start = si === 0 ? 0 : 1;
+      for (let i = start; i <= stepsPerSeg; i += 1) {
+        const t = i / stepsPerSeg;
+        const mt = 1 - t;
+        const mt2 = mt * mt;
+        const t2 = t * t;
+        const a = mt2 * mt;
+        const b = 3 * mt2 * t;
+        const c = 3 * mt * t2;
+        const d = t2 * t;
+        push(
+          a * seg.p0.x + b * seg.c1.x + c * seg.c2.x + d * seg.p3.x,
+          a * seg.p0.y + b * seg.c1.y + c * seg.c2.y + d * seg.p3.y,
+        );
+      }
+    });
+    return { pts, cumLen, totalLen: cumLen[cumLen.length - 1] || 0, bbox: { x0, y0, x1, y1 } };
+  }
+
+  function pointAtFrac(sampled, frac) {
+    const { pts, cumLen, totalLen } = sampled;
+    if (!pts.length) return { x: 0, y: 0 };
+    if (totalLen <= 1e-6) return pts[Math.floor(pts.length / 2)];
+    const target = clamp(frac, 0, 1) * totalLen;
+    let lo = 0;
+    let hi = cumLen.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (cumLen[mid] <= target) lo = mid; else hi = mid;
+    }
+    const span = cumLen[hi] - cumLen[lo];
+    const u = span > 1e-6 ? (target - cumLen[lo]) / span : 0;
+    return {
+      x: pts[lo].x + (pts[hi].x - pts[lo].x) * u,
+      y: pts[lo].y + (pts[hi].y - pts[lo].y) * u,
+    };
+  }
+
+  function curveHitsAny(sampled, rects) {
+    const { pts, bbox } = sampled;
+    for (let rIdx = 0; rIdx < rects.length; rIdx += 1) {
+      const r = rects[rIdx];
+      if (!rectsOverlap(bbox, r)) continue;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        if (segHitsRect(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y, r)) return true;
+      }
+    }
+    return false;
+  }
+
+  function curveHitCount(sampled, rects) {
+    const { pts, bbox } = sampled;
+    let hits = 0;
+    for (let rIdx = 0; rIdx < rects.length; rIdx += 1) {
+      const r = rects[rIdx];
+      if (!rectsOverlap(bbox, r)) continue;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        if (segHitsRect(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y, r)) hits += 1;
+      }
+    }
+    return hits;
+  }
+
+  function curveToPath(curve, sx, sy) {
+    if (curve.q) {
+      const { p1, c, p2 } = curve.q;
+      return `M ${f1(p1.x + sx)} ${f1(p1.y + sy)} Q ${f1(c.x + sx)} ${f1(c.y + sy)} ${f1(p2.x + sx)} ${f1(p2.y + sy)}`;
+    }
+    const first = curve.segs[0].p0;
+    let d = `M ${f1(first.x + sx)} ${f1(first.y + sy)}`;
+    for (const seg of curve.segs) {
+      d += ` C ${f1(seg.c1.x + sx)} ${f1(seg.c1.y + sy)} ${f1(seg.c2.x + sx)} ${f1(seg.c2.y + sy)} ${f1(seg.p3.x + sx)} ${f1(seg.p3.y + sy)}`;
+    }
+    return d;
+  }
+
+  function smoothWaypoints(a, b, pathPts, obsRects, selfRects) {
+    if (pathPts.length < 3) return null;
+    const p1 = rectAnchor(a, pathPts[1].x, pathPts[1].y, 2);
+    const p2 = rectAnchor(b, pathPts[pathPts.length - 2].x, pathPts[pathPts.length - 2].y, 4);
+    const pts = [p1, ...pathPts.slice(1, -1), p2];
+    const m = pts.length;
+    for (const alpha of [0.4, 0.28, 0.18, 0.1, 0.04]) {
+      const inH = new Array(m);
+      const outH = new Array(m);
+      for (let i = 1; i < m - 1; i += 1) {
+        const ax = pts[i].x - pts[i - 1].x;
+        const ay = pts[i].y - pts[i - 1].y;
+        const bx = pts[i + 1].x - pts[i].x;
+        const by = pts[i + 1].y - pts[i].y;
+        const lenIn = Math.hypot(ax, ay) || 1;
+        const lenOut = Math.hypot(bx, by) || 1;
+        let tx = ax / lenIn + bx / lenOut;
+        let ty = ay / lenIn + by / lenOut;
+        const tLen = Math.hypot(tx, ty);
+        if (tLen < 1e-4) { tx = -ay / lenIn; ty = ax / lenIn; } else { tx /= tLen; ty /= tLen; }
+        const hLen = Math.min(lenIn * alpha, lenOut * alpha, 54);
+        inH[i] = { x: pts[i].x - tx * hLen, y: pts[i].y - ty * hLen };
+        outH[i] = { x: pts[i].x + tx * hLen, y: pts[i].y + ty * hLen };
+      }
+      outH[0] = { x: pts[0].x + (inH[1].x - pts[0].x) * 0.55, y: pts[0].y + (inH[1].y - pts[0].y) * 0.55 };
+      inH[m - 1] = {
+        x: pts[m - 1].x + (outH[m - 2].x - pts[m - 1].x) * 0.55,
+        y: pts[m - 1].y + (outH[m - 2].y - pts[m - 1].y) * 0.55,
+      };
+      const segs = [];
+      for (let i = 0; i < m - 1; i += 1) {
+        segs.push({ p0: pts[i], c1: outH[i], c2: inH[i + 1], p3: pts[i + 1] });
+      }
+      const curve = { q: null, segs };
+      const sampled = sampleCurve(curve, 14);
+      if (!curveHitsAny(sampled, obsRects) && !curveHitsAny(sampled, selfRects)) return { curve, sampled };
+    }
+    return null;
+  }
+
+  function routeViaWaypoints(a, b, obsBoxes, obsRects, selfRects, padX, padY) {
+    const nodes = [{ x: a.x, y: a.y }, { x: b.x, y: b.y }];
+    const mX = padX + 5;
+    const mY = padY + 5;
+    const nearRect = {
+      x0: Math.min(a.x, b.x) - 300,
+      y0: Math.min(a.y, b.y) - 240,
+      x1: Math.max(a.x, b.x) + 300,
+      y1: Math.max(a.y, b.y) + 240,
+    };
+    const filtered = obsBoxes.length <= 24 ? obsBoxes : obsBoxes.filter((_, idx) => rectsOverlap(obsRects[idx], nearRect));
+    const addPt = (x, y) => {
+      for (let i = 0; i < obsRects.length; i += 1) if (pointInRect(x, y, obsRects[i])) return;
+      for (let i = 0; i < selfRects.length; i += 1) if (pointInRect(x, y, selfRects[i])) return;
+      for (let i = 2; i < nodes.length; i += 1) if (Math.abs(nodes[i].x - x) < 10 && Math.abs(nodes[i].y - y) < 10) return;
+      nodes.push({ x, y });
+    };
+    for (const o of filtered) {
+      const topExtra = o.topExtra || 0;
+      const lx = o.x - o.w / 2 - mX;
+      const rx = o.x + o.w / 2 + mX;
+      const ty = o.y - o.h / 2 - mY - topExtra;
+      const by = o.y + o.h / 2 + mY;
+      addPt(lx, ty);
+      addPt(rx, ty);
+      addPt(lx, by);
+      addPt(rx, by);
+    }
+    // Add gutter center waypoints between horizontally adjacent boxes so multi-tier edges thread gaps cleanly.
+    const sorted = [...filtered].sort((p, q) => p.y - q.y || p.x - q.x);
+    for (let i = 0; i < sorted.length; i += 1) {
+      for (let j = i + 1; j < sorted.length; j += 1) {
+        const p = sorted[i];
+        const q = sorted[j];
+        if (Math.abs(p.y - q.y) > 42) continue;
+        const left = p.x < q.x ? p : q;
+        const right = p.x < q.x ? q : p;
+        const gap = (right.x - right.w / 2) - (left.x + left.w / 2);
+        if (gap < padX * 2 + 1 || gap > 96) continue;
+        const gx = (left.x + left.w / 2 + right.x - right.w / 2) / 2;
+        const ty = Math.min(left.y - left.h / 2 - (left.topExtra || 0), right.y - right.h / 2 - (right.topExtra || 0)) - mY;
+        const by = Math.max(left.y + left.h / 2, right.y + right.h / 2) + mY;
+        addPt(gx, (left.y + right.y) / 2);
+        addPt(gx, ty);
+        addPt(gx, by);
+      }
+    }
+
+    const n = nodes.length;
+    const gScore = new Float64Array(n).fill(Infinity);
+    const fScore = new Float64Array(n).fill(Infinity);
+    const heur = new Float64Array(n);
+    for (let i = 0; i < n; i += 1) heur[i] = Math.hypot(nodes[i].x - b.x, nodes[i].y - b.y);
+    const prev = new Int32Array(n).fill(-1);
+    const done = new Uint8Array(n);
+    gScore[0] = 0;
+    fScore[0] = heur[0];
+
+    const segClear = (u, v) => {
+      let x0 = nodes[u].x;
+      let y0 = nodes[u].y;
+      let x1 = nodes[v].x;
+      let y1 = nodes[v].y;
+      if (u === 0) { const p = rectAnchor(a, x1, y1, 2); x0 = p.x; y0 = p.y; }
+      if (v === 1) { const p = rectAnchor(b, x0, y0, 4); x1 = p.x; y1 = p.y; }
+      const minX = x0 < x1 ? x0 : x1;
+      const maxX = x0 > x1 ? x0 : x1;
+      const minY = y0 < y1 ? y0 : y1;
+      const maxY = y0 > y1 ? y0 : y1;
+      for (let i = 0; i < obsRects.length; i += 1) {
+        const r = obsRects[i];
+        if (maxX < r.x0 || minX > r.x1 || maxY < r.y0 || minY > r.y1) continue;
+        if (segHitsRect(x0, y0, x1, y1, r)) return false;
+      }
+      for (let i = 0; i < selfRects.length; i += 1) {
+        const r = selfRects[i];
+        if (maxX < r.x0 || minX > r.x1 || maxY < r.y0 || minY > r.y1) continue;
+        if (segHitsRect(x0, y0, x1, y1, r)) return false;
+      }
+      return true;
+    };
+
+    for (let iter = 0; iter < n; iter += 1) {
+      let u = -1;
+      let bestF = Infinity;
+      for (let i = 0; i < n; i += 1) {
+        if (!done[i] && fScore[i] < bestF) { bestF = fScore[i]; u = i; }
+      }
+      if (u === -1 || u === 1) break;
+      done[u] = 1;
+      const ux = nodes[u].x;
+      const uy = nodes[u].y;
+      const gU = gScore[u];
+      for (let v = 1; v < n; v += 1) {
+        if (done[v]) continue;
+        const w = Math.hypot(nodes[v].x - ux, nodes[v].y - uy) + (v === 1 ? 0 : 14);
+        const cand = gU + w;
+        if (cand >= gScore[v]) continue;
+        if (!segClear(u, v)) continue;
+        gScore[v] = cand;
+        fScore[v] = cand + heur[v];
+        prev[v] = u;
+      }
+    }
+    if (prev[1] === -1) return null;
+    const rev = [];
+    for (let cur = 1; cur !== -1; cur = prev[cur]) rev.push(nodes[cur]);
+    rev.reverse();
+    return smoothWaypoints(a, b, rev, obsRects, selfRects);
+  }
+
+  function routeMentionEdge(a, b, allBoxes, opts) {
+    const { baseBend, reverse, lane, usedMids } = opts;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const nx = -uy;
+    const ny = ux;
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const obsBoxes = allBoxes.filter((o) => o !== a && o !== b);
+    const selfRects = [boxRect(a, 0, 0), boxRect(b, 0, 0)];
+
+    const evalQuad = (bend, side) => {
+      const cx = midX + nx * side * bend;
+      const cy = midY + ny * side * bend;
+      const p1 = rectAnchor(a, cx, cy, 2);
+      const p2 = rectAnchor(b, cx, cy, 4);
+      return makeQuadCurve(p1, { x: cx, y: cy }, p2);
+    };
+
+    const evalCubic = (height, side, spread) => {
+      const c1 = { x: a.x + ux * (dist * spread) + nx * side * height, y: a.y + uy * (dist * spread) + ny * side * height };
+      const c2 = { x: b.x - ux * (dist * spread) + nx * side * height, y: b.y - uy * (dist * spread) + ny * side * height };
+      const p1 = rectAnchor(a, c1.x, c1.y, 2);
+      const p2 = rectAnchor(b, c2.x, c2.y, 4);
+      return makeCubicCurve(p1, c1, c2, p2);
+    };
+
+    const crowdingPenalty = (mid) => {
+      let pen = 0;
+      for (let i = 0; i < usedMids.length; i += 1) {
+        const d = Math.hypot(mid.x - usedMids[i].x, mid.y - usedMids[i].y);
+        if (d < 22) pen += 42 * (1 - d / 22);
+      }
+      return pen;
+    };
+
+    const sortedUnique = (vals) => {
+      vals.sort((p, q) => p - q);
+      const out = [];
+      for (const v of vals) if (!out.length || v - out[out.length - 1] >= 6) out.push(v);
+      return out;
+    };
+
+    const search = (padX, padY) => {
+      const obsRects = obsBoxes.map((o) => boxRect(o, padX, padY, o.topExtra || 0));
+
+      // Fast path: default gentle curve (lifted slightly if adjacent boxes leave a tight gap).
+      const defCurve = evalQuad(baseBend, 1);
+      const defChord = Math.hypot(defCurve.q.p2.x - defCurve.q.p1.x, defCurve.q.p2.y - defCurve.q.p1.y);
+      if (defChord < 52) {
+        const lifted = evalQuad(Math.max(baseBend, 50 + lane * 14), 1);
+        const liftedSample = sampleCurve(lifted, 16);
+        if (!curveHitsAny(liftedSample, obsRects) && !curveHitsAny(liftedSample, selfRects)) {
+          return { best: { curve: lifted, sampled: liftedSample, mid: pointAtFrac(liftedSample, 0.5) }, leastBad: null };
+        }
+      }
+      const defSample = sampleCurve(defCurve, 16);
+      if (!curveHitsAny(defSample, obsRects) && !curveHitsAny(defSample, selfRects)) {
+        const mid = pointAtFrac(defSample, 0.5);
+        if (crowdingPenalty(mid) < 18) return { best: { curve: defCurve, sampled: defSample, mid }, leastBad: null };
+      }
+
+      // Measure perpendicular obstacle extents in the corridor between a and b.
+      let maxPos = 0;
+      let maxNeg = 0;
+      for (const r of obsRects) {
+        const corners = [[r.x0, r.y0], [r.x1, r.y0], [r.x0, r.y1], [r.x1, r.y1]];
+        let minP = Infinity;
+        let maxP = -Infinity;
+        for (const [cx, cy] of corners) {
+          const proj = (cx - a.x) * ux + (cy - a.y) * uy;
+          if (proj < minP) minP = proj;
+          if (proj > maxP) maxP = proj;
+        }
+        if (maxP < -20 || minP > dist + 20) continue;
+        for (const [cx, cy] of corners) {
+          const perp = (cx - a.x) * nx + (cy - a.y) * ny;
+          if (perp > maxPos) maxPos = perp;
+          if (-perp > maxNeg) maxNeg = -perp;
+        }
+      }
+
+      let best = null;
+      let leastBad = null;
+
+      const consider = (curve, side, kindPenalty, sampledIn) => {
+        const sampled = sampledIn || sampleCurve(curve, 16);
+        const hitsObs = curveHitsAny(sampled, obsRects);
+        const hitsSelf = curveHitsAny(sampled, selfRects);
+        const mid = pointAtFrac(sampled, 0.5);
+        if (!hitsObs && !hitsSelf) {
+          const dirPen = side === -1 ? (reverse ? 90 : 6) : 0;
+          const topPen = sampled.bbox.y0 < 16 ? (16 - sampled.bbox.y0) * 1.4 : 0;
+          const crowd = crowdingPenalty(mid);
+          const score = sampled.totalLen + kindPenalty + dirPen + topPen + crowd;
+          if (!best || score < best.score) best = { curve, sampled, mid, score };
+          return crowd === 0 ? 2 : 1;
+        }
+        if (!best) {
+          const hits = curveHitCount(sampled, obsRects) + curveHitCount(sampled, selfRects);
+          if (!leastBad || hits < leastBad.hits || (hits === leastBad.hits && sampled.totalLen < leastBad.sampled.totalLen)) {
+            leastBad = { curve, sampled, mid, hits };
+          }
+        }
+        return 0;
+      };
+
+      const laneBoost = lane * 14;
+      const minArch = baseBend + Math.min(24, dist * 0.035);
+      for (const side of [1, -1]) {
+        const ext = side === 1 ? maxPos : maxNeg;
+        const qVals = [minArch, 48, 68, 92, 120, 154, 194, 240, 296, 360, 440];
+        if (ext > 0) qVals.push(ext * 1.6 + 24, ext * 2.1 + 36, ext * 2.6 + 48);
+        let qHits = 0;
+        for (const bVal of sortedUnique(qVals.map((v) => Math.max(minArch, v + laneBoost)))) {
+          const res = consider(evalQuad(bVal, side), side, 0);
+          if (res === 2) break;
+          if (res === 1 && ++qHits >= 2) break;
+        }
+        const cVals = [42, 58, 76, 98, 124, 156, 194, 240, 296, 360];
+        if (ext > 0) cVals.push(ext + 18, ext * 1.25 + 26, ext * 1.55 + 36);
+        let cHits = 0;
+        for (const hVal of sortedUnique(cVals.map((v) => Math.max(minArch, v + laneBoost)))) {
+          const r1 = consider(evalCubic(hVal, side, 0.22), side, 8);
+          let r2 = 0;
+          if (dist > 360 && r1 !== 2) r2 = consider(evalCubic(hVal, side, 0.14), side, 12);
+          if (r1 === 2 || r2 === 2) break;
+          if ((r1 === 1 || r2 === 1) && ++cHits >= 2) break;
+        }
+      }
+
+      if (!best || best.sampled.totalLen > dist * 1.45) {
+        const routed = routeViaWaypoints(a, b, obsBoxes, obsRects, selfRects, padX, padY);
+        if (routed) consider(routed.curve, 1, 24, routed.sampled);
+      }
+
+      if (!best && !leastBad) {
+        leastBad = { curve: defCurve, sampled: defSample, mid: pointAtFrac(defSample, 0.5), hits: 999 };
+      }
+
+      return { best, leastBad };
+    };
+
+    const primary = search(M_PAD_X, M_PAD_Y);
+    if (primary.best) return primary.best;
+    const tight = search(5, 6);
+    if (tight.best) return tight.best;
+    return tight.leastBad || primary.leastBad;
+  }
+
+  function pickBadgePos(sampled, badgeW, allNodeRects, usedBadges) {
+    const fracs = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74];
+    let best = null;
+    for (const frac of fracs) {
+      const pt = pointAtFrac(sampled, frac);
+      const r = { x0: pt.x - badgeW / 2 - 2, y0: pt.y - 9.5, x1: pt.x + badgeW / 2 + 2, y1: pt.y + 9.5 };
+      let cost = Math.abs(frac - 0.5) * 6;
+      for (let i = 0; i < allNodeRects.length; i += 1) if (rectsOverlap(r, allNodeRects[i])) cost += 1000;
+      for (let i = 0; i < usedBadges.length; i += 1) if (rectsOverlap(r, usedBadges[i])) cost += 20;
+      if (!best || cost < best.cost) best = { pt, r, cost };
+      if (cost === 0) break;
+    }
+    usedBadges.push(best.r);
+    return best.pt;
   }
 
   function layoutMentions(focal, workers) {
@@ -797,7 +1283,63 @@
     const drawn = [...edgeMap.values()].filter((e) => e.type === "all" || keepType(e.type));
     const dense = drawn.length > 14;
 
-    const canvas = buildCanvas(lay.vbW, lay.vbH, "Mentions network: who messaged whom", zoomUi);
+    const allBoxes = [];
+    for (const [name, n] of lay.pos) {
+      n.topExtra = (broadcastsBy.get(name) || 0) > 0 ? 12 : 0;
+      allBoxes.push(n);
+    }
+    const allNodeRects = allBoxes.map((b) => boxRect(b, 2, 2, b.topExtra));
+
+    const pairTypes = new Map();
+    for (const e of drawn) {
+      const k = `${e.from}\u0000${e.to}`;
+      pairTypes.set(k, [...(pairTypes.get(k) || []), e.type]);
+    }
+
+    // Route edges before building the canvas so curves curving around boxes never clip at the viewBox edge.
+    const usedMids = [];
+    const usedBadges = [];
+    let minX = M_CANVAS_PAD;
+    let minY = M_CANVAS_PAD;
+    let maxX = lay.vbW - M_CANVAS_PAD;
+    let maxY = lay.vbH - M_CANVAS_PAD;
+    const routed = [];
+    for (const e of drawn) {
+      const a = lay.pos.get(e.from);
+      const b = lay.pos.get(e.to);
+      const reverse = pairTypes.has(`${e.to}\u0000${e.from}`);
+      const lane = (pairTypes.get(`${e.from}\u0000${e.to}`) || []).indexOf(e.type);
+      const baseBend = (reverse ? 26 : 16) + lane * 14;
+      const route = routeMentionEdge(a, b, allBoxes, { baseBend, reverse, lane, usedMids, isAll: e.type === "all" });
+      usedMids.push(route.mid);
+      const { bbox } = route.sampled;
+      if (bbox.x0 < minX) minX = bbox.x0;
+      if (bbox.y0 < minY) minY = bbox.y0;
+      if (bbox.x1 > maxX) maxX = bbox.x1;
+      if (bbox.y1 > maxY) maxY = bbox.y1;
+      const isAll = e.type === "all";
+      let badge = null;
+      if (!isAll && (dense ? e.count >= 2 : e.count >= 1)) {
+        const txt = String(e.count);
+        const w = 10 + txt.length * 6.2;
+        const pt = pickBadgePos(route.sampled, w, allNodeRects, usedBadges);
+        if (pt.x - w / 2 < minX) minX = pt.x - w / 2;
+        if (pt.y - 8 < minY) minY = pt.y - 8;
+        if (pt.x + w / 2 > maxX) maxX = pt.x + w / 2;
+        if (pt.y + 8 > maxY) maxY = pt.y + 8;
+        badge = { txt, w, pt };
+      }
+      routed.push({ e, route, badge });
+    }
+    const shiftX = minX < M_CANVAS_PAD ? M_CANVAS_PAD - minX : 0;
+    const shiftY = minY < M_CANVAS_PAD ? M_CANVAS_PAD - minY : 0;
+    const vbW = Math.max(lay.vbW, maxX + shiftX + M_CANVAS_PAD);
+    const vbH = Math.max(lay.vbH, maxY + shiftY + M_CANVAS_PAD);
+    if (shiftX || shiftY) {
+      for (const n of lay.pos.values()) { n.x += shiftX; n.y += shiftY; }
+    }
+
+    const canvas = buildCanvas(vbW, vbH, "Mentions network: who messaged whom", zoomUi);
     const { defs, viewport } = canvas;
     const TYPE_COLOR = { direct: C.mention, done: C.done, blocked: C.blocked, all: C.all };
     for (const [k, col] of Object.entries(TYPE_COLOR)) addMarker(defs, `pg-m-arr-${k}`, col, 8);
@@ -805,25 +1347,8 @@
     const edgesG = s("g", { class: "m-edges" });
     const badgesG = s("g", { class: "m-badges" });
     const edges = [];
-    const pairTypes = new Map();
-    for (const e of drawn) {
-      const k = `${e.from}\u0000${e.to}`;
-      pairTypes.set(k, [...(pairTypes.get(k) || []), e.type]);
-    }
-    for (const e of drawn) {
-      const a = lay.pos.get(e.from);
-      const b = lay.pos.get(e.to);
-      const reverse = pairTypes.has(`${e.to}\u0000${e.from}`);
-      const lane = (pairTypes.get(`${e.from}\u0000${e.to}`) || []).indexOf(e.type);
-      const bend = (reverse ? 26 : 16) + lane * 12;
-      const p1 = rectAnchor(a, b.x, b.y, 2);
-      const p2 = rectAnchor(b, a.x, a.y, 4);
-      const dx = p2.x - p1.x;
-      const dy = p2.y - p1.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const mx = (p1.x + p2.x) / 2 - (dy / dist) * bend;
-      const my = (p1.y + p2.y) / 2 + (dx / dist) * bend;
-      const d = `M ${f1(p1.x)} ${f1(p1.y)} Q ${f1(mx)} ${f1(my)} ${f1(p2.x)} ${f1(p2.y)}`;
+    for (const { e, route, badge } of routed) {
+      const d = curveToPath(route.curve, shiftX, shiftY);
       const isAll = e.type === "all";
       const g = s("g", { class: `pg-edge m-edge-group is-${e.type}` });
       const path = s("path", {
@@ -837,15 +1362,13 @@
       g.appendChild(path);
       edgesG.appendChild(g);
       const els = [path];
-      if (!isAll && (dense ? e.count >= 2 : e.count >= 1)) {
-        const lx = 0.25 * p1.x + 0.5 * mx + 0.25 * p2.x;
-        const ly = 0.25 * p1.y + 0.5 * my + 0.25 * p2.y;
-        const txt = String(e.count);
-        const w = 10 + txt.length * 6.2;
+      if (badge) {
+        const lx = badge.pt.x + shiftX;
+        const ly = badge.pt.y + shiftY;
         const bg = s("g", { class: "m-edge-badge" });
         bg.append(
-          s("rect", { class: "m-edge-bg", x: f1(lx - w / 2), y: f1(ly - 7.5), width: f1(w), height: 15, rx: 6, fill: C.sub, stroke: TYPE_COLOR[e.type], "stroke-opacity": 0.45 }),
-          s("text", { class: "m-edge-count", x: f1(lx), y: f1(ly + 3.5), "text-anchor": "middle", fill: C.soft, "font-family": MONO, "font-size": 10 }, txt),
+          s("rect", { class: "m-edge-bg", x: f1(lx - badge.w / 2), y: f1(ly - 7.5), width: f1(badge.w), height: 15, rx: 6, fill: C.sub, stroke: TYPE_COLOR[e.type], "stroke-opacity": 0.45 }),
+          s("text", { class: "m-edge-count", x: f1(lx), y: f1(ly + 3.5), "text-anchor": "middle", fill: C.soft, "font-family": MONO, "font-size": 10 }, badge.txt),
         );
         badgesG.appendChild(bg);
         edges.push({ a: e.from, b: e.to, g, els, badge: bg });
