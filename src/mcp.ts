@@ -1,3 +1,5 @@
+import { revisionsSchema, checkpointSchema, context, evidenceSchema, report, usageSchema } from "./coordination.js";
+import { dispatch } from "./dispatch.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -6,7 +8,7 @@ import { z } from "zod";
 import { PackHubClient, PackHubError, ensureHubRunning, type EnsureHubOptions } from "./client.js";
 import { HUB_VERSION } from "./hub.js";
 import {
-  countUnread, getActiveBlockers, getOpenProposals, getOwnershipMap, getRecentDecisions, getTaskBoardSummary,
+  PackStoreError, SESSION_ID_RE, countUnread, getActiveBlockers, getOpenProposals, getOwnershipMap, getRecentDecisions, getTaskBoardSummary,
   toCompactPost,
 } from "./store.js";
 import type {
@@ -14,7 +16,7 @@ import type {
   UpdateTaskInput, WakeTarget,
 } from "./types.js";
 
-const sessionIdField = z.string().optional().describe("Session ID. Defaults to the active session.");
+const sessionIdField = z.string().trim().regex(SESSION_ID_RE).refine(id => id !== "active", "Use the explicit session ID").describe("Session ID returned by pack_session create or list.");
 const memberStateSchema = z.enum(["working", "waiting", "done", "dismissed"]);
 const postKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "proposal", "review"]);
 const postPrioritySchema = z.enum(["normal", "high", "urgent"]);
@@ -42,6 +44,7 @@ const planThreadSchema = z.object({
 
 const spawnedByField = z.string().optional().describe("Roster name of the member whose delegate_task or subagent call started this thread. That member gets the final reply, so wakeup_hint never wakes it.");
 const joinFields = {
+  state: memberStateSchema.optional(),
   name: z.string().min(1).describe("Roster name (for example alpha, ui-lead, api-store, verifier)."),
   role: z.string().optional().describe('Role label (for example alpha, team-lead, author, scout, verifier). Avoid bare "lead"; Pack Board treats bare "lead" as alpha.'),
   provider: z.string().optional().describe("Model provider (for example claude, gemini, codex)."),
@@ -81,7 +84,7 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
   } catch (err) {
     // Keep unexpected errors opaque so stack traces and host paths never leak to callers.
     const body =
-      err instanceof PackHubError
+      err instanceof PackHubError || err instanceof PackStoreError
         ? { error: err.message, statusCode: err.statusCode }
         : err instanceof ToolInputError
           ? { error: err.message, statusCode: 400 }
@@ -155,7 +158,7 @@ function stripTasksList<T extends { tasks?: unknown }>(res: T): Omit<T, "tasks">
   return rest;
 }
 
-function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: string): string | undefined {
+function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: string, reviewers: string[] = []): string | undefined {
   if (wakeTargets.length === 0) return undefined;
 
   const withThread = wakeTargets.filter((t): t is WakeTarget & { threadId: string } => Boolean(t.threadId?.trim()));
@@ -164,6 +167,10 @@ function buildWakeupHint(post: Post, wakeTargets: WakeTarget[], sessionId?: stri
   const lines: string[] = [];
 
   for (const t of withThread) {
+    if (!t.starter && post.evidence?.verdict === "submit" && reviewers.some(name => name.toLowerCase() === t.name.toLowerCase())) {
+      lines.push(`- @${t.name}: lead coordinates fresh review of #${post.seq}. Do not wake an old reviewer.`);
+      continue;
+    }
     if (t.starter) {
       lines.push(`- @${t.name} (started you; gets your final reply, so do not wake it)`);
       continue;
@@ -196,10 +203,10 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
     {
       title: "Manage pack session",
       description:
-        "Create, list, inspect, retitle, update the plan of, or close a Pack session. Returns boardUrl. When creating a session, alpha should open boardUrl with preview_open.",
+        "Create, list, inspect, retitle, update the plan of, close or reopen a Pack session. Returns boardUrl. Pass the returned ID to every session operation.",
       inputSchema: z.object({
-        action: z.enum(["create", "list", "get", "title", "plan", "close"]).describe("Session action."),
-        sessionId: sessionIdField,
+        action: z.enum(["create", "list", "get", "title", "plan", "close", "reopen"]).describe("Session action."),
+        sessionId: sessionIdField.optional(),
         title: z.string().optional().describe("Short session title."),
         goalTitle: z.string().optional().describe("Goal heading shown on the Pack Board."),
         goalLine: z.string().optional().describe("One-line goal summary."),
@@ -222,18 +229,23 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           return {
             ...res,
             previewTarget,
-            note: `Session "${res.session.title}" (${res.session.id}) is active. Print ${res.boardUrl} on its own line in your reply, and open the board with preview_open({ target: ${JSON.stringify(previewTarget)} }).`,
+            note: `Session "${res.session.title}" (${res.session.id}) is active. Use this ID in every call. Share ${res.boardUrl}. When requested, open the board with preview_open({ target: ${JSON.stringify(previewTarget)} }).`,
           };
         }
         if (args.action === "list") {
           const res = await hubClient.listSessions();
           return { ...res, boardUrl: await hubClient.getBoardUrl(res.activeSessionId ?? undefined) };
         }
+        if (!args.sessionId) throw new ToolInputError("Provide sessionId");
         if (args.action === "get") return hubClient.getSession(args.sessionId);
         if (args.action === "title") {
           const title = args.title?.trim();
           if (!title) throw new ToolInputError('A non-empty "title" is required for action "title".');
           const { session } = await hubClient.updateSession(args.sessionId, { title });
+          return { session, boardUrl: await hubClient.getBoardUrl(session.id) };
+        }
+        if (args.action === "reopen") {
+          const { session } = await hubClient.updateSession(args.sessionId, { status: "active" });
           return { session, boardUrl: await hubClient.getBoardUrl(session.id) };
         }
         const patch = args.action === "close"
@@ -361,6 +373,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         text: z.string().min(1).describe("Message text. Supports @name, @all, @#channel, [done]/[blocked]/[stall]/[decision]/[review], and Screenshot lines."),
         channel: z.string().optional().describe('Target channel. Defaults to "main".'),
         kind: postKindSchema.optional().describe("Explicit post kind. Auto-detected from text when omitted."),
+        usage: usageSchema.optional(),
         screenshot: z.object({ path: z.string().min(1), caption: z.string().optional() }).strict().optional().describe("Optional screenshot attachment."),
         replyTo: z.number().int().positive().optional().describe("Sequence number of an earlier post being replied to or resolved."),
         files: z.array(z.string().min(1)).optional().describe("Files created or modified in this update."),
@@ -378,7 +391,7 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
           ...rest,
           screenshot: screenshot ? { path: screenshot.path, caption: screenshot.caption ?? "" } : undefined,
         });
-        const hint = buildWakeupHint(res.post, res.wakeTargets, sessionId);
+        const hint = buildWakeupHint(res.post, res.wakeTargets, sessionId, res.updatedTask?.reviewers);
         // The poster already holds its text and metadata; return only what it did not send.
         return {
           post: { seq: res.post.seq, kind: res.post.kind, channel: res.post.channel, ...(res.post.screenshot ? { screenshot: res.post.screenshot } : {}) },
@@ -401,10 +414,11 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
       inputSchema: z.object({
         sessionId: sessionIdField,
         since: z.number().int().min(0).optional().describe("Return messages with seq greater than this value."),
+        advanceRead: z.boolean().optional().describe("Filtered lookups preserve unread posts by default. True explicitly acknowledges through the last result. Sequence lookups never advance."),
         seqs: z.array(z.number().int().positive()).optional().describe("Return only messages with these sequence numbers. Does not advance lastReadSeq."),
         channel: z.string().optional().describe('Filter to one channel name. With agent set, the default is that member\'s subscribed channels plus posts that name or wake them; pass "all" for every channel.'),
         limit: z.number().int().positive().optional().describe("Maximum number of messages to return."),
-        agent: z.string().optional().describe("Reader roster name. Advances that member's lastReadSeq."),
+        agent: z.string().optional().describe("Reader roster name. Ordinary catch-up reads advance lastReadSeq."),
         unreadOnly: z.boolean().optional().describe("When agent is set and since is omitted, return only posts with seq greater than member.lastReadSeq."),
         mentionsOnly: z.boolean().optional().describe("Return only posts mentioning agent, @all, or a subscribed @#channel."),
         kind: postKindSchema.optional().describe("Filter posts by kind."),
@@ -584,6 +598,57 @@ export function createPackMcpServer(client?: PackHubClient): McpServer {
         return stripTasksList(await hubClient.updateTask(args.sessionId, targetId, patch));
       }),
   );
+
+  const scoped = z.object({ sessionId: sessionIdField }).strict();
+  const assignment = scoped.extend({ agent: z.string().trim().min(1), taskId: z.string().trim().min(1) });
+  server.registerTool("pack_context", {
+    description: "Read assigned tasks, relevant decisions, artifacts, tools and checkpoint without advancing the cursor.",
+    inputSchema: assignment.partial({ taskId: true }),
+  }, ({ sessionId, agent, taskId }) => runTool(async () => context((await hubClient.getSession(sessionId)).session, agent, taskId)));
+
+  server.registerTool("pack_dispatch", {
+    description: "Validate one assignment and generate its brief. Register waiting members first. This does not spawn a thread.",
+    inputSchema: assignment.extend({ check: z.string().trim().min(1) }),
+  }, ({ sessionId, agent, taskId, check }) => runTool(async () =>
+    dispatch((await hubClient.getSession(sessionId)).session, agent, taskId, check)));
+
+  server.registerTool("pack_handoff", {
+    description: "Submit a revision, approve it, request changes or complete an unreviewed task. Reviews must reply to the current submission.",
+    inputSchema: assignment.extend({
+      text: z.string().trim().min(1), evidence: evidenceSchema, usage: usageSchema.optional(),
+      channel: z.string().optional(), replyTo: z.number().int().positive().optional(),
+      files: z.array(z.string()).optional(), contracts: z.array(z.string()).optional(),
+    }),
+  }, ({ sessionId, ...args }) => runTool(async () => {
+    const res = await hubClient.createPost(sessionId, { ...args, checks: args.evidence.results.map(r => (r.passed ? "PASS " : "FAIL ") + r.command) });
+    return { ...res, wakeup_hint: buildWakeupHint(res.post, res.wakeTargets, sessionId, res.updatedTask?.reviewers) };
+  }));
+
+  server.registerTool("pack_checkpoint", {
+    description: "Save a recovery summary at the current head, or load it by omitting checkpoint. Include any continuing budgets.",
+    inputSchema: scoped.extend({ checkpoint: checkpointSchema.optional() }),
+  }, ({ sessionId, checkpoint }) => runTool(async () => {
+    const { session } = checkpoint ? await hubClient.updateSession(sessionId, { checkpoint }) : await hubClient.getSession(sessionId);
+    return { sessionId, head: session.head, checkpoint: session.checkpoint, plan: session.plan };
+  }));
+
+  server.registerTool("pack_reconcile", {
+    description: "Inspect outstanding notifications, idle members, dependency paths, review queue and reported usage. Supply observed failed thread IDs when known.",
+    inputSchema: scoped.extend({ failedThreadIds: z.array(z.string().min(1)).optional() }),
+  }, ({ sessionId, failedThreadIds }) => runTool(async () => {
+    const { session } = await hubClient.getSession(sessionId);
+    const failed = Object.values(session.members).filter(m => m.threadId && failedThreadIds?.includes(m.threadId)).map(m => m.name);
+    return { ...report(session), failed };
+  }));
+
+  server.registerTool("pack_verify", {
+    description: "Check closure requirements. Supplying observed revisions reopens cards whose submitted revision differs.",
+    inputSchema: scoped.extend({ revisions: revisionsSchema.optional() }),
+  }, ({ sessionId, revisions }) => runTool(async () => {
+    const { session } = revisions?.length ? await hubClient.updateSession(sessionId, { revisions }) : await hubClient.getSession(sessionId);
+    const { issues, warnings, head } = report(session);
+    return { sessionId, head, issues, warnings, readyToClose: !issues.length };
+  }));
 
   return server;
 }

@@ -236,7 +236,7 @@ export class PackHubClient {
         ...(opts.excludeKinds?.length ? { excludeKinds: opts.excludeKinds } : {}),
         ...(opts.taskId?.trim() ? { taskId: opts.taskId.trim() } : {}),
         ...(opts.digest !== undefined ? { digest: opts.digest } : {}),
-        advanceRead: true,
+        advanceRead: opts.advanceRead,
       });
     }
     const params = new URLSearchParams();

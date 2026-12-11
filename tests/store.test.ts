@@ -407,8 +407,8 @@ describe("PackStore & security sanitization", () => {
       channel: "ui",
     });
 
-    // Post 4 is on #ui, which builder is not subscribed to, so it is outside builder's board.
-    expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(0);
+    // Posting does not acknowledge the earlier main-channel message.
+    expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(1);
 
     const uiOnly = store.readPosts(session.id, { channel: "ui" });
     expect(uiOnly.posts.map((p) => p.seq)).toEqual([2, 4]);
@@ -424,6 +424,8 @@ describe("PackStore & security sanitization", () => {
     expect(sinceOneLimitTwo.posts.map((p) => p.seq)).toEqual([2, 3]);
 
     store.readPosts(session.id, { since: 3, agent: "builder" });
+    expect(store.getSession(session.id).members.builder.lastReadSeq).toBe(0);
+    store.readPosts(session.id, { agent: "builder", unreadOnly: true });
     expect(store.getSession(session.id).members.builder.lastReadSeq).toBe(4);
     expect(store.getUnreadCount(store.getSession(session.id), "builder")).toBe(0);
   });
@@ -625,7 +627,7 @@ describe("PackStore & security sanitization", () => {
     const reloaded = store.getSession(session.id);
     expect(reloaded.members.builder.state).toBe("done");
     expect(reloaded.members.builder.lastPostSeq).toBe(2);
-    expect(reloaded.members.builder.lastReadSeq).toBe(2);
+    expect(reloaded.members.builder.lastReadSeq).toBe(0);
 
     // Atomic nextState -> waiting
     const p3 = store.createPost(session.id, {
@@ -1329,11 +1331,11 @@ describe("PackStore & security sanitization", () => {
     expect(emptyRead.posts).toEqual([]);
     expect(store.getSession(session.id).members.reader.lastReadSeq).toBe(0);
 
-    // Non-empty task-filtered read advances only up to the last returned post
+    // A task lookup must leave unrelated messages unread
     store.createPost(session.id, { agent: "alpha", text: "Post 4 unrelated" });
     const t1Read = store.readPosts(session.id, { taskId: "t1", agent: "reader" });
     expect(t1Read.posts.map((p) => p.seq)).toEqual([2, 3]);
-    expect(store.getSession(session.id).members.reader.lastReadSeq).toBe(3);
+    expect(store.getSession(session.id).members.reader.lastReadSeq).toBe(0);
   });
 
   it("returns linked compact posts, deduped artifacts, task-scoped activeBlockers on getTask, and reviewer/member/postCountsById on listTasks", () => {
@@ -1474,21 +1476,16 @@ describe("PackStore & security sanitization", () => {
       { name: "alpha", reason: "blocker on T1" },
     ]);
 
-    // 4. taskStatus: "done" with unblockedTasks auto-wakes downstream assignees (never sender alice)
+    // 4. A legacy status alone cannot release a reviewed dependency.
     const donePost = store.createPost(session.id, {
       agent: "alice",
       text: "[done] T1 shipped",
       taskId: "T1",
       taskStatus: "done",
     });
-    expect(donePost.unblockedTasks?.map((t) => t.id)).toEqual(["T2"]);
-    expect(donePost.wakeTargets).toEqual([
-      expect.objectContaining({
-        name: "downstream",
-        threadId: "t-down",
-        reason: "unblocked task T2 (T1 done)",
-      }),
-    ]);
+    expect(donePost.unblockedTasks).toBeUndefined();
+    expect(donePost.wakeTargets).toEqual([]);
+    expect(store.getTask(session.id, "T2").unresolvedDeps).toEqual(["T1"]);
 
     // 5. review + taskStatus: "done" skips waking assignees (only wakes unblocked downstream)
     store.batchCreateTasks(session.id, {
@@ -1497,7 +1494,12 @@ describe("PackStore & security sanitization", () => {
         { id: "T4", title: "After T3", assignees: ["downstream"], blockedBy: ["T3"] },
       ],
     });
+    const evidence = { revision: "v1", acceptanceCriteria: ["Ready"], results: [{ command: "test", passed: true }] };
+    const submitted = store.createPost(session.id, {
+      agent: "alice", taskId: "T3", text: "Ready", evidence: { ...evidence, verdict: "submit" },
+    });
     const approvedDone = store.createPost(session.id, {
+      replyTo: submitted.post.seq, evidence: { ...evidence, verdict: "approve" },
       agent: "rev1",
       text: "[approved] Clean",
       kind: "review",

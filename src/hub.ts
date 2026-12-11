@@ -1,3 +1,4 @@
+import { revisionsSchema, checkpointSchema, evidenceSchema, usageSchema, report } from "./coordination.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -23,7 +24,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "Content-Security-Policy":
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* app: t3code:",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* app: t3code:",
 };
 const STATIC_ASSETS: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -50,6 +51,7 @@ const CreateSessionSchema = z.object({
   tasks: TasksSchema.optional(), threads: z.array(PlanThreadSchema).optional(), plan: SessionPlanSchema.optional(), setActive: z.boolean().optional(),
 }).strict();
 const UpdateSessionSchema = CreateSessionSchema.omit({ id: true }).extend({
+  checkpoint: checkpointSchema.optional(), revisions: revisionsSchema.optional(),
   status: z.enum(["active", "closed"]).optional(),
 }).strict();
 const JoinMemberSchema = z.object({
@@ -101,6 +103,7 @@ const UpdateTaskSchema = z.object({
 }).strict();
 const PostKindSchema = z.enum(["brief", "message", "done", "blocker", "stall", "user", "decision", "proposal", "review"]);
 const CreatePostSchema = z.object({
+  evidence: evidenceSchema.optional(), usage: usageSchema.optional(),
   agent: z.string().min(1), text: z.string().min(1), channel: z.string().optional(),
   kind: PostKindSchema.optional(),
   screenshot: z.object({ path: z.string(), caption: z.string() }).strict().optional(),
@@ -343,6 +346,9 @@ export async function startHubServer(opts: StartHubOptions = {}): Promise<HubSer
       }
 
       const sub = seg[3];
+      if (sub === "report" && seg.length === 4 && method === "GET") {
+        return sendJson(res, 200, report(store.getSession(rawId)));
+      }
       if (sub === "members" && seg.length === 4 && method === "POST") {
         const body = await readBody(req, JoinMemberSchema);
         const sessionId = store.resolveSessionId(rawId);

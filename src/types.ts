@@ -1,3 +1,13 @@
+import type { z } from "zod";
+import type { evidenceSchema, checkpointSchema, usageSchema } from "./coordination.js";
+
+interface PostDetails {
+  evidence?: z.infer<typeof evidenceSchema>;
+  usage?: z.infer<typeof usageSchema>;
+  model?: string;
+  role?: string;
+}
+
 export type MemberState = "working" | "waiting" | "done" | "dismissed";
 export type SessionStatus = "active" | "closed";
 export type PostKind = "brief" | "message" | "done" | "blocker" | "stall" | "user" | "decision" | "proposal" | "review";
@@ -42,7 +52,7 @@ export interface Member {
 
 export interface PostScreenshot { path: string; caption: string; }
 
-export interface Post {
+export interface Post extends PostDetails {
   seq: number;
   agent: string;
   channel: string;
@@ -63,7 +73,7 @@ export interface Post {
   taskStatus?: TaskStatus;
 }
 
-export interface CompactPost {
+export interface CompactPost extends PostDetails {
   seq: number;
   agent: string;
   channel: string;
@@ -84,6 +94,9 @@ export interface CompactPost {
 }
 
 export interface TaskCard {
+  revision?: string;
+  submission?: number;
+  verified?: number;
   id: string;
   title: string;
   description?: string;
@@ -201,6 +214,7 @@ export interface SessionPlan {
 }
 
 export interface Session {
+  checkpoint?: z.infer<typeof checkpointSchema>;
   id: string;
   title: string;
   status: SessionStatus;
@@ -257,7 +271,7 @@ export interface CreateSessionInput extends Partial<Omit<SessionPlan, "updatedAt
   plan?: SessionPlan;
   setActive?: boolean;
 }
-export type UpdateSessionInput = Omit<CreateSessionInput, "id"> & { status?: SessionStatus };
+export type UpdateSessionInput = Omit<CreateSessionInput, "id"> & { status?: SessionStatus; checkpoint?: Session["checkpoint"]; revisions?: Array<{ taskId: string; revision: string }> };
 export type UpdateMemberInput = Partial<
   Pick<Member, "role" | "provider" | "model" | "threadId" | "threadLink" | "workspace" | "brief" | "owns" | "reportsTo" | "spawnedBy" | "state" | "channels" | "lastReadSeq">
 >;
@@ -269,7 +283,7 @@ export interface JoinMemberResult {
   boardUrl?: string;
   ownershipConflicts?: OwnershipConflict[];
 }
-export interface CreatePostInput {
+export interface CreatePostInput extends Pick<PostDetails, "usage" | "evidence"> {
   agent: string;
   text: string;
   channel?: string;

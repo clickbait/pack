@@ -1,3 +1,4 @@
+import { recordEvidence, report } from "./coordination.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,7 +17,7 @@ import type {
 export const DEFAULT_CHANNEL = "main";
 export const DEFAULT_LEAD = "alpha";
 
-const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const THREAD_LINK_RE = /^(?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+$/;
 const MD_THREAD_LINK_RE = /^\[[^\]]*\]\(((?:t3-thread:\/\/v2|t3code:\/\/threads)\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9:._-]|%[0-9A-Fa-f]{2})+)\)$/;
@@ -236,13 +237,40 @@ function validateTaskDag(tasks: TaskCard[]): void {
   }
 }
 
+export function isComplete(card: TaskCard): boolean {
+  return card.status === "done" && (!(card.reviewers?.length || card.revision) || !!card.verified);
+}
+
+// Invalidate the whole dependent chain before another worker can act on stale approvals.
+function invalidateDependents(session: Session, root: TaskCard, ts: string): void {
+  const children = new Map<string, TaskCard[]>();
+  for (const card of getSessionTasks(session)) {
+    for (const id of card.blockedBy ?? []) {
+      const list = children.get(id) ?? [];
+      list.push(card);
+      children.set(id, list);
+    }
+  }
+  const changed = new Set([root.id]);
+  for (const id of changed) {
+    for (const child of children.get(id) ?? []) {
+      changed.add(child.id);
+      if (child.status !== "done" && child.status !== "in_review") continue;
+      child.status = "todo";
+      child.updatedAt = ts;
+      delete child.verified;
+      delete child.submission;
+    }
+  }
+}
+
 export function getUnresolvedDeps(session: Session, task: TaskCard): string[] {
   if (!task.blockedBy?.length) return [];
   const byLower = new Map(getSessionTasks(session).map((t) => [t.id.toLowerCase(), t]));
   const unresolved: string[] = [];
   for (const dep of task.blockedBy) {
     const target = byLower.get(dep.toLowerCase());
-    if (target && target.status !== "done") unresolved.push(target.id);
+    if (target && !isComplete(target)) unresolved.push(target.id);
   }
   return unresolved;
 }
@@ -301,6 +329,8 @@ export function getTaskPostCounts(session: Session): Record<string, number> {
 
 export function toCompactPost(p: Post): CompactPost {
   return {
+    ...(p.evidence ? { evidence: p.evidence } : {}),
+    ...(p.usage ? { usage: p.usage } : {}),
     seq: p.seq, agent: p.agent, channel: p.channel, kind: p.kind, text: p.text, time: p.time,
     ...(p.replyTo !== undefined ? { replyTo: p.replyTo } : {}),
     ...(p.priority !== undefined ? { priority: p.priority } : {}),
@@ -457,20 +487,20 @@ export function memberProtocol(session: Session, m: Member): string | undefined 
   ];
   const steps = isLead ? [
     `1. Later wakeups: pack_read({ sessionId: ${sid}, agent: ${name}, unreadOnly: true }). Look up a cited post with pack_read({ sessionId: ${sid}, seqs: [<seq>] }).`,
-    "2. Spawn sub-workers with orchestrator_capabilities and delegate_task. They must not spawn further workers. Give each a complete brief: goal, known context, ownership, done criteria, check command, and Reviewer.",
-    `3. Register them in one call: pack_join({ sessionId: ${sid}, members: [{ name, role, provider, model, workspace, owns, channels: [${JSON.stringify(ch)}], reportsTo: ${name}, spawnedBy: ${name}, postedBy: ${name}, brief: "<1 line>", postBrief: false }, ...] }), then record every threadId and threadLink with one pack_status({ action: "set_state", members: [...] }). Keep owns disjoint inside your fence.`,
+    "2. Only when authorized by the parent and runtime, spawn sub-workers with orchestrator_capabilities and delegate_task. They must not spawn further workers. Give each a complete brief: goal, known context, ownership, done criteria, check command, and Reviewer.",
+    `3. Register them in one call: pack_join({ sessionId: ${sid}, members: [{ name, role, provider, model, workspace, owns, channels: [${JSON.stringify(ch)}], reportsTo: ${name}, spawnedBy: ${name}, postedBy: ${name}, brief: "<1 line>", postBrief: false }, ...] }), then record every threadId and threadLink with one pack_status({ sessionId: ${sid}, action: "set_state", members: [...] }). Keep owns disjoint inside your fence.`,
     `4. Sub-workers post in #${ch} and report to @${m.name}. Reviews and fixes stay in #${ch}.`,
     `5. Verify the integrated result, mark finished sub-workers done or dismissed, then post one rollup on #main: "@${lead} [done] <summary>" with files, checks, contracts, nextState: "waiting".`,
     `6. Post @${lead} [blocked] on #main only for cross-team dependencies or scope decisions.`,
-    `7. After posting, run the t3_thread_send lines in wakeup_hint${reply}. Your final reply is one line that points at your rollup #seq. Never poll pack_read.`,
+    `7. Follow runtime rules. Return review requests to the lead for fresh delegation. For other handoffs use permitted t3_thread_send lines in wakeup_hint${reply}. Your final reply is one line that points at your rollup #seq. Never poll pack_read.`,
   ] : [
     `1. Later wakeups: pack_read({ sessionId: ${sid}, agent: ${name}, unreadOnly: true }). Look up a cited post with pack_read({ sessionId: ${sid}, seqs: [<seq>] }).`,
     "2. A post holds the result, the evidence, and any open question. No greetings or acknowledgements. Cite posts as #<seq>, pass replyTo when answering, and wrap literal `@all` or `@name` text in backticks.",
     `3. Ask a peer directly when a contract or file owner can answer. Do not spawn subagents. When reviewing, if any item needs a scope decision or changes what the user will see, address the whole review to @${lead} and not to the author.`,
-    `4. Hand off for review on #${ch}: pack_post({ sessionId: ${sid}, agent: ${name}, channel: ${JSON.stringify(ch)}, text: "@<Reviewer> [done] <summary>", files, checks, replyTo, nextState: "waiting" }). On a card add taskId and taskStatus: "in_review". Fix every [changes-requested] item and hand off again until [approved]. With no Reviewer, address @${lead} and pass nextState: "done".`,
+    `4. On a card use pack_handoff with sessionId: ${sid}, agent: ${name}, taskId, files, text and evidence {revision, acceptanceCriteria, results: [{command, passed}], verdict}. Submit for review with verdict "submit", or "complete" without review. Reviewers cite the submission in replyTo, verify its revision and criteria, then "approve" or request "changes" with blocking findings. Without a card, post your result to @${lead}.`,
     `5. If blocked: pack_post({ sessionId: ${sid}, agent: ${name}, channel: ${JSON.stringify(ch)}, text: "@${lead} [blocked] <exact blocker>", priority: "high", nextState: "waiting" }).`,
     "6. When named in a [proposal], reply once with replyTo, one option, what it costs to build, and its main risk.",
-    `7. After posting, run the t3_thread_send lines in wakeup_hint${reply}. Then end your turn with one line that points at your post #seq. Do not poll pack_read.`,
+    `7. Follow runtime rules. Return review requests to the lead for fresh delegation. For other handoffs use permitted t3_thread_send lines in wakeup_hint${reply}. Then end your turn with one line that points at your post #seq. Do not poll pack_read.`,
   ];
   return ["How to work", ...work, "", "Protocol", ...steps].join("\n");
 }
@@ -618,6 +648,10 @@ function applyMemberPatch(member: Member, patch: UpdateMemberInput, session?: Se
   if (patch.state !== undefined) {
     if (!MEMBER_STATES.has(patch.state)) throw new PackStoreError(`Invalid member state: "${String(patch.state)}"`, 400);
     member.state = patch.state;
+  }
+  if (member.threadId && patch.threadId !== undefined && patch.threadId !== member.threadId) {
+    delete member.briefed;
+    delete member.threadLink;
   }
   if (patch.threadLink !== undefined) member.threadLink = sanitizeThreadLink(patch.threadLink);
   for (const key of MEMBER_STRING_KEYS) if (patch[key] !== undefined) member[key] = patch[key];
@@ -809,7 +843,9 @@ export class PackStore {
     const senderKey = this.findMemberKey(session, agent);
     if (senderKey) {
       const s = session.members[senderKey];
-      s.lastPostSeq = seq; s.lastPostTime = ts; s.lastReadSeq = Math.max(s.lastReadSeq, seq); s.updatedAt = ts;
+      s.lastPostSeq = seq; s.lastPostTime = ts;
+      if (s.lastReadSeq === seq - 1) s.lastReadSeq = seq;
+      s.updatedAt = ts;
     }
     return { post, parsed };
   }
@@ -843,6 +879,12 @@ export class PackStore {
     return session;
   }
 
+  private editableSession(id?: string): Session {
+    const session = this.getSession(id);
+    if (session.status === "closed") throw new PackStoreError("Reopen the session before changing it", 409);
+    return session;
+  }
+
   createSession(input: CreateSessionInput = {}): Session {
     const ts = nowIso();
     const slug = (input.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28);
@@ -866,6 +908,27 @@ export class PackStore {
   updateSession(id: string | undefined, patch: UpdateSessionInput): Session {
     const session = this.getSession(id);
     const ts = nowIso();
+    if (session.status === "closed" && patch.status !== "active")
+      throw new PackStoreError("Reopen the session before changing it", 409);
+    for (const observed of patch.revisions ?? []) {
+      const card = this.findTask(session, observed.taskId);
+      if (!card) throw new PackStoreError("Task not found", 404);
+      if (card.revision === observed.revision) continue;
+      if (!card.revision) throw new PackStoreError("No submitted revision for " + card.id);
+      invalidateDependents(session, card, ts);
+      card.status = "in_progress";
+      card.updatedAt = ts;
+      delete card.verified;
+      delete card.submission;
+    }
+    if (patch.checkpoint) {
+      if (patch.checkpoint.head !== session.head) throw new PackStoreError("Stale checkpoint. Read the latest posts first.", 409);
+      session.checkpoint = patch.checkpoint;
+    }
+    if (patch.status === "closed") {
+      const { issues } = report(session);
+      if (issues.length) throw new PackStoreError("Cannot close: " + issues.slice(0, 8).join(", "), 409);
+    }
     if (patch.title !== undefined) {
       if (!patch.title.trim()) throw new PackStoreError("Session title cannot be empty", 400);
       session.title = patch.title.trim();
@@ -883,7 +946,7 @@ export class PackStore {
   }
 
   joinMember(sessionId: string | undefined, input: JoinMemberInput): JoinMemberResult {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const ts = nowIso();
     const name = normalizeMemberName(input.name);
     ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
@@ -914,7 +977,7 @@ export class PackStore {
   }
 
   updateMember(sessionId: string | undefined, name: string, patch: UpdateMemberInput): Member {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const key = this.findMemberKey(session, normalizeMemberName(name));
     if (!key) throw new PackStoreError(`Member not found: ${normalizeMemberName(name)}`, 404);
     const member = session.members[key];
@@ -941,7 +1004,7 @@ export class PackStore {
   }
 
   createPost(sessionId: string | undefined, input: CreatePostInput): CreatePostResult {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const ts = nowIso();
     if (!input.text?.trim()) throw new PackStoreError("Post text cannot be empty", 400);
     if (input.kind !== undefined && !POST_KINDS.has(input.kind)) throw new PackStoreError(`Invalid post kind: "${String(input.kind)}"`, 400);
@@ -974,6 +1037,27 @@ export class PackStore {
       files: input.files, checks: input.checks, contracts: input.contracts, priority: input.priority,
       taskId: linkedTask?.id, taskStatus: input.taskStatus,
     });
+    if (input.usage || input.evidence) {
+      const actor = senderKey ? session.members[senderKey] : undefined;
+      if (!actor) throw new PackStoreError("Register the member first");
+      post.role = actor.role;
+      post.model = actor.model;
+      post.usage = input.usage;
+    }
+    const wasComplete = linkedTask && isComplete(linkedTask);
+    if (input.evidence) {
+      if (!linkedTask) throw new PackStoreError("Handoffs require a card");
+      post.evidence = input.evidence;
+      const verdict = input.evidence.verdict;
+      post.kind = verdict === "approve" || verdict === "changes" ? "review" : "done";
+      post.taskStatus = verdict === "submit" ? "in_review" : verdict === "changes" ? "in_progress" : "done";
+      input = { ...input, taskStatus: post.taskStatus, nextState: "waiting" };
+      recordEvidence(session, linkedTask, post);
+    } else if (linkedTask?.revision && input.taskStatus) {
+      if (["done", "in_review"].includes(input.taskStatus)) throw new PackStoreError("Use pack_handoff for this card");
+      delete linkedTask.verified;
+      delete linkedTask.submission;
+    }
     let updatedMemberState: MemberState | undefined;
     if (input.nextState !== undefined && senderKey) {
       session.members[senderKey].state = input.nextState;
@@ -982,11 +1066,11 @@ export class PackStore {
     }
     let unblockedTasks: TaskCard[] = [];
     if (linkedTask) {
-      const prevStatus = linkedTask.status;
+      if (wasComplete && input.taskStatus) invalidateDependents(session, linkedTask, ts);
       linkedTask.lastPostSeq = post.seq;
       linkedTask.updatedAt = ts;
       if (input.taskStatus !== undefined) linkedTask.status = input.taskStatus;
-      if (prevStatus !== "done" && linkedTask.status === "done") {
+      if (!wasComplete && isComplete(linkedTask)) {
         unblockedTasks = findNewlyUnblockedTasks(session, linkedTask.id);
       }
     }
@@ -1064,7 +1148,12 @@ export class PackStore {
     const effectiveSince = explicitSince !== undefined ? explicitSince : (opts.unreadOnly && reader ? reader.lastReadSeq : undefined);
     const seqSet = hasSeqs ? new Set(opts.seqs) : undefined;
     const toolsSince = explicitSince ?? reader?.lastReadSeq;
-    const protocol = reader && !reader.briefed && !hasSeqs && opts.advanceRead !== false && opts.digest ? memberProtocol(session, reader) : undefined;
+    const filtered = !!opts.channel?.trim() || !!opts.kind || !!opts.mentionsOnly || !!taskFilterLower ||
+      !!opts.excludeKinds?.some(kind => kind !== "brief");
+    const gap = reader && explicitSince !== undefined && explicitSince > reader.lastReadSeq;
+    const lookup = hasSeqs || filtered || gap;
+    const acknowledge = opts.advanceRead ?? (!lookup && !(opts.limit && effectiveSince === undefined));
+    const protocol = reader && !reader.briefed && !hasSeqs && acknowledge && opts.digest ? memberProtocol(session, reader) : undefined;
     if (protocol) { reader!.briefed = true; this.saveSession(session, undefined, false); }
     // A reader with no channel or task filter sees its own board; channel "all" lifts the scope.
     const scoped = Boolean(reader) && !opts.channel?.trim() && !taskFilterLower;
@@ -1091,8 +1180,8 @@ export class PackStore {
       const limit = Math.floor(opts.limit!);
       posts = effectiveSince !== undefined ? posts.slice(0, limit) : posts.slice(-limit);
     }
-    if (opts.advanceRead !== false && reader && !hasSeqs) {
-      const isUnfiltered = !hasSeqs && !chFilter && !opts.kind && !opts.mentionsOnly && !taskFilterLower;
+    if (acknowledge && reader && !hasSeqs) {
+      const isUnfiltered = !filtered && !gap;
       const next = isUnfiltered && !hasLimit
         ? Math.max(reader.lastReadSeq, session.head)
         : posts.length > 0 ? Math.max(reader.lastReadSeq, posts[posts.length - 1].seq)
@@ -1107,7 +1196,7 @@ export class PackStore {
   }
 
   manageChannel(sessionId: string | undefined, input: ManageChannelInput): ManageChannelResult {
-    const session = this.getSession(sessionId);
+    const session = input.op === "list" ? this.getSession(sessionId) : this.editableSession(sessionId);
     const ts = nowIso();
     ensureChannel(session, DEFAULT_CHANNEL, "system", ts, "Main session board");
     if (input.op === "list") return { channels: Object.values(session.channels) };
@@ -1155,7 +1244,7 @@ export class PackStore {
   }
 
   manageTool(sessionId: string | undefined, input: ManageToolInput): ManageToolResult {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const ts = nowIso();
     const name = input.name.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(name)) throw new PackStoreError("Tool name must be 1 to 64 characters of a-z, 0-9, dot, dash, or underscore", 400);
@@ -1290,7 +1379,7 @@ export class PackStore {
   }
 
   createTask(sessionId: string | undefined, input: CreateTaskInput): TaskMutationResult {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const ts = nowIso();
     const existing = getSessionTasks(session);
     const origSeq = session.taskSeq ?? 0;
@@ -1326,7 +1415,7 @@ export class PackStore {
     if (!Array.isArray(input.items) || input.items.length === 0) {
       throw new PackStoreError("Batch create requires at least one task item", 400);
     }
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const ts = nowIso();
     const existing = getSessionTasks(session);
     const origSeq = session.taskSeq ?? 0;
@@ -1419,7 +1508,7 @@ export class PackStore {
   }
 
   updateTask(sessionId: string | undefined, taskId: string, patch: UpdateTaskInput): TaskMutationResult {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const safeId = sanitizeTaskId(taskId);
     const tasks = getSessionTasks(session);
     const idx = tasks.findIndex((t) => t.id.toLowerCase() === safeId.toLowerCase());
@@ -1506,10 +1595,21 @@ export class PackStore {
       }
     }
 
+    if (existing.revision || (existing.status === "done" && existing.reviewers?.length)) {
+      const changed = next.title !== existing.title || next.description !== existing.description ||
+        (["owns", "blockedBy", "reviewers", "assignees"] as const).some(k => JSON.stringify(next[k]) !== JSON.stringify(existing[k]));
+      if (next.status !== prevStatus && ["done", "in_review"].includes(next.status)) throw new PackStoreError("Use pack_handoff for this card");
+      if (changed || prevStatus !== next.status) {
+        delete next.verified;
+        delete next.submission;
+        if (["done", "in_review"].includes(next.status)) next.status = "in_progress";
+      }
+    }
     next.updatedAt = ts;
     session.tasks = candidateTasks;
 
-    const unblockedTasks = prevStatus !== "done" && next.status === "done"
+    if (isComplete(existing) && !isComplete(next)) invalidateDependents(session, next, ts);
+    const unblockedTasks = !isComplete(existing) && isComplete(next)
       ? findNewlyUnblockedTasks(session, next.id) : [];
     const ownershipConflicts = next.status !== "done" && next.owns?.length
       ? findTaskOwnershipConflicts(session, next.id, next.assignees, next.owns) : [];
@@ -1526,7 +1626,7 @@ export class PackStore {
   }
 
   deleteTask(sessionId: string | undefined, taskId: string): TaskDeleteResult {
-    const session = this.getSession(sessionId);
+    const session = this.editableSession(sessionId);
     const safeId = sanitizeTaskId(taskId);
     const tasks = getSessionTasks(session);
     const idx = tasks.findIndex((t) => t.id.toLowerCase() === safeId.toLowerCase());
@@ -1535,6 +1635,7 @@ export class PackStore {
     const deletedLower = deletedId.toLowerCase();
     const ts = nowIso();
 
+    invalidateDependents(session, tasks[idx], ts);
     const remaining = tasks.filter((_, i) => i !== idx);
     for (const t of remaining) {
       if (t.blockedBy?.some((d) => d.toLowerCase() === deletedLower)) {

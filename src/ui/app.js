@@ -475,8 +475,8 @@
   }
 
   // Stat cell: muted label over a tabular value. Clickable when onClick is given.
-  function statCell(label, value, cls, onClick) {
-    const n = el(onClick ? "button" : "div", `stat-cell${cls ? ` ${cls}` : ""}`, null, onClick ? { type: "button", title: "Open Kanban" } : null);
+  function statCell(label, value, cls, onClick, title = "Open Kanban") {
+    const n = el(onClick ? "button" : "div", `stat-cell${cls ? ` ${cls}` : ""}`, null, onClick ? { type: "button", title } : null);
     n.append(el("span", "stat-label", label), el("span", "stat-value", value));
     if (onClick) n.addEventListener("click", onClick);
     return n;
@@ -2138,6 +2138,85 @@
     drawerFor = state.selectedTaskId;
   }
 
+  let healthRequest = 0;
+  async function renderHealth(root, session) {
+    const request = ++healthRequest;
+    const panel = el("div", "health-grid");
+    let data;
+    try {
+      data = await apiGet("/api/sessions/" + encodeURIComponent(session.id) + "/report");
+    } catch {
+      if (request === healthRequest && root.isConnected) root.replaceChildren(el("p", "", "Could not load session health."));
+      return;
+    }
+    if (request !== healthRequest || !root.isConnected || state.session?.id !== data.sessionId) return;
+    const taskButton = id => {
+      const chip = el("button", "task-chip", id, { type: "button", title: "Open card " + id });
+      chip.addEventListener("click", () => openTask(id));
+      return chip;
+    };
+    const section = (title, rows, empty) => {
+      const box = el("section", "card health-section");
+      const heading = el("h3", "collapse-title", title);
+      heading.append(el("span", "collapse-sub", " " + rows.length));
+      box.append(heading);
+      if (!rows.length) box.append(el("p", "task-empty", empty));
+      for (const [label, detail, seq, taskId] of rows) {
+        const row = el("div", "health-row");
+        const key = taskId ? taskButton(taskId) : el("span", "meta-mono", label);
+        if (seq) {
+          const jump = el("button", "seq-btn", label, { type: "button" });
+          jump.addEventListener("click", () => jumpToPost(seq));
+          row.append(jump);
+        } else row.append(key);
+        row.append(el("span", "health-detail", detail));
+        box.append(row);
+      }
+      panel.append(box);
+    };
+    const money = value => "$" + value.toFixed(2);
+    const budget = data.checkpoint?.budgetUsd;
+    const costs = data.history.some(p => p.costUsd != null);
+    const stats = el("div", "stat-strip");
+    stats.append(
+      statCell("Open checks", data.issues.length, data.readyToClose ? "is-done" : "is-waiting"),
+      statCell("Workers running", data.running, "is-working", () => setTab("members"), "Open Members"),
+      statCell("In review", data.reviews.length, "is-review", () => setTab("kanban")),
+      statCell("Unread handoffs", data.outstanding.length, "is-tasks", () => setTab("board"), "Open Board"),
+      statCell("Reported cost", (costs ? money(data.spent) : "Unknown") + (budget == null ? "" : " / " + money(budget))),
+    );
+    panel.append(stats);
+    section("Needs attention", [
+      ...data.warnings.map(w => ["Check", w]),
+      ...data.issues.map(i => {
+        const match = /^(.+) is (in_review|in_progress|todo|blocked)$/.exec(i);
+        return match ? [match[1], { in_review: "In review", in_progress: "In progress", todo: "Pending", blocked: "Blocked" }[match[2]], null, match[1]] : ["Check", i];
+      }),
+    ], "No open checks.");
+    section("Review queue", data.reviews.map(r => [r.id, (r.reviewers?.join(", ") || "Unassigned") + " \u00b7 " + (r.revision || "Missing revision"), null, r.id]), "No pending reviews.");
+    const path = el("section", "card health-section health-path");
+    path.append(el("h3", "collapse-title", "Critical path", { title: "Longest chain by remaining card count" }));
+    const chain = el("div", "health-chain");
+    for (const id of data.criticalPath) {
+      if (chain.childElementCount) chain.append(el("span", "meta-mono", "\u2192"));
+      chain.append(taskButton(id));
+    }
+    if (!data.criticalPath.length) chain.append(el("span", "", "No remaining cards."));
+    path.append(chain);
+    panel.append(path);
+    section("Dependencies", data.dependencies.map(t => [t.id, t.waitingFor.length ? "Waits for " + t.waitingFor.join(", ") : "No pending dependencies", null, t.id]), "No open cards.");
+    section("Unread handoffs", data.outstanding.map(a => ["#" + a.seq + " \u00b7 " + a.agent, a.state + (a.taskId ? " \u00b7 " + a.taskId : ""), a.seq]), "All notifications read.");
+    section("Reported usage and reviews", data.history.slice().reverse().map(p => [
+      "#" + p.seq + " \u00b7 " + p.agent, [p.model, p.role, p.verdict, p.tokens != null && p.tokens.toLocaleString() + " tokens",
+        p.costUsd != null && money(p.costUsd), p.durationMs != null && (p.durationMs / 1000).toFixed(1) + " s"].filter(Boolean).join(" \u00b7 "), p.seq,
+    ]), "No usage or reviews reported.");
+    const events = getMembers(session).map(m => [m.joinedAt || "", m.name, "Joined"]);
+    for (const p of getPosts(session)) events.push([p.time || "", p.agent, "#" + p.seq + " \u00b7 " + (p.evidence?.verdict || p.taskStatus || p.kind) + (p.taskId ? " \u00b7 " + p.taskId : "")]);
+    events.sort((a,b) => String(b[0]).localeCompare(String(a[0])));
+    section("Recent activity", events.slice(0, 30).map(([time, name, action]) => [Number.isFinite(Date.parse(time)) ? new Date(time).toLocaleTimeString() : "Unknown", name + " \u00b7 " + action]), "No activity yet.");
+    root.replaceChildren(panel);
+  }
+
   function renderView() {
     memberNameSet = new Set(getMembers(state.session).map((m) => m.name));
     const tasks = Array.isArray(state.session?.tasks) ? state.session.tasks.filter((t) => t?.id) : [];
@@ -2154,6 +2233,17 @@
     else if (state.tab === "board") renderBoard(inner);
     else if (state.tab === "members") renderMembers(inner);
     else if (state.tab === "kanban") renderKanbanTab(inner);
+    else if (state.tab === "health") {
+      // Keep the current report and scroll position until the latest response is ready.
+      const current = dom.view.firstElementChild;
+      if (current?.dataset.healthSession === state.session.id) {
+        renderHealth(current, state.session);
+        renderDrawer();
+        return;
+      }
+      inner.dataset.healthSession = state.session.id;
+      renderHealth(inner, state.session);
+    }
     else if (state.tab === "tools") renderTools(inner);
     else renderGraph(inner);
     dom.view.replaceChildren(inner);
@@ -2306,7 +2396,10 @@
     dom.sessionSelect.addEventListener("change", () => { if (dom.sessionSelect.value) selectSession(dom.sessionSelect.value, true).catch(() => {}); });
     // Open the never-ending SSE stream after the load event so previews that wait for load finish.
     if (document.readyState === "complete") connectSse(); else window.addEventListener("load", connectSse, { once: true });
-    setInterval(renderTelemetry, 30000);
+    setInterval(() => {
+      renderTelemetry();
+      if (state.tab === "health") renderView();
+    }, 30000);
     try {
       const list = await loadSessions();
       const params = new URLSearchParams(window.location.search);

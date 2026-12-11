@@ -24,7 +24,7 @@
     for (const t of tasks) {
       const deps = list(t.blockedBy).filter((d) => {
         const dep = byId.get(d.toLowerCase());
-        return dep && dep.status !== "done";
+        return dep && (dep.status !== "done" || ((dep.reviewers?.length || dep.revision) && !dep.verified));
       });
       unresolved.set(t.id, deps);
       if (counts[t.status] != null) counts[t.status] += 1;

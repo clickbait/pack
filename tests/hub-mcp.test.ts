@@ -209,7 +209,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain("style-src 'self'");
     expect(csp).toContain("form-action 'none'");
-    expect(csp).toContain("frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* app: t3code:");
+    expect(csp).toContain("frame-ancestors 'self' http://127.0.0.1:* http://localhost:* app: t3code:");
     expect(uiRes.headers.get("access-control-allow-origin")).toBeNull();
 
     const apiRes = await fetch(`${hub.url}/api/sessions`);
@@ -705,6 +705,37 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
     const jsRes = await fetch(`${hub.url}/app.js`);
     expect(jsRes.status).toBe(200);
     const jsText = await jsRes.text();
+    // A late report must not replace a newer one or clear the current view during fetch.
+    const pending: Array<(value: unknown) => void> = [];
+    const session = { id: "health", members: [{name:"old"}], posts: [{agent:"old",seq:1}] };
+    const renderHealth = vm.runInNewContext(
+      jsText.slice(jsText.indexOf("  let healthRequest"), jsText.indexOf("  function renderView(")) + "\nrenderHealth",
+      {
+        el: makeNode, statCell: () => makeNode("div"), state: {session},
+        apiGet: () => new Promise(resolve => pending.push(resolve)),
+        getMembers: () => session.members, getPosts: () => session.posts,
+      },
+    );
+    const root = Object.assign(makeNode("div"), {isConnected:true});
+    const original = makeNode("div");
+    root.append(original);
+    const first = renderHealth(root,session);
+    const second = renderHealth(root,session);
+    expect(root.children[0]).toBe(original);
+    const report = { sessionId:"health", issues:["check is todo"], warnings:["test"], reviews:[],
+      history:[], outstanding:[], dependencies:[], criticalPath:[] };
+    pending[1](report);
+    await second;
+    const current = root.children[0];
+    const attention = current.children[1];
+    expect(attention.children[1].children[0].tag).toBe("span");
+    expect(attention.children[2].children[0].tag).toBe("button");
+    expect(current.children.at(-1)?.children[1].children[0].text).toBe("Unknown");
+    pending[0](report);
+    await first;
+    expect(root.children[0]).toBe(current);
+
+
     expect(jsText).toContain("EventSource");
     expect(jsText).toContain("/api/sessions");
     expect(jsText).toContain("session_updated");
@@ -951,13 +982,19 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const { tools } = await mcpClient.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
         "pack_channel",
+        "pack_checkpoint",
+        "pack_context",
+        "pack_dispatch",
+        "pack_handoff",
         "pack_join",
         "pack_post",
         "pack_read",
+        "pack_reconcile",
         "pack_session",
         "pack_status",
         "pack_task",
         "pack_tool",
+        "pack_verify",
       ]);
       for (const tool of tools) {
         expect(tool.name).not.toMatch(LEGACY_JARGON_RE);
@@ -1009,6 +1046,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         await mcpClient.callTool({
           name: "pack_session",
           arguments: {
+            sessionId,
             action: "plan",
             threads: [
               {
@@ -1025,7 +1063,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const retitleRes = parseToolJson<{ session: { title: string } }>(
         await mcpClient.callTool({
           name: "pack_session",
-          arguments: { action: "title", title: "MCP E2E Session v2" },
+          arguments: { sessionId, action: "title", title: "MCP E2E Session v2" },
         }),
       );
       expect(retitleRes.session.title).toBe("MCP E2E Session v2");
@@ -1034,6 +1072,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       await mcpClient.callTool({
         name: "pack_join",
         arguments: {
+          sessionId,
           name: "alpha",
           role: "alpha",
           provider: "claude",
@@ -1050,6 +1089,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         await mcpClient.callTool({
           name: "pack_join",
           arguments: {
+            sessionId,
             name: "builder",
             role: "author",
             provider: "gemini",
@@ -1071,6 +1111,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       await mcpClient.callTool({
         name: "pack_join",
         arguments: {
+          sessionId,
           name: "verifier",
           role: "verifier",
           provider: "codex",
@@ -1080,7 +1121,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       });
       await mcpClient.callTool({
         name: "pack_status",
-        arguments: { action: "set_state", name: "verifier", state: "waiting" },
+        arguments: { sessionId, action: "set_state", name: "verifier", state: "waiting" },
       });
 
       // 3. pack_channel
@@ -1091,6 +1132,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         await mcpClient.callTool({
           name: "pack_channel",
           arguments: {
+            sessionId,
             op: "create",
             channel: "qa",
             topic: "Test verification",
@@ -1102,13 +1144,13 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
       await mcpClient.callTool({
         name: "pack_channel",
-        arguments: { op: "subscribe", channel: "qa", member: "builder" },
+        arguments: { sessionId, op: "subscribe", channel: "qa", member: "builder" },
       });
 
       const chList = parseToolJson<{ channels: Array<{ name: string }> }>(
         await mcpClient.callTool({
           name: "pack_channel",
-          arguments: { op: "list" },
+          arguments: { sessionId, op: "list" },
         }),
       );
       expect(chList.channels.map((c) => c.name)).toContain("qa");
@@ -1117,6 +1159,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const rawPostResult = await mcpClient.callTool({
         name: "pack_post",
         arguments: {
+          sessionId,
           agent: "builder",
           text: "@verifier [done] Ready for testing.\nScreenshot: /shots/ui.png | Board UI",
         },
@@ -1158,7 +1201,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }>(
         await mcpClient.callTool({
           name: "pack_read",
-          arguments: { since: 0, agent: "verifier" },
+          arguments: { sessionId, since: 0, agent: "verifier" },
         }),
       );
       expect(readRes.count).toBe(2);
@@ -1174,7 +1217,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }>(
         await mcpClient.callTool({
           name: "pack_status",
-          arguments: { action: "get" },
+          arguments: { sessionId, action: "get" },
         }),
       );
       expect(statusBefore.sessionId).toBe(sessionId);
@@ -1187,7 +1230,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }>(
         await mcpClient.callTool({
           name: "pack_status",
-          arguments: { action: "set_state", name: "builder", state: "waiting" },
+          arguments: { sessionId, action: "set_state", name: "builder", state: "waiting" },
         }),
       );
       expect(setState.updatedMember.state).toBe("waiting");
@@ -1195,7 +1238,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
 
       await mcpClient.callTool({
         name: "pack_status",
-        arguments: { action: "dismiss", name: "builder" },
+        arguments: { sessionId, action: "dismiss", name: "builder" },
       });
 
       const broadcastRes = parseToolJson<{
@@ -1203,7 +1246,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }>(
         await mcpClient.callTool({
           name: "pack_post",
-          arguments: { agent: "alpha", text: "@all wrapping up" },
+          arguments: { sessionId, agent: "alpha", text: "@all wrapping up" },
         }),
       );
       expect(broadcastRes.wakeTargets.map((w) => w.name)).toEqual(["verifier"]);
@@ -1211,7 +1254,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const archived = parseToolJson<{ channel: { archived: boolean } }>(
         await mcpClient.callTool({
           name: "pack_channel",
-          arguments: { op: "archive", channel: "qa" },
+          arguments: { sessionId, op: "archive", channel: "qa" },
         }),
       );
       expect(archived.channel.archived).toBe(true);
@@ -1219,7 +1262,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const closed = parseToolJson<{ session: { status: string } }>(
         await mcpClient.callTool({
           name: "pack_session",
-          arguments: { action: "close" },
+          arguments: { sessionId, action: "close" },
         }),
       );
       expect(closed.session.status).toBe("closed");
@@ -1268,13 +1311,19 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const { tools } = await stdioClient.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
         "pack_channel",
+        "pack_checkpoint",
+        "pack_context",
+        "pack_dispatch",
+        "pack_handoff",
         "pack_join",
         "pack_post",
         "pack_read",
+        "pack_reconcile",
         "pack_session",
         "pack_status",
         "pack_task",
         "pack_tool",
+        "pack_verify",
       ]);
 
       const created = parseToolJson<{
@@ -1298,7 +1347,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       }>(
         await stdioClient.callTool({
           name: "pack_status",
-          arguments: { action: "get" },
+          arguments: { sessionId: created.session.id, action: "get" },
         }),
       );
       expect(status.sessionId).toBe(created.session.id);
@@ -1558,8 +1607,8 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       expect(verifierRead.posts[0].broadcast).toBeUndefined();
       expect(verifierRead.posts[0].channelMentions).toBeUndefined();
       expect(verifierRead.digest.head).toBe(3);
-      expect(verifierRead.digest.unreadCount).toBe(0);
-      expect(verifierRead.digest.pendingMentions).toEqual([]);
+      expect(verifierRead.digest.unreadCount).toBe(2);
+      expect(verifierRead.digest.pendingMentions).toEqual([3]);
       expect(verifierRead.digest.activeBlockers.map((b) => b.seq)).toEqual([2]);
       expect(verifierRead.digest.memberStates["core-builder"]).toBe("done");
 
@@ -2378,13 +2427,14 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
       const byMember = await json("pack_task", { op: "list", sessionId, member: "carol" });
       expect(byMember.tasks.map((t: { id: string }) => t.id)).toEqual(["T3"]);
 
-      // pack_post moving T1 -> done on review skips waking assignees (alice) and auto-wakes downstream unblocked assignees (carol)
-      const doneRes = await json("pack_post", {
-        sessionId,
-        agent: "bob",
-        text: "[approved] Looks good, merging T1",
-        taskId: "T1",
-        taskStatus: "done",
+      // Approval releases downstream work, excluding the reviewer who sent it.
+      const evidence = { revision: "v1", acceptanceCriteria: ["Ready"], results: [{ command: "test", passed: true }] };
+      const submission = await json("pack_handoff", {
+        sessionId, agent: "alice", taskId: "T1", text: "Ready", evidence: { ...evidence, verdict: "submit" },
+      });
+      const doneRes = await json("pack_handoff", {
+        sessionId, agent: "bob", taskId: "T1", text: "[approved] Looks good, merging T1",
+        replyTo: submission.post.seq, evidence: { ...evidence, verdict: "approve" },
       });
       expect(doneRes.wakeTargets.map((t: { name: string; reason: string }) => ({ name: t.name, reason: t.reason }))).toEqual([
         { name: "carol", reason: "unblocked task T3 (T1 done)" },
@@ -2423,7 +2473,7 @@ describe("Pack Hub HTTP, Security, SSE, Read-Only Pixel-Art UI & MCP Server", ()
         { encoding: "utf8" },
       );
       expect(cliOut).toContain("T1 [done] Core API");
-      expect(cliOut).toContain("posts=3");
+      expect(cliOut).toContain("posts=4");
     } finally {
       await mcpClient.close();
       await mcpServer.close();

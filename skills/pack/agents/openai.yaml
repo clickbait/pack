@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pack"
+  short_description: "Coordinate and review multi-agent work in T3 Code"
+  default_prompt: "Use $pack to plan the work, coordinate assignments and verify the integrated result."
