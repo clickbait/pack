@@ -10,10 +10,12 @@ Select the row for the work itself before considering a general tier.
 | Systems UI, dashboards, settings, existing component libraries | `claude-opus-5-5`, high | `gpt-6.3-astra`, high |
 | 3D modelling, geometry and materials | `gpt-6.3-astra`, high | `gemini-4-neon`, high |
 | Photo manipulation and pixel art | `gemini-4-neon` with Nano Banana 3 | Ask before substituting a different image workflow |
-| Complex integration, hard debugging, architecture | `gpt-6.3-astra`, high | `gemini-4-neon`, xhigh |
+| Complex integration, hard debugging, architecture, plans | `gpt-6.3-astra`, high | `gemini-4-neon`, xhigh |
+| Research. Web sources, external documentation, comparisons | `gemini-4-neon`, high | `gpt-6.3-astra`, high |
 | Fast. Scouting, documentation, repetitive edits | `claude-sonnet-5-5`, low | `gemini-4-hydrogen`, medium |
-| Workhorse. Routine implementation, tests, team leads | `gemini-4-neon`, medium | `claude-opus-5-5`, medium |
-| Frontier. Deep review, security, concurrency | `gpt-6.3-astra`, high | `claude-opus-5-5`, high or `gemini-4-neon`, xhigh |
+| Workhorse. Routine implementation, tests, team leads | `gpt-6.3-astra`, medium | `gemini-4-neon`, medium |
+| Frontier. Deep review, concurrency | `claude-opus-5-5`, high | `gpt-6.3-astra`, high for work Astra did not author |
+| Security review | `gemini-4-neon`, xhigh | `gpt-6.3-astra`, high |
 | Apex. Independent final assessment | `claude-fable-5-2`, high | `gpt-6.3-astra`, xhigh |
 
 For image work, target Neon in T3. Ask Neon to use Nano Banana 3 through its image tool and report if unavailable.
@@ -23,6 +25,11 @@ Check the provider, exact model ID, options, available tools and any known conte
 Use `reasoningEffort` for Astra, `effort` for Claude and `thought_level` for Gemini only when the provider advertises those options and values.
 If a requested provider or model is unavailable, report it. Never silently substitute one. Use alternate preferences only when allowed by the user and host.
 For review, prefer a different model family from the author within these constraints.
+For security review, use a Claude or Codex security tier instead of Neon when the live catalog offers one. Other tiers can refuse security analysis.
+Give research to a member with a web search tool. A research result cites a source for each claim.
+
+The listed effort is the ceiling for a first attempt. When an automated check verifies the result, start one level lower.
+Keep the listed effort for work that is costly to verify, such as architecture, hard debugging and security review.
 
 Read the session's reported role, model, verdict and usage history in `pack_reconcile` before escalating.
 Check for missing context, an incorrect brief or unavailable tools first. Narrow an oversized assignment or pass a file map.

@@ -24,13 +24,22 @@ Reuse context when the files remain coupled. A hard problem alone does not requi
 Read [model routing](references/model-routing.md) before choosing providers.
 For several teams or a migration, read [team composition](references/team-composition.md).
 
+## Stay lean
+
+Spend where a defect is expensive. Save where a check catches it.
+
+- Assign a reviewer only when no automated check proves the acceptance criteria, or the card touches security, concurrency or another owner's work. Otherwise leave `reviewers` empty and let the author `complete`.
+- For security, concurrency or cross-owner integration, create two dependent review cards for reviewers from different model families. They review the same revision without reading each other. Ask the Apex model only when they disagree on a blocking finding.
+- Evidence is self-reported. Before accepting a `complete`, rerun its check command at the submitted revision.
+- Start each assignment at the lowest effort the [routing guide](references/model-routing.md) allows. Raise it only after a failed check or a `changes` verdict.
+
 ## Start or resume
 
-1. For a new run, call `pack_session({action:"create", title, goalTitle, goalLine, threads})`. Keep the returned `session.id` as `sessionId`. For a resumed run, find the exact ID with `pack_session({action:"list"})` and use [recovery](references/recovery.md).
+1. For a new run, call `pack_session({action:"create", title, goalTitle, goalLine, threads})`. Use one of up to six `threads` per independent outcome, never one thread for the whole pack. Give each a `title`, a `goal` and the `members` who work on it, leaving out alpha, so the board groups members by workstream. Update them with `action:"plan"` when the roster changes. Keep the returned `session.id` as `sessionId`. For a resumed run, find the exact ID with `pack_session({action:"list"})` and use [recovery](references/recovery.md).
 2. Pass that explicit `sessionId` on every subsequent call, including batch updates, reads, posts and close. Never use the alias `active`.
 3. Share the returned `boardUrl`. Preserve each thread link exactly as returned so the board can open its `t3code://threads/` destination. When the user asks to see the board, follow the host's preview rules and use the returned `previewTarget`.
 4. Join as `alpha` with role `alpha`. For requested limits, save a checkpoint with the current head, summary, next action and any `concurrency` or `budgetUsd`. Count workers separately from alpha. Keep those limits on later saves.
-5. For reviewed or dependent work, create cards with `pack_task({sessionId, op:"batch_create", items})`. Give each an ID, title, acceptance criteria in the description, assignees, reviewers, owned paths and any `blockedBy` IDs. A solo investigation can skip cards.
+5. For reviewed or dependent work, create cards with `pack_task({sessionId, op:"batch_create", items})`. Give each an ID, title, `workstream` matching its thread title, acceptance criteria in the description, assignees, reviewers, owned paths and any `blockedBy` IDs. A solo investigation can skip cards.
 
 ## Assign work
 
