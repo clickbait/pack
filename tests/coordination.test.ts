@@ -63,6 +63,17 @@ it("preserves notifications during lookups and posting, then briefs a replacemen
   expect((await read()).digest.protocol).toBeTruthy();
 });
 
+it("names teammates and the owners of neighbouring cards in a brief",async()=>{
+  const args = {agent:"author",taskId:"api",check:"npm test"};
+  expect((await call("pack_dispatch",args)).brief).not.toContain("Teammates");
+  hub.store.joinMember(id,{name:"fixer", state:"waiting"});
+  hub.store.createTask(id,{ id:"fix",title:"Fix",assignees:["fixer"],blockedBy:["api"] });
+  await call("pack_session",{action:"plan",threads:[{title:"API",goal:"Ship it",members:["author","review"]}]});
+  const { brief } = await call("pack_dispatch",args);
+  expect(brief).toContain("Teammates: review.");
+  expect(brief).toContain("Your result goes to fixer.");
+});
+
 it("resumes a checkpoint from disk and enforces reported budgets and ownership",async()=>{
   const args = {agent:"author",taskId:"api",check:"npm test"};
   expect((await call("pack_dispatch",args)).brief).toContain(id);

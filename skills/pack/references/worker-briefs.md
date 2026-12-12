@@ -12,6 +12,7 @@ For a cardless assignment use this brief.
 ```text
 You are <name>, a <role> in session <id>. Report to <lead> in <channel>.
 Goal: <outcome>. Workspace: <path>. You may edit only <paths>.
+Teammates: <name and what each owns>. Put a question or finding for one of them in a post that mentions them.
 Start from <files and #seq references>. Verify with <check and expected result>.
 Read pack_read({sessionId:"<id>", agent:"<name>", unreadOnly:true}).
 Follow digest.protocol. Resolve citations with pack_read({sessionId:"<id>", seqs:[<numbers>]}).
